@@ -296,6 +296,10 @@ python scripts/auto_router.py --once --dry-run
 （已在 `.gitignore` 中，避免把个人偏好带进仓库）；运行状态见 `auto_router_state.json`，
 日志在 `auto_router_logs/YYYY-MM-DD.log`。
 
+**回滚**：每次移交都会写单对话备份。`python3 scripts/migrate_session.py --rollback <TAG> --yes`
+会同时还原 `user_id`、会话的 `space_id`，并在安全时把 Group 归属还给原账号
+（若目标账号已在该组里新建对话则保留现状）。
+
 > 说明：换号会重启客户端，正在进行中的 AI 回合会被中断；路由保证的是
 > **对话本身随账号切换并可在新账号继续**，不会自动重放被打断的那一次回答。
 

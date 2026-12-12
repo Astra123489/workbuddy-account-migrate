@@ -1050,17 +1050,53 @@ def rollback(tag, backup_root=None, full=False, assume_yes=False):
         conn = connect_rw(dst_ep.db)
         try:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            source_uid = meta.get("source_user_id", "")
+            target_uid = meta.get("target_user_id", "")
             conn.execute(
                 "UPDATE sessions SET user_id = ? WHERE id = ?",
-                (meta.get("source_user_id", ""), sid),
+                (source_uid, sid),
             )
+
+            # 自动换号路由会在 meta 里记录 space_handoff：
+            # 共享组只解绑了本会话，独占组则连同 ownership 一起改到了目标账号。
+            # 回滚必须按记录还原，否则对话会回到旧账号但却脱离了原 Group。
+            sh = meta.get("space_handoff") or {}
+            space_id = sh.get("space_id")
+            session_cols = table_columns(conn, "sessions")
+            if space_id and "space_id" in session_cols:
+                conn.execute(
+                    "UPDATE sessions SET space_id = ? WHERE id = ?",
+                    (sh.get("session_space_id_before"), sid),
+                )
+                print(f"  ✅ 已恢复对话的 Group 归属（{str(space_id)[:8]}…）")
+
+                if sh.get("space_moved") and table_columns(conn, "spaces"):
+                    owner_before = sh.get("space_owner_before") or source_uid
+                    # 目标账号若已经在组里新建了别的对话，就不要把组抢回去
+                    still_used = conn.execute(
+                        """
+                        SELECT COUNT(*) FROM sessions
+                        WHERE space_id = ? AND user_id = ? AND id <> ?
+                          AND (deleted_at IS NULL OR deleted_at < 0)
+                        """,
+                        (space_id, target_uid, sid),
+                    ).fetchone()[0]
+                    if still_used == 0:
+                        conn.execute(
+                            "UPDATE spaces SET user_id = ? WHERE id = ? AND user_id = ?",
+                            (owner_before, space_id, target_uid),
+                        )
+                        print("  ✅ 已把 Group 归还给原账号")
+                    else:
+                        print("  ⚠️  Group 内已有目标账号的其他对话，保留在当前账号")
+
             conn.commit()
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             n = conn.execute(
                 "SELECT COUNT(*) FROM sessions WHERE id = ? AND user_id = ?",
-                (sid, meta.get("source_user_id", "")),
+                (sid, source_uid),
             ).fetchone()[0]
-            print(f"  ✅ 已把 user_id 改回 {str(meta.get('source_user_id', ''))[:12]}…（验证 {n} 行）")
+            print(f"  ✅ 已把 user_id 改回 {str(source_uid)[:12]}…（验证 {n} 行）")
         finally:
             conn.close()
         print("\n  ✅ 回滚完成")

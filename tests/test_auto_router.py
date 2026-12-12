@@ -176,6 +176,34 @@ def router_tests(check, root):
         conn.close()
         check("独占组随会话一起迁移", row == (dst_uid, "sp-solo") and owner == dst_uid,
               f"{row} owner={owner}")
-        check("handoff 已写入备份", any((tmp / "migrate_backups").glob("*")))
+
+        backups = sorted((tmp / "migrate_backups").glob("*"))
+        check("handoff 已写入备份", bool(backups))
+        solo_bp = next((p for p in backups if "s-solo" in p.name), None)
+        share_bp = next((p for p in backups if "s-share" in p.name), None)
+        solo_meta = json.loads((solo_bp / "meta.json").read_text(encoding="utf-8")) if solo_bp else {}
+        share_meta = json.loads((share_bp / "meta.json").read_text(encoding="utf-8")) if share_bp else {}
+        check("备份记录独占组已随迁移",
+              (solo_meta.get("space_handoff") or {}).get("space_moved") is True, str(solo_meta))
+        check("备份记录共享组只解绑会话",
+              (share_meta.get("space_handoff") or {}).get("space_moved") is False
+              and (share_meta.get("space_handoff") or {}).get("session_space_id_before") == "sp-share",
+              str(share_meta))
+
+        # --- 6) 回滚：user_id、session.space_id、spaces.user_id 都要还原 ---
+        from types import SimpleNamespace
+
+        ms = ar.legacy_session
+        fake_ep = SimpleNamespace(db=db, label="test", name="intl",
+                                  backup_dir=tmp / "migrate_backups")
+        with mock.patch.object(ms, "resolve_edition", lambda name: fake_ep):
+            ms.rollback(solo_bp.name, backup_root=tmp / "migrate_backups", assume_yes=True)
+        conn = sqlite3.connect(str(db))
+        row = conn.execute("SELECT user_id, space_id FROM sessions WHERE id='s-solo'").fetchone()
+        owner = conn.execute("SELECT user_id FROM spaces WHERE id='sp-solo'").fetchone()[0]
+        conn.close()
+        check("回滚恢复会话 user_id 与 Group 归属",
+              row == (src_uid, "sp-solo"), str(row))
+        check("回滚把独占 Group 归还给原账号", owner == src_uid, owner)
     finally:
         shutil.rmtree(str(tmp), ignore_errors=True)

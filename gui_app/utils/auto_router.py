@@ -246,9 +246,16 @@ def handoff_session(
 
         space_id = row.get("space_id")
         new_space_id = space_id
+        space_moved = False
+        space_owner_before = old_uid
         if space_id:
             # A group shared with sessions that stay on the old account must
             # not be stolen; ungroup the moved session instead.
+            owner_row = conn.execute(
+                "SELECT user_id FROM spaces WHERE id = ?", (space_id,)
+            ).fetchone()
+            if owner_row:
+                space_owner_before = owner_row[0]
             remaining = conn.execute(
                 """
                 SELECT COUNT(*) FROM sessions
@@ -262,6 +269,7 @@ def handoff_session(
                     "UPDATE spaces SET user_id = ? WHERE id = ? AND user_id = ?",
                     (target_uid, space_id, old_uid),
                 )
+                space_moved = True
             else:
                 new_space_id = None
                 _log(f"Group {space_id[:8]}… is shared; leaving session ungrouped.")
@@ -284,6 +292,26 @@ def handoff_session(
 
     if verified != 1:
         return False, f"Handoff verification failed for session {sid[:8]}…."
+
+    # Record group ownership so ``--rollback`` can put the conversation (and,
+    # when it was moved, the group) back exactly where it was.
+    if space_id:
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            meta["space_handoff"] = {
+                "space_id": space_id,
+                "space_owner_before": space_owner_before,
+                "space_owner_after": target_uid if space_moved else space_owner_before,
+                "space_moved": space_moved,
+                "session_space_id_before": space_id,
+                "session_space_id_after": new_space_id,
+            }
+            meta_file.write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception as e:
+            _log(f"⚠️ Could not record group info in backup: {e}")
+
     _log(f"Handoff {sid[:8]}… → {target_uid[:8]}… (backup {bp.name}).")
     return True, f"Handed off session {sid[:8]}… and backed it up to {bp.name}."
 

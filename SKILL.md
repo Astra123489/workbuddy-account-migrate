@@ -595,7 +595,8 @@ GUI 里对应 **🤖 Auto Account Router** 标签页：模型、间隔、剩余�
    - 该对话独占的 Group（`spaces`）一起划过去；
    - 若 Group 里还有旧账号的其他对话，则只把本条会话的 `space_id` 置空，
      不抢别人的组；
-   - 先写单对话备份（`migrate_backups/`），可回滚；
+   - 先写单对话备份（`migrate_backups/`），可回滚：`--rollback` 会同时还原
+    `user_id`、会话的 `space_id` 以及被移动 Group 的归属
 3. 写入目标 `.info` 凭据 + `account-snapshot.json`；
 4. 重启客户端。
 
