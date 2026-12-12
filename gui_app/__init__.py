@@ -1,0 +1,2 @@
+"""WorkBuddy Account and Session Migrate GUI Application Package."""
+__version__ = "1.6.4"

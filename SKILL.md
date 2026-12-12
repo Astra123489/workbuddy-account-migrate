@@ -1,6 +1,6 @@
 ---
 name: 账号迁移工具
-description: WorkBuddy 账号切换后一键同步数据，将旧账号的 Session 历史、Memory 记忆、Connector 配置迁移到当前账号。触发关键词：切账号、迁移、同步数据、账号切换、数据丢失、记录没了。
+description: WorkBuddy 账号切换后一键同步数据，将旧账号的 Session 历史、Groups（分组）、Memory 记忆、Connector 配置迁移到当前账号。触发关键词：切账号、迁移、同步数据、账号切换、数据丢失、记录没了、组不见了。
 version: 1.6.2
 agent_created: true
 ---
@@ -57,6 +57,7 @@ python3 scripts/migrate.py --rollback <TAG>        # 回滚到指定备份
 python3 scripts/migrate.py --source <UID> --yes --restart  # 迁移后自动重启客户端（macOS，会话列表立即刷新）
 python3 scripts/migrate.py --source <UID> --target <UID>   # 显式指定目标（登录态两来源不一致时必加）
 python3 scripts/migrate.py --source <UID> --keep-cloud-mapping  # 不重置 edge-sync 云端通道映射（默认会重置）
+python3 scripts/migrate.py --repair-groups --target <UID>   # 修复历史迁移遗留：组仍挂在旧账号（组内会话已迁到当前账号）
 
 python3 scripts/migrate_session.py --mode copy     # 迁移后保留源（默认 move 会删源）
 python3 scripts/migrate_session.py --dry-run       # 只预览不写盘
@@ -73,6 +74,7 @@ WorkBuddy 数据存储架构：**本地优先 + 账号隔离**
 | 数据类型 | 存储位置 | 隔离方式 | 切账号后 |
 |:---|:---|:---|:---|
 | Session 历史 | `workbuddy.db` sessions 表 | `user_id` 字段 | ❌ 不可见 |
+| **Groups（侧边栏组）** | `workbuddy.db` spaces 表（`sessions.space_id` 指向它） | `spaces.user_id` 字段 | ❌ 组和组内任务都不可见 |
 | 长期记忆 Memory | `~/.workbuddy/memory/{user_id}_memory.md` | 按文件名 | ❌ 不可见 |
 | Connectors | `~/.workbuddy/connectors/{user_id}/` | 按子目录 | ❌ 不可见 |
 | **历史任务** | `~/.workbuddy/tasks/{session_id}/*.json` | 按 session | ⚠️ 文件在但 UI 不读 |
@@ -87,6 +89,7 @@ WorkBuddy 数据存储架构：**本地优先 + 账号隔离**
 1. 自动读取当前登录 `user_id`（**多源交叉验证**，见下方说明）
 2. 自动扫描所有已有 `user_id`：
    - `workbuddy.db` sessions 表：`SELECT DISTINCT user_id FROM sessions`
+   - `workbuddy.db` spaces 表：`SELECT DISTINCT user_id FROM spaces`（只有组没会话的账号也能被发现）
    - `~/.workbuddy/memory/` 下的 `*_memory.md` 文件
    - `~/.workbuddy/connectors/` 下的子目录
 3. 展示对比表格，用户输入序号选择要迁移的源账号（无需知道 user_id）
@@ -170,6 +173,28 @@ conn.close()
 **注意**：
 - 这是**合并**操作，不是覆盖。只改变旧 session 的 user_id，不影响当前账号已有的 session
 - 迁移后旧账号的 session 在 UI 上"消失"，但所有数据归到新账号下可见
+
+#### 3.1b Groups（spaces）迁移（必须与 sessions 一起做）
+
+左侧「Groups」来自 `workbuddy.db` 的 `spaces` 表，`sessions.space_id` 只是指向组的外键。**只改 `sessions.user_id` 会让组留在旧账号**：新账号看不到组，组内会话也不在组下显示（常表现为组名还在却显示 “No tasks yet”）。
+
+```bash
+python3 -c "
+import sqlite3
+conn = sqlite3.connect('$HOME/.workbuddy/workbuddy.db')
+cur = conn.cursor()
+cur.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+cur.execute(\"UPDATE spaces SET user_id = '{target_user_id}' WHERE user_id = '{source_user_id}'\")
+print(f'Migrated {cur.rowcount} groups')
+conn.commit()
+cur.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+conn.close()
+"
+```
+
+- 组迁移后 `space_folders`（`space_id → 目录`）无需改动，主键就是 `space_id`
+- 历史版本已经迁过的数据，用 `python3 scripts/migrate.py --repair-groups --target <uid>` 收编（只处理「组内会话已属于目标账号」的组）
+- 诊断命令会把 Groups 数量一起列出来
 
 #### 3.2 Memory 迁移
 
@@ -335,6 +360,7 @@ for f in glob.glob(os.path.expanduser("~/.workbuddy/tasks/*/*.json")):
 | 坑 | 说明 | 解决 |
 |:---|:---|:---|
 | Session 查询按 user_id 过滤 | UI 层只展示当前 user_id 的 session | UPDATE sessions SET user_id 迁移 |
+| **Groups 没迁导致组内任务消失** | **侧边栏 Groups 来自 spaces.user_id；只迁 sessions.user_id 会让组留在旧账号，组内会话显示 “No tasks yet”** | **`migrate_spaces()` 同步迁移；老数据用 `--repair-groups`** |
 | Memory 按文件名隔离 | `{user_id}_memory.md` 命名绑定账号 | 合并内容到新文件 |
 | Connector 按目录隔离 | `connectors/{user_id}/mcp.json` | 深度合并 JSON |
 | automations 表无 user_id | 定时任务不按账号隔离，无需迁移 | 跳过 |
@@ -404,6 +430,7 @@ bash scripts/force-relogin.sh --restore  # 回滚（把最近一个 .disabled-* 
 | 数据 | 位置 | 迁移 | 说明 |
 |:---|:---|:---:|:---|
 | Session 对话记录 | `workbuddy.db` sessions 表 | ✅ | `UPDATE user_id` |
+| **Groups（侧边栏组）** | `workbuddy.db` spaces 表 | ✅ | `UPDATE spaces.user_id`；历史遗留用 `--repair-groups` |
 | 长期记忆 | `memory/{uid}_memory.md` | ✅ | 追加去重合并 |
 | MCP 连接器 | `connectors/{uid}/mcp.json` | ✅ | JSON 深度合并 |
 | **云端通道映射** | `edge-sync-mapping*.db` 的 `msg_channel` | ✅ **v1.6.3 起自动处理** | 不清理的话，对话在云端仍挂在**旧账号**的通道下，EdgeSync 认为"已同步过"不会重传 → 本机看得到，**换台设备登录新账号看不到** |
@@ -534,6 +561,51 @@ INSERT INTO sessions ({','.join(cols)}) VALUES ({','.join('?'*len(cols))})
 | 进程检测失败被当成"没在跑" | `except: pass` 吞掉异常 | `find_running_clients()` 返回 `(found, trustworthy)`，不可信时要求 `--force` |
 | 正文 id 改写误伤用户文本 | 整行 `replace(old_sid, new_sid)` | 只替换 `"sessionId":"<old>"` 字段值（实测正文里 2/3 的出现是消息文本） |
 
+## 自动换号路由（v1.6.4）
+
+目标：免费模型（如 **DeepSeek-V4.1-Flash**，`credits: x0.00`）额度用尽时，
+自动切换到另一个还有额度的已保存账号，并把正在进行的对话一起带过去。
+
+**入口**
+
+```bash
+python3 scripts/auto_router.py --status       # 查看各账号额度，不切换
+python3 scripts/auto_router.py --once         # 检查一次，必要时切换
+python3 scripts/auto_router.py --watch        # 常驻监控（默认 60s）
+python3 scripts/auto_router.py --once --dry-run
+```
+
+GUI 里对应 **🤖 Auto Account Router** 标签页：模型、间隔、剩余阈值、
+是否移交对话 / 自动重启 / 演练模式，以及实时额度表和日志。
+
+**额度判定**（重要）
+
+- 客户端只在 `storage/user-<uid>-*/scoped/*/model-rate-limit-cap` 里记录
+  `resetAt`，**不记录剩余次数**；
+- 因此默认以「cap 存在且 `resetAt` 未到」判定为已用尽；
+- 若未来 payload 里出现 `remaining`，会优先按数值判断，配合
+  `--margin N` 可提前切换。
+
+**换号 + 续跑**
+
+`AccountRouter.switch_to()` 的顺序是：
+
+1. 关闭 WorkBuddy（否则库和凭据文件被占用）；
+2. `handoff_session()` 把当前对话的 `sessions.user_id` 改到目标账号：
+   - 该对话独占的 Group（`spaces`）一起划过去；
+   - 若 Group 里还有旧账号的其他对话，则只把本条会话的 `space_id` 置空，
+     不抢别人的组；
+   - 先写单对话备份（`migrate_backups/`），可回滚；
+3. 写入目标 `.info` 凭据 + `account-snapshot.json`；
+4. 重启客户端。
+
+切换有冷却（默认 300s）和每日上限（默认 20 次），状态写入
+`auto_router_state.json`，日志在 `auto_router_logs/`。凭据、配置、状态、日志
+都已在 `.gitignore` 中，**不要提交**。
+
+> 局限：换号会重启客户端，正在生成的那一轮回答会被打断。路由保证的是
+> 对话随账号切换、可在新账号继续，不会自动重放被打断的回答。
+
 ## 测试
 
 ```bash
@@ -544,6 +616,9 @@ python3 tests/run_tests.py          # 86 项：端到端 + migrate.py 单元级�
 新增用例覆盖：跨账号 copy 保留源、软冲突覆盖后 usage 回滚、cwd 为空不落根目录、
 UUID 判定、Memory 重复迁移、fixture 下不读真实 storage.json、sqlite backup API 备份、
 中文 mcp.json 解析、正文 id 改写范围、`--rollback` 互斥与 `--yes`。
+
+自动换号路由用例（`tests/test_auto_router.py`）：模型 ID 归一化、配置纠错、
+cap/remaining 额度解析、候选排序与冷却、全账号用尽不切换、共享组解绑与独占组随迁移。
 
 **严禁在真实数据目录上跑迁移测试**——fixture 用 `WORKBUDDY_MIGRATE_HOME` 环境变量指向临时目录，脚本内所有路径都从它派生。
 

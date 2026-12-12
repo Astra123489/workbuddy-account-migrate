@@ -1,0 +1,673 @@
+"""Automatic WorkBuddy account router.
+
+The router watches the free-model daily quota of the signed-in account.  When
+the configured free model is used up (``model-rate-limit-cap`` is present and
+``resetAt`` is still in the future), it picks another saved account that still
+has quota, hands the current conversation over to that account, switches the
+credentials and restarts WorkBuddy.
+
+Why the session has to be handed over
+-------------------------------------
+WorkBuddy isolates the left-hand conversation list by ``sessions.user_id`` and
+the Groups block by ``spaces.user_id``.  Switching credentials alone therefore
+makes the in-progress conversation disappear.  ``handoff_session`` moves the
+row (and, when safe, its group) to the target uid *before* the restart so the
+conversation is at the top of the list under the new account and can be
+continued where it stopped.
+
+Quota source
+------------
+The client persists only ``resetAt`` / ``optedIn`` in
+``storage/user-<uid>-*/scoped/*/model-rate-limit-cap`` (no remaining count).
+The router treats "cap file exists and resetAt is in the future" as exhausted.
+If a numeric ``remaining`` field ever appears in that payload it is honoured
+first, so proactive switching (``safety_margin``) also works.
+
+The module is GUI-agnostic and can be driven from the CLI:
+``python scripts/auto_router.py --once``.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+import threading
+import time
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+# ``gui_app.utils.bridge`` is safe to import without PySide6; it also puts
+# ``scripts/`` on sys.path so ``migrate_session`` becomes importable.
+from gui_app.utils.bridge import Bridge
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+SCRIPTS_DIR = PROJECT_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+try:
+    import migrate_session as legacy_session
+except Exception:  # pragma: no cover - only when scripts/ is unavailable
+    legacy_session = None
+
+CONFIG_FILE = PROJECT_ROOT / "auto_router_config.json"
+STATE_FILE = PROJECT_ROOT / "auto_router_state.json"
+LOG_DIR = PROJECT_ROOT / "auto_router_logs"
+
+FREE_MODEL_CHOICES: Dict[str, str] = dict(Bridge.TRACKED_FREE_MODELS)
+
+# A switch is useful, not free: it restarts the client and interrupts the
+# current AI turn.  Keep the default interval conservative.
+DEFAULT_POLL_SEC = 60
+DEFAULT_COOLDOWN_SEC = 300
+DEFAULT_MAX_SWITCHES_PER_DAY = 20
+
+
+def _now_ms() -> float:
+    return time.time() * 1000
+
+
+def _friendly_ts(ms: Optional[float]) -> str:
+    if not ms:
+        return "-"
+    try:
+        return datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return str(ms)
+
+
+@dataclass
+class RouterConfig:
+    """Persisted router settings (``auto_router_config.json``)."""
+
+    edition: str = "intl"
+    custom_dir: str = ""
+    model: str = "deepseek-v4.1-flash"
+    poll_interval_sec: int = DEFAULT_POLL_SEC
+    # Switch when the numeric remaining count is <= this value.  With the
+    # current client the count is unknown, so switching happens on cap.
+    safety_margin: int = 0
+    resume_session: bool = True
+    restart_app: bool = True
+    dry_run: bool = False
+    cooldown_sec: int = DEFAULT_COOLDOWN_SEC
+    max_switches_per_day: int = DEFAULT_MAX_SWITCHES_PER_DAY
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "RouterConfig":
+        defaults = cls()
+        values: Dict[str, Any] = {}
+        for f in cls.__dataclass_fields__:  # type: ignore[attr-defined]
+            if f in data:
+                values[f] = data[f]
+        # Clamp obviously wrong values instead of trusting the file blindly.
+        cfg = cls(**{**asdict(defaults), **values})
+        cfg.poll_interval_sec = max(10, int(cfg.poll_interval_sec or DEFAULT_POLL_SEC))
+        cfg.cooldown_sec = max(0, int(cfg.cooldown_sec or 0))
+        cfg.safety_margin = max(0, int(cfg.safety_margin or 0))
+        cfg.max_switches_per_day = max(1, int(cfg.max_switches_per_day or 1))
+        if cfg.model not in FREE_MODEL_CHOICES:
+            cfg.model = "deepseek-v4.1-flash"
+        if cfg.edition not in ("intl", "domestic"):
+            cfg.edition = "intl"
+        return cfg
+
+    @classmethod
+    def load(cls, path: Path = CONFIG_FILE) -> "RouterConfig":
+        try:
+            if path.exists():
+                return cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+        return cls()
+
+    def save(self, path: Path = CONFIG_FILE) -> None:
+        try:
+            path.write_text(json.dumps(asdict(self), indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+
+
+def resolve_edition_paths(edition: str, custom_dir: str = ""):
+    """Return the ``migrate_session.EditionPaths`` for an edition / custom dir."""
+    if legacy_session is None:
+        return None
+    ep = legacy_session.resolve_edition(edition)
+    if custom_dir and Path(custom_dir).exists():
+        from dataclasses import replace
+
+        root = Path(custom_dir).resolve()
+        ep = replace(
+            ep,
+            root=root,
+            db=root / "workbuddy.db",
+            memory_dir=root / "memory",
+            connectors_dir=root / "connectors",
+            tasks_dir=root / "tasks",
+            projects_dir=root / "projects",
+            sessions_dir=root / "sessions",
+            backup_dir=root / "migrate_backups",
+            account_snapshot=root / "storage" / "skeleton" / "account-snapshot.json",
+        )
+    return ep
+
+
+def select_session_for_handoff(
+    uid: str,
+    edition: str = "intl",
+    custom_dir: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Pick the conversation that should follow the account switch.
+
+    Prefer the most recent *titled* conversation: the newest untitled rows are
+    usually hidden/placeholder sessions, while the user's real task has a
+    title.  Fall back to the newest row if no titled session exists.
+    """
+    ep = resolve_edition_paths(edition, custom_dir)
+    if ep is None or not ep.db.exists() or not uid:
+        return None
+    try:
+        conn = sqlite3.connect(f"{ep.db.as_uri()}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            """
+            SELECT id,
+                   COALESCE(custom_title, title, '') AS title,
+                   COALESCE(last_activity_at, updated_at, created_at, 0) AS ts
+            FROM sessions
+            WHERE user_id = ?
+              AND (deleted_at IS NULL OR deleted_at < 0)
+            ORDER BY CASE WHEN TRIM(COALESCE(custom_title, title, '')) = '' THEN 1 ELSE 0 END,
+                     COALESCE(last_activity_at, updated_at, created_at, 0) DESC
+            LIMIT 1
+            """,
+            (uid,),
+        ).fetchone()
+        conn.close()
+        return dict(row) if row else None
+    except Exception:
+        return None
+
+
+def handoff_session(
+    session_id: str,
+    target_uid: str,
+    edition: str = "intl",
+    custom_dir: str = "",
+    log: Optional[Callable[[str], None]] = None,
+) -> Tuple[bool, str]:
+    """Move one conversation (and safely its group) to ``target_uid``.
+
+    WorkBuddy must be closed.  A normal single-session backup is written first
+    so the change can be rolled back with ``migrate_session.py --rollback``.
+    """
+    def _log(msg: str) -> None:
+        if log:
+            try:
+                log(msg)
+            except Exception:
+                pass
+
+    if legacy_session is None:
+        return False, "migrate_session module is unavailable."
+
+    ep = resolve_edition_paths(edition, custom_dir)
+    if ep is None or not ep.db.exists():
+        return False, f"WorkBuddy database not found: {getattr(ep, 'db', '-')}"
+
+    row = legacy_session.fetch_session_row(ep, session_id)
+    if not row:
+        return False, f"Session {session_id} not found."
+
+    sid = row.get("id", session_id)
+    old_uid = row.get("user_id") or ""
+    if old_uid == target_uid:
+        return True, f"Session {sid[:8]}… already belongs to the target account."
+
+    try:
+        bp = legacy_session.create_backup(ep, ep, row, None, sid, "intra", ep.backup_dir)
+        meta_file = bp / "meta.json"
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        meta["kind"] = "session_intra"
+        meta["source_user_id"] = old_uid
+        meta["target_user_id"] = target_uid
+        meta_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        return False, f"Failed to back up session {sid[:8]}…: {e}"
+
+    conn = None
+    try:
+        conn = legacy_session.connect_rw(ep.db)
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        space_id = row.get("space_id")
+        new_space_id = space_id
+        if space_id:
+            # A group shared with sessions that stay on the old account must
+            # not be stolen; ungroup the moved session instead.
+            remaining = conn.execute(
+                """
+                SELECT COUNT(*) FROM sessions
+                WHERE space_id = ? AND user_id = ? AND id <> ?
+                  AND (deleted_at IS NULL OR deleted_at < 0)
+                """,
+                (space_id, old_uid, sid),
+            ).fetchone()[0]
+            if remaining == 0:
+                conn.execute(
+                    "UPDATE spaces SET user_id = ? WHERE id = ? AND user_id = ?",
+                    (target_uid, space_id, old_uid),
+                )
+            else:
+                new_space_id = None
+                _log(f"Group {space_id[:8]}… is shared; leaving session ungrouped.")
+
+        conn.execute(
+            "UPDATE sessions SET user_id = ?, space_id = ? WHERE id = ?",
+            (target_uid, new_space_id, sid),
+        )
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        verified = conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE id = ? AND user_id = ?",
+            (sid, target_uid),
+        ).fetchone()[0]
+    except Exception as e:
+        return False, f"Failed to hand off session {sid[:8]}…: {e}"
+    finally:
+        if conn is not None:
+            conn.close()
+
+    if verified != 1:
+        return False, f"Handoff verification failed for session {sid[:8]}…."
+    _log(f"Handoff {sid[:8]}… → {target_uid[:8]}… (backup {bp.name}).")
+    return True, f"Handed off session {sid[:8]}… and backed it up to {bp.name}."
+
+
+@dataclass
+class RouterState:
+    """Small runtime state kept outside the config (cooldowns, history)."""
+
+    last_switch: Dict[str, float] = field(default_factory=dict)
+    history: List[Dict[str, Any]] = field(default_factory=list)
+
+    @classmethod
+    def load(cls, path: Path = STATE_FILE) -> "RouterState":
+        try:
+            if path.exists():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                return cls(
+                    last_switch={str(k): float(v) for k, v in (data.get("last_switch") or {}).items()},
+                    history=list(data.get("history") or []),
+                )
+        except Exception:
+            pass
+        return cls()
+
+    def save(self, path: Path = STATE_FILE) -> None:
+        try:
+            path.write_text(
+                json.dumps({"last_switch": self.last_switch, "history": self.history[-200:]},
+                           indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def switch_count_last_day(self, now: Optional[float] = None) -> int:
+        now = now or time.time()
+        return sum(1 for item in self.history if now - float(item.get("ts", 0)) < 86400)
+
+
+class AccountRouter:
+    """Quota watcher and account switcher."""
+
+    def __init__(
+        self,
+        config: Optional[RouterConfig] = None,
+        log_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self.config = config or RouterConfig.load()
+        self.log_cb = log_cb
+        self.state = RouterState.load()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._run_lock = threading.Lock()
+
+    # ------------------------------------------------------------------ logging
+    def log(self, message: str) -> None:
+        line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {message}"
+        if self.log_cb:
+            try:
+                self.log_cb(line)
+            except Exception:
+                pass
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            with open(LOG_DIR / f"{datetime.now().strftime('%Y-%m-%d')}.log", "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ queries
+    def current_account(self) -> Tuple[str, str]:
+        """Return ``(uid, nickname)`` from the client's account snapshot."""
+        workbuddy_dir = Bridge.resolve_workbuddy_dir(self.config.edition, self.config.custom_dir or None)
+        snap = workbuddy_dir / "storage" / "skeleton" / "account-snapshot.json"
+        try:
+            primary = json.loads(snap.read_text(encoding="utf-8")).get("primary") or {}
+            return primary.get("uid", "") or "", primary.get("nickname", "") or ""
+        except Exception:
+            return "", ""
+
+    def accounts(self) -> List[Dict[str, Any]]:
+        """Saved accounts with their current quota snapshot."""
+        saved = Bridge.get_saved_accounts(self.config.edition, self.config.custom_dir or None)
+        labels = Bridge.get_account_labels(self.config.edition, self.config.custom_dir or None)
+        current_uid, _ = self.current_account()
+
+        result: List[Dict[str, Any]] = []
+        for uid, info in saved.items():
+            quota = Bridge.get_account_quota(uid, self.config.edition, self.config.custom_dir or None)
+            result.append({
+                "uid": uid,
+                "email": info.get("email") or labels.get(uid, uid),
+                "mtime": info.get("mtime", 0),
+                "is_current": uid == current_uid,
+                "quota": quota,
+            })
+        return result
+
+    def _model_state(self, account: Dict[str, Any], model: Optional[str] = None) -> Dict[str, Any]:
+        model = model or self.config.model
+        return (account.get("quota", {}).get("models") or {}).get(model, {})
+
+    def _cooldown_ok(self, uid: str) -> bool:
+        last = self.state.last_switch.get(uid, 0)
+        return (time.time() - last) >= max(0, self.config.cooldown_sec)
+
+    # ---------------------------------------------------------------- decisions
+    def evaluate(self) -> Dict[str, Any]:
+        """Decide whether a switch is needed, without changing anything."""
+        model = self.config.model
+        model_name = FREE_MODEL_CHOICES.get(model, model)
+        current_uid, current_nick = self.current_account()
+        accounts = self.accounts()
+        current = next((a for a in accounts if a["uid"] == current_uid), None)
+        current_state = self._model_state(current, model) if current else {}
+
+        capped = bool(current_state.get("is_capped"))
+        remaining = current_state.get("remaining")
+        safety = max(0, self.config.safety_margin)
+        needs_switch = capped or (remaining is not None and remaining <= safety)
+
+        base: Dict[str, Any] = {
+            "model": model,
+            "model_name": model_name,
+            "current_uid": current_uid,
+            "current_email": (current.get("email") if current else "") or current_nick,
+            "current_quota": current_state,
+            "candidates": [],
+        }
+
+        if not current_uid:
+            return {**base, "action": "stay", "reason": "No signed-in account detected."}
+        if not current:
+            return {**base, "action": "stay", "reason": "Current account is not in saved_accounts."}
+        if not needs_switch:
+            if remaining is not None:
+                reason = f"{model_name} still has {remaining} request(s) left."
+            else:
+                reason = f"{model_name} quota is available on the current account."
+            return {**base, "action": "stay", "reason": reason}
+
+        if self.state.switch_count_last_day() >= self.config.max_switches_per_day:
+            return {
+                **base,
+                "action": "none",
+                "reason": f"Daily switch limit ({self.config.max_switches_per_day}) reached.",
+            }
+
+        candidates: List[Dict[str, Any]] = []
+        skipped: List[str] = []
+        for acc in accounts:
+            if acc["uid"] == current_uid:
+                continue
+            state = self._model_state(acc, model)
+            rem = state.get("remaining")
+            if state.get("is_capped"):
+                skipped.append(f"{acc['email']} (used up)")
+                continue
+            if rem is not None and rem <= safety:
+                skipped.append(f"{acc['email']} (only {rem} left)")
+                continue
+            if not self._cooldown_ok(acc["uid"]):
+                skipped.append(f"{acc['email']} (cooldown)")
+                continue
+            candidates.append(acc)
+
+        if not candidates:
+            return {
+                **base,
+                "action": "none",
+                "reason": "No other saved account has quota left"
+                          + (f"; skipped: {', '.join(skipped)}" if skipped else "."),
+                "skipped": skipped,
+            }
+
+        # Most remaining first; unknown counts are still usable, then rotate
+        # towards the least recently used account.
+        def _rank(acc: Dict[str, Any]):
+            state = self._model_state(acc, model)
+            rem = state.get("remaining")
+            return (0 if rem is not None else 1, -(rem or 0), acc.get("mtime", 0))
+
+        candidates.sort(key=_rank)
+        chosen = candidates[0]
+        chosen_state = self._model_state(chosen, model)
+        if capped:
+            reason = f"{model_name} is used up on {base['current_email']}."
+        else:
+            reason = f"{model_name} has only {remaining} request(s) left."
+
+        session = None
+        if self.config.resume_session:
+            session = select_session_for_handoff(
+                current_uid, self.config.edition, self.config.custom_dir
+            )
+
+        base.update({
+            "action": "switch",
+            "reason": reason,
+            "target_uid": chosen["uid"],
+            "target_email": chosen.get("email", chosen["uid"]),
+            "target_quota": chosen_state,
+            "session": session,
+            "skipped": skipped,
+            "candidates": [
+                {
+                    "uid": a["uid"],
+                    "email": a.get("email", a["uid"]),
+                    "remaining": self._model_state(a, model).get("remaining"),
+                    "capped": self._model_state(a, model).get("is_capped"),
+                }
+                for a in candidates[:8]
+            ],
+        })
+        return base
+
+    # ------------------------------------------------------------------ actions
+    def switch_to(
+        self,
+        target_uid: str,
+        session_id: Optional[str] = None,
+        session_title: str = "",
+    ) -> Tuple[bool, str]:
+        """Hand off the session, switch credentials and restart WorkBuddy."""
+        from gui_app.utils.process_helper import (
+            kill_workbuddy_processes,
+            launch_workbuddy,
+        )
+
+        if self.config.dry_run:
+            return False, "Dry run: account switch was not performed."
+
+        saved = Bridge.get_saved_accounts(self.config.edition, self.config.custom_dir or None)
+        if target_uid not in saved:
+            return False, f"Account {target_uid} has no saved credentials."
+
+        current_uid, current_nick = self.current_account()
+        target_email = saved[target_uid].get("email") or target_uid
+        if current_uid == target_uid:
+            return False, f"{target_email} is already the active account."
+
+        session_id = session_id or ""
+        if self.config.resume_session and not session_id:
+            picked = select_session_for_handoff(
+                current_uid, self.config.edition, self.config.custom_dir
+            )
+            if picked:
+                session_id = picked.get("id", "")
+                session_title = session_title or picked.get("title", "")
+
+        self.log(f"Switching account: {current_nick or current_uid} → {target_email}")
+        if session_id:
+            self.log(f"Resume target: {session_title or session_id} ({session_id[:8]}…)")
+
+        # 1. Close the client so the DB and auth files are not locked.
+        _killed, kill_msg = kill_workbuddy_processes()
+        self.log(kill_msg)
+        time.sleep(1.2)
+
+        # 2. Move the conversation before the new account starts.
+        handoff_msg = ""
+        if session_id:
+            ok, handoff_msg = handoff_session(
+                session_id,
+                target_uid,
+                self.config.edition,
+                self.config.custom_dir,
+                log=self.log,
+            )
+            self.log(handoff_msg)
+            if not ok:
+                self.log("⚠️ Handoff failed; switching anyway so the task is not blocked.")
+
+        # 3. Activate the target credentials + account snapshot.
+        ok, msg, target_email = Bridge.activate_account_files(
+            target_uid, self.config.edition, self.config.custom_dir or None
+        )
+        if not ok:
+            self.log(f"❌ {msg}")
+            if self.config.restart_app:
+                launch_workbuddy()
+            return False, msg
+
+        # 4. Restart the client under the new account.
+        if self.config.restart_app:
+            launched, launch_msg = launch_workbuddy()
+            self.log(launch_msg)
+        else:
+            launched = True
+
+        # 5. Remember the switch for cooldown / rate limiting.
+        now = time.time()
+        self.state.last_switch[target_uid] = now
+        self.state.history.append({
+            "ts": now,
+            "from": current_uid,
+            "to": target_uid,
+            "session_id": session_id,
+            "handoff": bool(handoff_msg and "Handed off" in handoff_msg),
+        })
+        self.state.save()
+
+        summary = f"Switched to {target_email}."
+        if session_id:
+            summary += f" Session {session_id[:8]}… handed over." if "Handed off" in handoff_msg \
+                else " Session handoff failed (see log)."
+        if self.config.restart_app and not launched:
+            summary += " WorkBuddy could not be restarted automatically."
+        return True, summary
+
+    def run_once(self) -> Dict[str, Any]:
+        """Evaluate quota and perform at most one switch.
+
+        The GUI ("Check now") and the monitor thread may call this at the same
+        time; a non-blocking lock makes sure only one switch is ever in flight.
+        """
+        if not self._run_lock.acquire(blocking=False):
+            return {"action": "none", "reason": "Another quota check is still running."}
+        try:
+            return self._run_once_locked()
+        finally:
+            self._run_lock.release()
+
+    def _run_once_locked(self) -> Dict[str, Any]:
+        decision = self.evaluate()
+        action = decision.get("action")
+
+        if action == "switch":
+            self.log(decision.get("reason", "Quota exhausted."))
+            if self.config.dry_run:
+                self.log(
+                    f"Dry run: would switch to {decision.get('target_email')} "
+                    f"and resume {((decision.get('session') or {}).get('title') or '-')}"
+                )
+            else:
+                ok, msg = self.switch_to(
+                    decision["target_uid"],
+                    session_id=(decision.get("session") or {}).get("id"),
+                    session_title=(decision.get("session") or {}).get("title", ""),
+                )
+                decision["switch_ok"] = ok
+                decision["switch_message"] = msg
+                self.log(msg)
+        elif action == "none":
+            self.log(decision.get("reason", "No eligible account."))
+        elif self.config.dry_run:
+            self.log(decision.get("reason", "No switch needed."))
+
+        return decision
+
+    # ------------------------------------------------------------------ monitor
+    def start(self) -> bool:
+        """Start the background monitor. Returns False if already running."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return False
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._loop, name="AutoAccountRouter", daemon=True
+            )
+            self._thread.start()
+        self.log(
+            f"Auto router started (model={self.config.model}, "
+            f"every {self.config.poll_interval_sec}s, dry_run={self.config.dry_run})."
+        )
+        return True
+
+    def stop(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            thread = self._thread
+            self._thread = None
+            self._stop_event.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout)
+        self.log("Auto router stopped.")
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.run_once()
+            except Exception as e:  # noqa: BLE001 - keep the monitor alive
+                self.log(f"Router error: {e!r}")
+            self._stop_event.wait(max(10, int(self.config.poll_interval_sec)))

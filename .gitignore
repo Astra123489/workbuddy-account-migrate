@@ -40,3 +40,13 @@ storage.json
 # ai
 /.workbuddy-ai
 /.workbuddy
+
+# GUI 本地状态 / 账号凭据（每台机器不同）
+saved_accounts/
+account_labels.json
+.workbuddy_exe_path
+
+# 自动路由器的本地配置与运行日志
+auto_router_config.json
+auto_router_state.json
+auto_router_logs/

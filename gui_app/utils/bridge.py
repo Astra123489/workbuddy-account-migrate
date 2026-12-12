@@ -1,0 +1,1226 @@
+"""Data bridge between the WorkBuddy migration scripts and the GUI.
+Provides thread-safe queries, data extraction, and runner methods.
+"""
+
+import os
+import sys
+import json
+import sqlite3
+import shutil
+import re
+import io
+import time
+from pathlib import Path
+from datetime import datetime, timedelta
+from typing import Dict, List, Optional, Any, Callable, Tuple
+
+# Ensure scripts directory is in sys.path
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+SCRIPTS_DIR = PROJECT_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+try:
+    import migrate as legacy_migrate
+except ImportError:
+    legacy_migrate = None
+
+try:
+    import migrate_session as legacy_session
+except ImportError:
+    legacy_session = None
+
+
+class OutputInterceptor(io.TextIOBase):
+    """Intercepts stream writes and dispatches to a log callback."""
+
+    def __init__(self, original_stream, log_cb: Optional[Callable[[str], None]] = None):
+        super().__init__()
+        self.original_stream = original_stream
+        self.log_cb = log_cb
+        self._buffer = ""
+
+    def write(self, s: str):
+        if self.original_stream:
+            try:
+                self.original_stream.write(s)
+                self.original_stream.flush()
+            except Exception:
+                pass
+
+        if self.log_cb:
+            self._buffer += s
+            if "\n" in self._buffer:
+                lines = self._buffer.split("\n")
+                for line in lines[:-1]:
+                    self.log_cb(line)
+                self._buffer = lines[-1]
+        return len(s)
+
+    def flush(self):
+        if self.original_stream:
+            try:
+                self.original_stream.flush()
+            except Exception:
+                pass
+        if self._buffer and self.log_cb:
+            self.log_cb(self._buffer)
+            self._buffer = ""
+
+
+class Bridge:
+    """Core interface for accessing WorkBuddy data and executing operations."""
+
+    LABELS_FILE = PROJECT_ROOT / "account_labels.json"
+    SAVED_ACCOUNTS_DIR = PROJECT_ROOT / "saved_accounts"
+
+    @classmethod
+    def get_auth_dir(cls) -> Path:
+        """Get the platform-specific directory where WorkBuddy stores auth credentials."""
+        if sys.platform == "darwin":
+            return Path.home() / "Library" / "Application Support" / "CodeBuddyExtension" / "Data" / "Public" / "auth"
+        elif sys.platform == "win32":
+            local = os.environ.get("LOCALAPPDATA", "")
+            base = Path(local) if local else Path.home() / "AppData" / "Local"
+            return base / "CodeBuddyExtension" / "Data" / "Public" / "auth"
+        else:
+            return Path.home() / ".local" / "share" / "CodeBuddyExtension" / "Data" / "Public" / "auth"
+
+    @classmethod
+    def get_saved_accounts(cls, edition: str = "intl", custom_dir: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+        """Discover, archive, and sync all saved account credentials."""
+        cls.SAVED_ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
+        labels = cls.get_account_labels(edition, custom_dir)
+        auth_dir = cls.get_auth_dir()
+
+        saved: Dict[str, Dict[str, Any]] = {}
+
+        # 1. Read existing from SAVED_ACCOUNTS_DIR
+        for f in cls.SAVED_ACCOUNTS_DIR.glob("*.info"):
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+                acc = data.get("account", {})
+                uid = acc.get("uid")
+                if uid:
+                    saved[uid] = {
+                        "uid": uid,
+                        "email": labels.get(uid, acc.get("nickname", "")),
+                        "uin": acc.get("uin", ""),
+                        "mtime": f.stat().st_mtime,
+                        "file": str(f),
+                    }
+            except Exception:
+                pass
+
+        # 2. Sync from CodeBuddyExtension/Data/Public/auth
+        if auth_dir.exists():
+            for f in auth_dir.glob("*.info"):
+                try:
+                    data = json.loads(f.read_text(encoding="utf-8"))
+                    acc = data.get("account", {})
+                    uid = acc.get("uid")
+                    if uid:
+                        mtime = f.stat().st_mtime
+                        if uid not in saved or mtime >= saved[uid]["mtime"]:
+                            target_f = cls.SAVED_ACCOUNTS_DIR / f"{uid}.info"
+                            shutil.copy2(f, target_f)
+                            saved[uid] = {
+                                "uid": uid,
+                                "email": labels.get(uid, acc.get("nickname", "")),
+                                "uin": acc.get("uin", ""),
+                                "mtime": mtime,
+                                "file": str(target_f),
+                            }
+                except Exception:
+                    pass
+
+        # Sort by most recently used first
+        sorted_saved = dict(sorted(saved.items(), key=lambda item: item[1].get("mtime", 0), reverse=True))
+
+        # Save index.json
+        try:
+            (cls.SAVED_ACCOUNTS_DIR / "index.json").write_text(
+                json.dumps(sorted_saved, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception:
+            pass
+
+        return sorted_saved
+
+    @staticmethod
+    def format_last_used(ts: float, is_current: bool = False) -> str:
+        """Format timestamp into a user-friendly 'Last Used' string."""
+        if not ts or ts <= 0:
+            return "Never"
+        try:
+            dt = datetime.fromtimestamp(ts)
+            if is_current:
+                return f"Active Now ({dt.strftime('%H:%M')})"
+            now = datetime.now()
+            diff = now - dt
+            if dt.date() == now.date():
+                return f"Today, {dt.strftime('%H:%M')}"
+            elif dt.date() == (now.date() - timedelta(days=1)):
+                return f"Yesterday, {dt.strftime('%H:%M')}"
+            elif diff.days < 7:
+                return f"{dt.strftime('%a, %b %d')} ({dt.strftime('%H:%M')})"
+            else:
+                return dt.strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            return "Never"
+
+    # Free / zero-credit models worth tracking. ``deepseek-v4.1-flash`` is the
+    # current 0-credit model (``credits: x0.00`` in wb-product-config.json);
+    # the others are kept for older clients / promotions.
+    TRACKED_FREE_MODELS = {
+        "deepseek-v4.1-flash": "DeepSeek-V4.1-Flash",
+        "hy4-flash-free": "HY4-Flash (Free)",
+        "hy4-flash": "HY4-Flash",
+        "glm-5.3-flash": "GLM-5.3-Flash",
+        "gemini-3.5-flash": "Gemini-3.5-Flash",
+    }
+
+    @staticmethod
+    def _free_model_key(model_id: str) -> Optional[str]:
+        """Map a WorkBuddy rate-limit model ID onto one of the tracked free models.
+
+        WorkBuddy is not consistent about the exact ID it writes to
+        ``model-rate-limit-cap.json`` (e.g. hy4-flash / hy-4-flash /
+        hunyuan-4-flash), so match on the distinctive parts of the name.
+        """
+        low = (model_id or "").lower()
+        # DeepSeek V4.1 Flash is the 0-credit model; the ``-sg`` variant is a
+        # different, paid routing endpoint and must not share its cap bucket.
+        if "deepseek" in low and "flash" in low and "-sg" not in low:
+            return "deepseek-v4.1-flash"
+        if ("hy4" in low or "hunyuan" in low or (low.startswith("hy") and "flash" in low)):
+            if "free" in low:
+                return "hy4-flash-free"
+            return "hy4-flash"
+        if "glm" in low:
+            return "glm-5.3-flash"
+        if "gemini" in low:
+            return "gemini-3.5-flash"
+        return None
+
+    @staticmethod
+    def _iter_cap_entries(data: Any):
+        """Yield ``(model_id, bucket)`` from a ``model-rate-limit-cap`` payload.
+
+        Two layouts exist in the wild:
+
+        * legacy localStorage: ``{accountKey: {modelId: {resetAt, optedIn}}}``
+        * current per-user storage: ``{modelId: {resetAt, optedIn}}``
+
+        A bucket itself is a dict containing ``resetAt`` / ``optedIn`` /
+        ``remaining``; anything else is treated as another nesting level.
+        """
+        if not isinstance(data, dict):
+            return
+
+        def is_bucket(value: Any) -> bool:
+            return isinstance(value, dict) and any(
+                k in value for k in ("resetAt", "optedIn", "remaining", "remain")
+            )
+
+        for key, value in data.items():
+            if is_bucket(value):
+                yield str(key), value
+            elif isinstance(value, dict):
+                for m_id, m_data in value.items():
+                    if is_bucket(m_data):
+                        yield str(m_id), m_data
+
+    @classmethod
+    def get_account_quota(cls, uid: str, edition: str = "intl", custom_dir: Optional[str] = None) -> Dict[str, Any]:
+        """Inspect and parse free model daily quota and rate limit status for an account."""
+        workbuddy_dir = cls.resolve_workbuddy_dir(edition, custom_dir)
+        storage_dir = workbuddy_dir / "storage"
+        now_ms = time.time() * 1000
+
+        # The renderer stores the cap under the scoped storage key
+        # ``model-rate-limit-cap``; older builds may append ``.json``.
+        cap_files: List[Path] = []
+        for pattern in (
+            f"user-{uid}-*/scoped/*/model-rate-limit-cap.json",
+            f"user-{uid}-*/scoped/*/model-rate-limit-cap",
+            f"user-{uid}-*/model-rate-limit-cap.json",
+            f"user-{uid}-*/model-rate-limit-cap",
+        ):
+            cap_files.extend(storage_dir.glob(pattern))
+        cap_files = list(dict.fromkeys(cap_files))
+
+        tracked_models: Dict[str, Dict[str, Any]] = {
+            key: {
+                "name": name,
+                "is_capped": False,
+                "status": "available",
+                "status_str": "🟢 Available",
+                "remaining": None,
+                "reset_at": None,
+                "reset_friendly": None,
+                "reset_dt_str": None,
+            }
+            for key, name in cls.TRACKED_FREE_MODELS.items()
+        }
+
+        if cap_files:
+            for cf in cap_files:
+                try:
+                    data = json.loads(cf.read_text(encoding="utf-8"))
+                    for m_id, m_data in cls._iter_cap_entries(data):
+                        canonical_key = cls._free_model_key(m_id)
+                        if not canonical_key:
+                            continue  # ignore untracked/retired models (e.g. paid DeepSeek-SG)
+
+                        reset_at = m_data.get("resetAt")
+                        has_reset = bool(reset_at) and isinstance(reset_at, (int, float))
+
+                        # The current client only persists ``resetAt``; newer
+                        # payloads may also carry a remaining count. Keep it
+                        # optional so the router can use it when present.
+                        remaining = m_data.get("remaining", m_data.get("remain"))
+                        try:
+                            remaining = int(remaining) if remaining is not None else None
+                        except (TypeError, ValueError):
+                            remaining = None
+
+                        if not has_reset and remaining is None:
+                            continue
+
+                        reset_dt = datetime.fromtimestamp(reset_at / 1000) if has_reset else None
+                        is_capped = bool(has_reset and now_ms < reset_at) or (
+                            remaining is not None and remaining <= 0
+                        )
+
+                        now_dt = datetime.now()
+                        if reset_dt:
+                            if reset_dt.date() == now_dt.date():
+                                reset_friendly = f"Today, {reset_dt.strftime('%H:%M')}"
+                            elif reset_dt.date() == (now_dt.date() + timedelta(days=1)):
+                                reset_friendly = f"Tomorrow, {reset_dt.strftime('%H:%M')}"
+                            elif reset_dt.date() == (now_dt.date() - timedelta(days=1)):
+                                reset_friendly = f"Yesterday, {reset_dt.strftime('%H:%M')}"
+                            else:
+                                reset_friendly = reset_dt.strftime("%Y-%m-%d %H:%M")
+                        else:
+                            reset_friendly = None
+
+                        if is_capped:
+                            if reset_dt:
+                                status_str = f"🔴 Used Up (Resets {reset_dt.strftime('%H:%M')})"
+                            else:
+                                status_str = "🔴 Used Up"
+                            status = "exhausted"
+                        else:
+                            status_str = (
+                                f"🟢 Available ({remaining} left)"
+                                if remaining is not None else "🟢 Available"
+                            )
+                            status = "available"
+
+                        tracked_models[canonical_key] = {
+                            "name": tracked_models[canonical_key]["name"],
+                            "is_capped": is_capped,
+                            "status": status,
+                            "status_str": status_str,
+                            "remaining": remaining,
+                            "reset_at": reset_at if has_reset else None,
+                            "reset_friendly": reset_friendly,
+                            "reset_dt_str": (
+                                reset_dt.strftime("%Y-%m-%d %H:%M:%S") if reset_dt else None
+                            ),
+                        }
+                except Exception:
+                    pass
+
+        hy = tracked_models.get("hy4-flash", {})
+        return {
+            "uid": uid,
+            "is_capped": hy.get("is_capped", False),
+            "status": hy.get("status", "available"),
+            "status_str": hy.get("status_str", "🟢 Available"),
+            "reset_friendly": hy.get("reset_friendly"),
+            "reset_dt_str": hy.get("reset_dt_str"),
+            "models": tracked_models,
+        }
+
+    @classmethod
+    def activate_account_files(
+        cls,
+        target_uid: str,
+        edition: str = "intl",
+        custom_dir: Optional[str] = None,
+    ) -> Tuple[bool, str, str]:
+        """Write target credentials and the account snapshot into the active profile.
+
+        The caller must ensure WorkBuddy is **not running** (the client holds
+        these files open). Returns ``(ok, message, email)``.
+        """
+        import time
+
+        saved = cls.get_saved_accounts(edition, custom_dir)
+        if target_uid not in saved:
+            return False, f"Account credentials for {target_uid} not found in saved accounts.", ""
+
+        target_info_file = Path(saved[target_uid]["file"])
+        if not target_info_file.exists():
+            return False, f"Credentials file {target_info_file} is missing.", ""
+
+        try:
+            target_data = json.loads(target_info_file.read_text(encoding="utf-8"))
+        except Exception as e:
+            return False, f"Failed to parse credentials for {target_uid}: {e}", ""
+
+        target_acc = target_data.get("account", {})
+        labels = cls.get_account_labels(edition, custom_dir)
+        target_email = labels.get(target_uid, target_acc.get("nickname", target_uid))
+
+        # Determine auth filename and active auth file
+        auth_dir = cls.get_auth_dir()
+        auth_dir.mkdir(parents=True, exist_ok=True)
+        auth_filename = "workbuddy-desktop-ai.info" if edition == "intl" else "workbuddy-desktop.info"
+        active_auth_file = auth_dir / auth_filename
+
+        cls.SAVED_ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
+
+        # Save current active session into saved_accounts before overwriting
+        if active_auth_file.exists():
+            try:
+                curr_data = json.loads(active_auth_file.read_text(encoding="utf-8"))
+                curr_uid = curr_data.get("account", {}).get("uid")
+                if curr_uid:
+                    shutil.copy2(active_auth_file, cls.SAVED_ACCOUNTS_DIR / f"{curr_uid}.info")
+            except Exception:
+                pass
+
+        # Write target credentials to active auth file
+        shutil.copy2(target_info_file, active_auth_file)
+
+        # Remove any logged-out marker
+        logout_marker = auth_dir / f"{auth_filename}.logged-out"
+        if logout_marker.exists():
+            try:
+                logout_marker.unlink()
+            except Exception:
+                pass
+
+        # Update account-snapshot.json in WorkBuddy data directory
+        workbuddy_dir = cls.resolve_workbuddy_dir(edition, custom_dir)
+        skel_dir = workbuddy_dir / "storage" / "skeleton"
+        skel_dir.mkdir(parents=True, exist_ok=True)
+        snapshot_file = skel_dir / "account-snapshot.json"
+
+        snapshot_content = {
+            "primary": {
+                "version": 1,
+                "uid": target_uid,
+                "nickname": target_email,
+                "type": target_acc.get("type", "personal"),
+                "editionType": target_acc.get("editionType", "free"),
+                "isPro": target_acc.get("isPro", False),
+                "isAdmin": target_acc.get("isAdmin", False),
+                "oneidAccountId": target_acc.get("oneidAccountId", ""),
+                "enableArdotDesign": target_acc.get("enableArdotDesign", False),
+                "savedAt": int(time.time() * 1000),
+            }
+        }
+        try:
+            snapshot_file.write_text(json.dumps(snapshot_content, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception as e:
+            return False, f"Failed to update account-snapshot.json: {e}", ""
+
+        # Update last_used mtime for target_uid in saved_accounts
+        try:
+            now_ts = time.time()
+            if target_uid in saved:
+                saved[target_uid]["mtime"] = now_ts
+            idx_file = cls.SAVED_ACCOUNTS_DIR / "index.json"
+            sorted_saved = dict(sorted(saved.items(), key=lambda item: item[1].get("mtime", 0), reverse=True))
+            idx_file.write_text(json.dumps(sorted_saved, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+        return True, f"Activated credentials for {target_email}.", target_email
+
+    @classmethod
+    def switch_active_account(
+        cls,
+        target_uid: str,
+        edition: str = "intl",
+        custom_dir: Optional[str] = None,
+        restart_app: bool = True,
+    ) -> Tuple[bool, str]:
+        """Switch the signed-in account in WorkBuddy to target_uid without manual login."""
+        from gui_app.utils.process_helper import kill_workbuddy_processes, launch_workbuddy
+        import time
+
+        # Validate before killing the client.
+        saved = cls.get_saved_accounts(edition, custom_dir)
+        if target_uid not in saved:
+            return False, f"Account credentials for {target_uid} not found in saved accounts."
+
+        # 1. Close running WorkBuddy processes to avoid file locks
+        kill_workbuddy_processes()
+        time.sleep(1.2)
+
+        # 2-6. Write credentials + snapshot while the client is closed
+        ok, msg, target_email = cls.activate_account_files(target_uid, edition, custom_dir)
+        if not ok:
+            return False, msg
+
+        # 7. Re-launch WorkBuddy if requested
+        if restart_app:
+            ok, launch_msg = launch_workbuddy()
+            if ok:
+                return True, f"Successfully switched WorkBuddy login to {target_email} and restarted WorkBuddy."
+            else:
+                return True, f"Switched login to {target_email}. Please launch WorkBuddy manually ({launch_msg})."
+
+        return True, f"Successfully switched WorkBuddy login to {target_email}."
+
+    @classmethod
+    def get_account_labels(cls, edition: str = "intl", custom_dir: Optional[str] = None) -> Dict[str, str]:
+        """Load and auto-discover account labels (Gmails / nicknames) for each user_id."""
+        labels: Dict[str, str] = {}
+        if cls.LABELS_FILE.exists():
+            try:
+                with open(cls.LABELS_FILE, "r", encoding="utf-8") as f:
+                    labels = json.load(f)
+            except Exception:
+                labels = {}
+
+        workbuddy_dir = cls.resolve_workbuddy_dir(edition, custom_dir)
+        # 1. Check account-snapshot.json
+        snap = workbuddy_dir / "storage" / "skeleton" / "account-snapshot.json"
+        if snap.exists():
+            try:
+                p = json.loads(snap.read_text(encoding="utf-8")).get("primary", {})
+                if p.get("uid") and p.get("nickname"):
+                    labels[p["uid"]] = p["nickname"]
+            except Exception:
+                pass
+
+        # 2. Fast scan of targeted log files
+        log_dir = workbuddy_dir / "logs"
+        if log_dir.exists():
+            u_re = re.compile(r'\\?\"?userId\\?\"?\s*:\s*\\?\"?([0-9a-fA-F-]{36})\\?\"?')
+            m_re = re.compile(r'\\?\"?user(?:name|Nickname)\\?\"?\s*:\s*\\?\"?([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)\\?\"?')
+            targets = (
+                list(log_dir.glob("main*.log")) +
+                list(log_dir.glob("*/*macrowheel*.log")) +
+                list(log_dir.glob("*/*unknown-workspace*.log")) +
+                list(log_dir.glob("*/*workbuddyMainThread*.log")) +
+                list(log_dir.glob("*/WorkBuddyAI*.log"))
+            )
+            for f in targets:
+                try:
+                    with open(f, "r", encoding="utf-8", errors="ignore") as fp:
+                        for line in fp:
+                            if "userId" in line and "@" in line:
+                                u = u_re.search(line)
+                                m = m_re.search(line)
+                                if u and m:
+                                    uid = u.group(1)
+                                    mail = m.group(1)
+                                    if uid not in labels:
+                                        labels[uid] = mail
+                except Exception:
+                    pass
+
+        # Save merged cache
+        try:
+            with open(cls.LABELS_FILE, "w", encoding="utf-8") as f:
+                json.dump(labels, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+        return labels
+
+    @classmethod
+    def set_account_label(cls, uid: str, label: str):
+        """Save a custom Gmail or label for a user_id."""
+        labels = {}
+        if cls.LABELS_FILE.exists():
+            try:
+                with open(cls.LABELS_FILE, "r", encoding="utf-8") as f:
+                    labels = json.load(f)
+            except Exception:
+                labels = {}
+        labels[uid] = label.strip()
+        try:
+            with open(cls.LABELS_FILE, "w", encoding="utf-8") as f:
+                json.dump(labels, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+    @staticmethod
+    def get_home() -> Path:
+        env = os.environ.get("WORKBUDDY_MIGRATE_HOME")
+        return Path(env) if env else Path.home()
+
+    @classmethod
+    def resolve_workbuddy_dir(cls, edition: str = "intl", custom_dir: Optional[str] = None) -> Path:
+        """Resolve the root directory for a given edition or custom path."""
+        if custom_dir and Path(custom_dir).exists():
+            return Path(custom_dir).resolve()
+        home = cls.get_home()
+        if edition == "domestic":
+            return home / ".workbuddy"
+        else:
+            return home / ".workbuddy-ai"
+
+    @classmethod
+    def get_diagnose_info(cls, edition: str = "intl", custom_dir: Optional[str] = None) -> Dict[str, Any]:
+        """Collect diagnostic and account distribution information."""
+        workbuddy_dir = cls.resolve_workbuddy_dir(edition, custom_dir)
+        db_path = workbuddy_dir / "workbuddy.db"
+        memory_dir = workbuddy_dir / "memory"
+        connectors_dir = workbuddy_dir / "connectors"
+        account_snapshot = workbuddy_dir / "storage" / "skeleton" / "account-snapshot.json"
+
+        client_login_uid = ""
+        client_nickname = ""
+        if account_snapshot.exists():
+            try:
+                with open(account_snapshot, encoding="utf-8") as f:
+                    snap_data = json.load(f)
+                primary = snap_data.get("primary") or {}
+                client_login_uid = primary.get("uid", "") or ""
+                client_nickname = primary.get("nickname", "") or ""
+            except Exception:
+                pass
+
+        storage_json_uid = ""
+        storage_candidates = []
+        home = cls.get_home()
+        if sys.platform == "darwin":
+            storage_candidates.append(home / "Library" / "Application Support" / "WorkBuddy" / "User" / "globalStorage" / "storage.json")
+        elif sys.platform == "win32":
+            appdata = os.environ.get("APPDATA", "")
+            base = Path(appdata) if appdata else home / "AppData" / "Roaming"
+            storage_candidates.append(base / "WorkBuddy" / "User" / "globalStorage" / "storage.json")
+        else:
+            config_home = os.environ.get("XDG_CONFIG_HOME", str(home / ".config"))
+            storage_candidates.append(Path(config_home) / "WorkBuddy" / "User" / "globalStorage" / "storage.json")
+
+        for p in storage_candidates:
+            if p.exists():
+                try:
+                    with open(p, encoding="utf-8") as f:
+                        storage_json_uid = json.load(f).get("genie.userId", "") or ""
+                    break
+                except Exception:
+                    pass
+
+        daemon_uid = ""
+        daemon_log = workbuddy_dir / "logs" / "daemon.log"
+        if daemon_log.exists():
+            try:
+                with open(daemon_log, "rb") as f:
+                    f.seek(0, os.SEEK_END)
+                    size = f.tell()
+                    f.seek(max(0, size - 200_000))
+                    tail = f.read().decode("utf-8", "ignore")
+                    for line in tail.splitlines():
+                        if "listSessions" in line:
+                            m = re.search(r'\\?"userId\\?"\s*:\s*\\?"([0-9a-fA-F-]{36})', line)
+                            if m:
+                                daemon_uid = m.group(1)
+            except Exception:
+                pass
+
+        all_uids = set()
+        session_counts: Dict[str, int] = {}
+        space_counts: Dict[str, int] = {}
+        db_space_ts: Dict[str, float] = {}
+
+        db_session_ts: Dict[str, float] = {}
+        if db_path.exists():
+            try:
+                conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+                cur = conn.cursor()
+                cur.execute("SELECT user_id, COUNT(*) FROM sessions WHERE user_id IS NOT NULL GROUP BY user_id")
+                for uid, count in cur.fetchall():
+                    if uid:
+                        all_uids.add(uid)
+                        session_counts[uid] = count
+                try:
+                    cur.execute("SELECT user_id, MAX(COALESCE(last_activity_at, updated_at, created_at)) FROM sessions WHERE user_id IS NOT NULL GROUP BY user_id")
+                    for uid, max_ts in cur.fetchall():
+                        if uid and max_ts:
+                            db_session_ts[uid] = float(max_ts) / 1000.0 if float(max_ts) > 1e11 else float(max_ts)
+                except Exception:
+                    pass
+                # Groups 也按 user_id 隔离；会话迁走但组留在旧账号时，这里能兜住空组账号
+                try:
+                    cur.execute("SELECT user_id, COUNT(*) FROM spaces WHERE user_id IS NOT NULL GROUP BY user_id")
+                    for uid, count in cur.fetchall():
+                        if uid:
+                            all_uids.add(uid)
+                            space_counts[uid] = count
+                    cur.execute("SELECT user_id, MAX(updated_at) FROM spaces WHERE user_id IS NOT NULL GROUP BY user_id")
+                    for uid, max_ts in cur.fetchall():
+                        if uid and max_ts:
+                            db_space_ts[uid] = float(max_ts) / 1000.0 if float(max_ts) > 1e11 else float(max_ts)
+                except Exception:
+                    pass
+                conn.close()
+            except Exception:
+                pass
+
+        memory_sizes: Dict[str, int] = {}
+        memory_mtimes: Dict[str, float] = {}
+        if memory_dir.exists():
+            for f in memory_dir.glob("*_memory.md"):
+                uid = f.stem.replace("_memory", "")
+                all_uids.add(uid)
+                try:
+                    memory_sizes[uid] = f.stat().st_size
+                    memory_mtimes[uid] = f.stat().st_mtime
+                except Exception:
+                    memory_sizes[uid] = 0
+
+        connector_info: Dict[str, Dict[str, int]] = {}
+        if connectors_dir.exists():
+            for d in connectors_dir.iterdir():
+                if d.is_dir() and d.name not in ("default", "skills") and not d.name.startswith("."):
+                    uid = d.name
+                    all_uids.add(uid)
+                    mcp_file = d / "mcp.json"
+                    states_file = d / "connector-states.json"
+                    mcps = 0
+                    conns = 0
+                    if mcp_file.exists():
+                        try:
+                            with open(mcp_file, encoding="utf-8") as f:
+                                mcps = len(json.load(f).get("mcpServers", {}))
+                        except Exception:
+                            pass
+                    if states_file.exists():
+                        try:
+                            with open(states_file, encoding="utf-8") as f:
+                                st = json.load(f)
+                                conns = len(st) if isinstance(st, dict) else 0
+                        except Exception:
+                            pass
+                    connector_info[uid] = {"mcp": mcps, "conn": conns}
+
+        if client_login_uid:
+            all_uids.add(client_login_uid)
+        if storage_json_uid:
+            all_uids.add(storage_json_uid)
+
+        labels = cls.get_account_labels(edition, custom_dir)
+        saved_accounts = cls.get_saved_accounts(edition, custom_dir)
+
+        accounts = []
+        for uid in sorted(all_uids):
+            mem_b = memory_sizes.get(uid, 0)
+            conn_d = connector_info.get(uid, {"mcp": 0, "conn": 0})
+            is_curr = (uid == client_login_uid) if client_login_uid else (uid == storage_json_uid)
+            email = labels.get(uid, "")
+            has_login = uid in saved_accounts
+
+            candidates = []
+            if has_login and "mtime" in saved_accounts[uid]:
+                candidates.append(saved_accounts[uid]["mtime"])
+            if uid in db_session_ts:
+                candidates.append(db_session_ts[uid])
+            if uid in db_space_ts:
+                candidates.append(db_space_ts[uid])
+            if uid in memory_mtimes:
+                candidates.append(memory_mtimes[uid])
+            if is_curr:
+                candidates.append(time.time())
+
+            last_used_ts = max(candidates) if candidates else 0.0
+            last_used_str = cls.format_last_used(last_used_ts, is_curr)
+
+            quota_info = cls.get_account_quota(uid, edition, custom_dir)
+
+            accounts.append({
+                "user_id": uid,
+                "email": email,
+                "has_saved_login": has_login,
+                "last_used_ts": last_used_ts,
+                "last_used_str": last_used_str,
+                "hy4_quota_str": quota_info["status_str"],
+                "hy4_is_capped": quota_info["is_capped"],
+                "quota_info": quota_info,
+                "sessions_count": session_counts.get(uid, 0),
+                "groups_count": space_counts.get(uid, 0),
+                "memory_size": mem_b,
+                "memory_str": f"{mem_b / 1024:.1f} KB" if mem_b > 0 else "-",
+                "mcp_count": conn_d["mcp"],
+                "conn_count": conn_d["conn"],
+                "conn_str": f"{conn_d['mcp']} mcp / {conn_d['conn']} conn",
+                "is_current": is_curr,
+            })
+
+        # Sort accounts by last used (current login pinned first, then most recently used descending)
+        accounts.sort(key=lambda a: (not a["is_current"], -a.get("last_used_ts", 0), -a["sessions_count"], -a.get("groups_count", 0)))
+
+        return {
+            "workbuddy_dir": str(workbuddy_dir),
+            "edition": edition,
+            "db_exists": db_path.exists(),
+            "client_login_uid": client_login_uid,
+            "client_nickname": client_nickname or labels.get(client_login_uid, ""),
+            "storage_json_uid": storage_json_uid,
+            "daemon_uid": daemon_uid,
+            "has_mismatch": bool(client_login_uid and storage_json_uid and client_login_uid != storage_json_uid),
+            "accounts": accounts,
+            "saved_accounts": saved_accounts,
+            "total_accounts": len(accounts),
+        }
+
+    @classmethod
+    def get_sessions(cls, edition: str = "intl", custom_dir: Optional[str] = None, query: str = "") -> List[Dict[str, Any]]:
+        """List sessions in the selected database."""
+        workbuddy_dir = cls.resolve_workbuddy_dir(edition, custom_dir)
+        db_path = workbuddy_dir / "workbuddy.db"
+        if not db_path.exists():
+            return []
+
+        labels = cls.get_account_labels(edition, custom_dir)
+
+        sessions = []
+        try:
+            conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            cur.execute("SELECT * FROM sessions ORDER BY last_activity_at DESC")
+            rows = [dict(r) for r in cur.fetchall()]
+            conn.close()
+        except Exception:
+            return []
+
+        q = (query or "").lower().strip()
+        for r in rows:
+            sid = r.get("id", "")
+            title = r.get("title", "") or "(Untitled session)"
+            cwd = r.get("cwd", "") or ""
+            uid = r.get("user_id", "") or ""
+            u_email = labels.get(uid, "")
+
+            if q:
+                if q not in sid.lower() and q not in title.lower() and q not in cwd.lower() and q not in uid.lower() and q not in u_email.lower():
+                    continue
+
+            last_ts = r.get("last_activity_at") or r.get("updated_at") or 0
+            last_time_str = "-"
+            if last_ts:
+                try:
+                    last_time_str = datetime.fromtimestamp(int(last_ts) / 1000).strftime("%Y-%m-%d %H:%M")
+                except Exception:
+                    last_time_str = str(last_ts)
+
+            created_ts = r.get("created_at") or 0
+            created_time_str = "-"
+            if created_ts:
+                try:
+                    created_time_str = datetime.fromtimestamp(int(created_ts) / 1000).strftime("%Y-%m-%d %H:%M")
+                except Exception:
+                    created_time_str = str(created_ts)
+
+            sessions.append({
+                "id": sid,
+                "title": title,
+                "user_id": uid,
+                "user_email": u_email,
+                "status": r.get("status", ""),
+                "cwd": cwd,
+                "created_at": created_time_str,
+                "last_activity_at": last_time_str,
+                "raw_last_activity": int(last_ts or 0),
+            })
+
+        return sessions
+
+    @classmethod
+    def get_session_details(cls, edition: str, session_id: str, custom_dir: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Get details of a single session."""
+        workbuddy_dir = cls.resolve_workbuddy_dir(edition, custom_dir)
+        db_path = workbuddy_dir / "workbuddy.db"
+        if not db_path.exists():
+            return None
+
+        row = None
+        try:
+            conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            conn.close()
+        except Exception:
+            return None
+
+        if not row:
+            return None
+
+        data = dict(row)
+        # Format times
+        last_ts = data.get("last_activity_at") or data.get("updated_at") or 0
+        if last_ts:
+            try:
+                data["last_activity_at"] = datetime.fromtimestamp(int(last_ts) / 1000).strftime("%Y-%m-%d %H:%M")
+            except Exception:
+                pass
+
+        # Check tasks / todos
+        tasks_exist = (workbuddy_dir / "tasks" / session_id).exists()
+        todos_exist = (workbuddy_dir / "todos" / f"{session_id}.json").exists()
+        data["has_tasks"] = tasks_exist or todos_exist
+        return data
+
+    @classmethod
+    def get_backups(cls, edition: Optional[str] = None, custom_dir: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Scan and retrieve all backups."""
+        backups = []
+        dirs_to_scan = []
+
+        if custom_dir:
+            dirs_to_scan.append(Path(custom_dir) / "migrate_backups")
+        else:
+            home = cls.get_home()
+            dirs_to_scan.append(home / ".workbuddy" / "migrate_backups")
+            dirs_to_scan.append(home / ".workbuddy-ai" / "migrate_backups")
+
+        labels = cls.get_account_labels(edition or "intl", custom_dir)
+
+        seen_tags = set()
+        for b_dir in dirs_to_scan:
+            if not b_dir.exists():
+                continue
+            for item in sorted(b_dir.iterdir(), reverse=True):
+                if not item.is_dir() or item.name in seen_tags:
+                    continue
+                seen_tags.add(item.name)
+                meta_file = item / "meta.json"
+                meta = {}
+                if meta_file.exists():
+                    try:
+                        with open(meta_file, encoding="utf-8") as f:
+                            meta = json.load(f)
+                    except Exception:
+                        pass
+
+                tag = item.name
+                created_at = meta.get("created_at") or meta.get("timestamp") or "-"
+                kind = meta.get("kind", "account" if "target_uid" in meta else "session")
+                source_uid = meta.get("source_uid", "")
+                target_uid = meta.get("target_uid", "")
+                session_id = meta.get("session_id", "")
+
+                has_db = (item / "workbuddy.db").exists() or (item / "snapshot_src.db").exists()
+                has_mem = any(item.glob("*_memory.md"))
+                has_conn = any(d.is_dir() and d.name not in ("files", "edge-sync") for d in item.iterdir())
+                has_edge = (item / "edge-sync").exists()
+
+                backups.append({
+                    "tag": tag,
+                    "path": str(item),
+                    "created_at": created_at,
+                    "kind": kind,
+                    "kind_label": "Single Session" if kind.startswith("session") else "Full Account Merge",
+                    "source_uid": source_uid,
+                    "source_email": labels.get(source_uid, ""),
+                    "target_uid": target_uid,
+                    "target_email": labels.get(target_uid, ""),
+                    "session_id": session_id,
+                    "has_db": has_db,
+                    "has_mem": has_mem,
+                    "has_conn": has_conn,
+                    "has_edge": has_edge,
+                    "meta": meta,
+                })
+
+        return backups
+
+    @classmethod
+    def get_tasks(cls, edition: str = "intl", custom_dir: Optional[str] = None) -> List[Dict[str, Any]]:
+        """List historical tasks and todos."""
+        workbuddy_dir = cls.resolve_workbuddy_dir(edition, custom_dir)
+        tasks_dir = workbuddy_dir / "tasks"
+        todos_dir = workbuddy_dir / "todos"
+        db_path = workbuddy_dir / "workbuddy.db"
+
+        titles: Dict[str, str] = {}
+        if db_path.exists():
+            try:
+                conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+                cur = conn.cursor()
+                for sid, title in cur.execute("SELECT id, title FROM sessions"):
+                    titles[sid] = title or "(Untitled session)"
+                conn.close()
+            except Exception:
+                pass
+
+        results = []
+        found_sids = set()
+
+        if tasks_dir.exists():
+            for d in tasks_dir.iterdir():
+                if d.is_dir():
+                    sid = d.name
+                    found_sids.add(sid)
+                    count = len(list(d.glob("*.json")))
+                    results.append({
+                        "session_id": sid,
+                        "session_title": titles.get(sid, "(Unknown session)"),
+                        "type": "tasks",
+                        "count": count,
+                        "path": str(d),
+                    })
+
+        if todos_dir.exists():
+            for f in todos_dir.glob("*.json"):
+                sid = f.stem
+                if sid not in found_sids:
+                    results.append({
+                        "session_id": sid,
+                        "session_title": titles.get(sid, "(Unknown session)"),
+                        "type": "todos",
+                        "count": 1,
+                        "path": str(f),
+                    })
+
+        return results
+
+    # ================= Runners =================
+
+    @classmethod
+    def run_account_migration(
+        cls,
+        edition: str,
+        source_uid: str,
+        target_uid: str,
+        reset_mapping: bool = True,
+        custom_dir: Optional[str] = None,
+        log_cb: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        """Run full account data migration."""
+        if not legacy_migrate:
+            if log_cb:
+                log_cb("❌ Module migrate.py not found")
+            return False
+
+        old_stdout = sys.stdout
+        old_stderr = sys.stderr
+        interceptor = OutputInterceptor(old_stdout, log_cb)
+        sys.stdout = interceptor
+        sys.stderr = interceptor
+
+        try:
+            target_path = cls.resolve_workbuddy_dir(edition, custom_dir)
+            legacy_migrate._set_workbuddy_dir(target_path)
+
+            if log_cb:
+                log_cb("🚀 Starting full account data merge...")
+                log_cb(f"   Data Directory: {target_path}")
+                log_cb(f"   Source Account: {source_uid}")
+                log_cb(f"   Target Account: {target_uid}")
+                log_cb(f"   Reset Cloud Mapping: {'Yes' if reset_mapping else 'No'}\n")
+
+            legacy_migrate.migrate(
+                source_uid=source_uid,
+                target_uid=target_uid,
+                skip_confirm=True,
+                target_is_manual=True,
+                reset_mapping=reset_mapping,
+            )
+            interceptor.flush()
+            if log_cb:
+                log_cb("\n✨ Full account merge completed successfully!")
+            return True
+        except Exception as e:
+            if log_cb:
+                log_cb(f"\n❌ Execution failed: {e}")
+            return False
+        finally:
+            sys.stdout = old_stdout
+            sys.stderr = old_stderr
+
+    @classmethod
+    def run_repair_groups(
+        cls,
+        edition: str,
+        target_uid: str,
+        custom_dir: Optional[str] = None,
+        log_cb: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        """Re-adopt Groups left behind by older migrations (sessions already moved)."""
+        if not legacy_migrate:
+            if log_cb:
+                log_cb("❌ Module migrate.py not found")
+            return False
+
+        old_stdout = sys.stdout
+        old_stderr = sys.stderr
+        interceptor = OutputInterceptor(old_stdout, log_cb)
+        sys.stdout = interceptor
+        sys.stderr = interceptor
+
+        try:
+            target_path = cls.resolve_workbuddy_dir(edition, custom_dir)
+            legacy_migrate._set_workbuddy_dir(target_path)
+
+            if log_cb:
+                log_cb("🧩 Repairing Groups left behind by previous migrations...")
+                log_cb(f"   Data Directory: {target_path}")
+                log_cb(f"   Target Account: {target_uid}\n")
+
+            legacy_migrate.repair_groups(target_uid)
+            interceptor.flush()
+            if log_cb:
+                log_cb("\n✨ Group repair completed!")
+            return True
+        except Exception as e:
+            if log_cb:
+                log_cb(f"\n❌ Execution failed: {e}")
+            return False
+        finally:
+            sys.stdout = old_stdout
+            sys.stderr = old_stderr
+
+    @classmethod
+    def run_session_migration(
+        cls,
+        from_edition: str,
+        to_edition: str,
+        session_id: str,
+        mode: str = "copy",
+        on_conflict: str = "overwrite",
+        dry_run: bool = False,
+        target_uid: Optional[str] = None,
+        log_cb: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        """Run single session migration."""
+        if not legacy_session:
+            if log_cb:
+                log_cb("❌ Module migrate_session.py not found")
+            return False
+
+        old_stdout = sys.stdout
+        old_stderr = sys.stderr
+        interceptor = OutputInterceptor(old_stdout, log_cb)
+        sys.stdout = interceptor
+        sys.stderr = interceptor
+
+        try:
+            src_ep = legacy_session.resolve_edition(from_edition)
+            dst_ep = legacy_session.resolve_edition(to_edition)
+
+            if log_cb:
+                log_cb("🚀 Starting single session migration...")
+                log_cb(f"   Source Edition: {src_ep.label} ({src_ep.root})")
+                log_cb(f"   Target Edition: {dst_ep.label} ({dst_ep.root})")
+                log_cb(f"   Session ID:     {session_id}")
+                log_cb(f"   Mode:           {mode} ({'Keep source session' if mode == 'copy' else 'Delete from source'})")
+                log_cb(f"   Conflict Action: {on_conflict}\n")
+
+            legacy_session.do_migrate(
+                src_ep=src_ep,
+                dst_ep=dst_ep,
+                sid=session_id,
+                mode=mode,
+                on_conflict=on_conflict,
+                dry_run=dry_run,
+                assume_yes=True,
+                target_uid=target_uid,
+            )
+            interceptor.flush()
+            if log_cb:
+                log_cb("\n✨ Single session migration operation completed!")
+            return True
+        except Exception as e:
+            if log_cb:
+                log_cb(f"\n❌ Execution failed: {e}")
+            return False
+        finally:
+            sys.stdout = old_stdout
+            sys.stderr = old_stderr
+
+    @classmethod
+    def run_rollback(
+        cls,
+        backup_tag: str,
+        kind: str = "account",
+        custom_dir: Optional[str] = None,
+        log_cb: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        """Run rollback to a specific backup tag."""
+        old_stdout = sys.stdout
+        old_stderr = sys.stderr
+        interceptor = OutputInterceptor(old_stdout, log_cb)
+        sys.stdout = interceptor
+        sys.stderr = interceptor
+
+        try:
+            if log_cb:
+                log_cb(f"🔙 Starting rollback for backup: {backup_tag}...")
+
+            if kind.startswith("session") and legacy_session:
+                bp = legacy_session.load_backup(backup_tag)
+                if not bp:
+                    if log_cb:
+                        log_cb(f"❌ Backup not found: {backup_tag}")
+                    return False
+                legacy_session.do_rollback(bp, assume_yes=True)
+            elif legacy_migrate:
+                if custom_dir:
+                    legacy_migrate._set_workbuddy_dir(custom_dir)
+                legacy_migrate.rollback(backup_tag, skip_confirm=True)
+            else:
+                if log_cb:
+                    log_cb("❌ Module not available for rollback.")
+                return False
+
+            interceptor.flush()
+            if log_cb:
+                log_cb(f"\n✅ Successfully rolled back to backup {backup_tag}!")
+            return True
+        except Exception as e:
+            if log_cb:
+                log_cb(f"\n❌ Rollback failed: {e}")
+            return False
+        finally:
+            sys.stdout = old_stdout
+            sys.stderr = old_stderr
+
+    @classmethod
+    def run_restore_tasks(
+        cls,
+        edition: str,
+        target_session_id: Optional[str] = None,
+        custom_dir: Optional[str] = None,
+        log_cb: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        """Restore historical tasks to a session."""
+        if not legacy_migrate:
+            return False
+
+        old_stdout = sys.stdout
+        old_stderr = sys.stderr
+        interceptor = OutputInterceptor(old_stdout, log_cb)
+        sys.stdout = interceptor
+        sys.stderr = interceptor
+
+        try:
+            target_path = cls.resolve_workbuddy_dir(edition, custom_dir)
+            legacy_migrate._set_workbuddy_dir(target_path)
+            if log_cb:
+                log_cb(f"📋 Restoring tasks to Session: {target_session_id or 'all'}...")
+
+            legacy_migrate.restore_tasks(target_session_id=target_session_id, skip_confirm=True)
+            interceptor.flush()
+            if log_cb:
+                log_cb("\n✅ Tasks restoration completed!")
+            return True
+        except Exception as e:
+            if log_cb:
+                log_cb(f"\n❌ Tasks restoration failed: {e}")
+            return False
+        finally:
+            sys.stdout = old_stdout
+            sys.stderr = old_stderr

@@ -429,6 +429,10 @@ def main():
     # ---------- 17. migrate.py 单元测试（不依赖 fixture 数据） ----------
     unit_tests(home)
 
+    # ---------- 18. 自动换号路由单元测试 ----------
+    from test_auto_router import router_tests
+    router_tests(check, ROOT)
+
     # ---------- 汇总 ----------
     print("\n" + "=" * 70)
     print(f"结果: 通过 {len(PASS)} / 失败 {len(FAIL)}")
@@ -677,7 +681,48 @@ def unit_tests(home):
         check("sessionId 字段已改写", f'"sessionId":"{new_sid}"' in t, t)
         check("正文里同串 id 不被误改", t.count(old_sid) == 1, t)
 
-        # --- 7) --rollback 与 --source 互斥；--rollback 支持 --yes ---
+        # --- 7) Groups（spaces）必须随 sessions 一起迁移 ---
+        gdb = tmp / "unit.db"
+        gc = sqlite3.connect(str(gdb))
+        gc.executescript(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id TEXT, space_id TEXT);"
+            "CREATE TABLE spaces (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL);"
+            "CREATE TABLE space_folders (space_id TEXT NOT NULL, path TEXT NOT NULL,"
+            "  PRIMARY KEY (space_id, path));"
+        )
+        gsrc = "cccccccc-1111-2222-3333-444444444444"
+        gdst = "dddddddd-1111-2222-3333-444444444444"
+        gold = "eeeeeeee-1111-2222-3333-444444444444"
+        gc.execute("INSERT INTO spaces VALUES ('sp1', ?, 'Group A')", (gsrc,))
+        gc.execute("INSERT INTO spaces VALUES ('sp2', ?, 'Group B')", (gsrc,))
+        gc.execute("INSERT INTO spaces VALUES ('sp3', ?, 'Orphan Group')", (gold,))
+        gc.execute("INSERT INTO spaces VALUES ('sp4', ?, 'Untouched Empty Group')", (gold,))
+        gc.execute("INSERT INTO space_folders (space_id, path) VALUES ('sp1', 'G:/proj')")
+        gc.execute("INSERT INTO sessions VALUES ('s1', ?, 'sp1')", (gsrc,))
+        # 历史遗留：会话已属于 gdst，组 sp3 仍挂在 gold 名下
+        gc.execute("INSERT INTO sessions VALUES ('s2', ?, 'sp3')", (gdst,))
+        gc.commit()
+        gc.close()
+        migrate.DB_PATH = gdb
+
+        check("Groups 按 user_id 统计", migrate.get_space_counts().get(gsrc) == 2,
+              str(migrate.get_space_counts()))
+        moved = migrate.migrate_spaces(gsrc, gdst)
+        check("Groups 随账号一起迁移", moved == 2 and migrate.get_space_counts().get(gsrc, 0) == 0,
+              str(migrate.get_space_counts()))
+        gc = sqlite3.connect(str(gdb))
+        n_folders = gc.execute("SELECT COUNT(*) FROM space_folders WHERE space_id = 'sp1'").fetchone()[0]
+        gc.close()
+        check("Groups 迁移后目录绑定关系保留", n_folders == 1)
+
+        check("能识别会话已迁走但组留在旧账号的孤儿组",
+              [r[0] for r in migrate.get_orphan_spaces(gdst)] == ["sp3"])
+        repaired, owners = migrate.repair_groups(gdst)
+        check("repair_groups 收编孤儿组", repaired == 1 and owners == 1)
+        check("没有会话的组不被误伤", migrate.get_space_counts().get(gold) == 1,
+              str(migrate.get_space_counts()))
+
+        # --- 8) --rollback 与 --source 互斥；--rollback 支持 --yes ---
         env = dict(os.environ)
         env["PYTHONIOENCODING"] = "utf-8"
         r = _sp.run(

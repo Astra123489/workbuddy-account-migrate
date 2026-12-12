@@ -49,6 +49,7 @@ WorkBuddy 切换账号 / 重新登录 / 换了腾讯云身份后，**之前的�
 | ✅ 跨平台路径适配 | v1.4：storage.json 路径自动适配 macOS / Windows / Linux |
 | ✅ 国内版 / 国际版 | 交互式向导可选版本，或 `--intl` 参数指定国际版（`~/.workbuddy-ai`） |
 | ✅ Session 对话记录迁移 | 修改 SQLite 数据库中的 `user_id` 字段，对话记录全部回归 |
+| ✅ Groups（组）迁移 | 侧边栏 Groups 来自 `spaces` 表；迁移时同步改写 `spaces.user_id`，组和组内任务一起回到当前账号（历史遗留可用 `--repair-groups` 一键修复） |
 | ✅ Memory 长期记忆合并 | 追加式去重合并，不会丢失当前账号已有记忆 |
 | ✅ Connector MCP 连接器合并 | JSON 深度合并，目标账号已有配置保留不动 |
 | ✅ 自动备份 + 回滚 | 迁移前自动备份数据库、记忆、连接器，支持一键回滚 |
@@ -64,6 +65,14 @@ WorkBuddy 切换账号 / 重新登录 / 换了腾讯云身份后，**之前的�
 ```bash
 git clone https://github.com/xiaoliuzhuan666/workbuddy-account-migrate.git
 cd workbuddy-account-migrate
+
+# 方式一：启动桌面图形界面 (GUI 推荐)
+python gui.py
+# 或 Windows 下直接双击运行 launch_gui.bat
+# 或使用 CLI 参数启动:
+# python scripts/migrate.py --gui
+
+# 方式二：命令行交互式向导
 python3 scripts/migrate.py
 ```
 
@@ -129,6 +138,9 @@ python3 scripts/migrate.py --dir ~/.workbuddy-ai
 # 回滚到指定备份
 python3 scripts/migrate.py --rollback <TAG>
 
+# 修复历史迁移遗留：Groups 的会话已迁到当前账号，但组仍挂在旧账号下
+python3 scripts/migrate.py --repair-groups --target <USER_ID>
+
 # 迁移完成后自动重启 WorkBuddy 客户端（macOS），会话列表立即刷新
 python3 scripts/migrate.py --source <USER_ID> --yes --restart
 ```
@@ -141,6 +153,7 @@ python3 scripts/migrate.py --source <USER_ID> --yes --restart
 | 数据类型 | 存储位置 | 隔离方式 | 是否迁移 | 迁移策略 |
 |:---|:---|:---|:---:|:---|
 | Session 对话记录 | `workbuddy.db` sessions 表 | `user_id` 字段 | ✅ | UPDATE user_id |
+| Groups（侧边栏分组） | `workbuddy.db` spaces 表（`sessions.space_id` 指向它） | `user_id` 字段 | ✅ | UPDATE spaces.user_id，组内会话随 `space_id` 一起恢复 |
 | 长期记忆 Memory | `~/.workbuddy/memory/{uid}_memory.md` | 按文件名 | ✅ | 追加去重合并 |
 | Connector 连接器配置 | `~/.workbuddy/connectors/{uid}/mcp.json` | 按子目录 | ✅ | JSON 深度合并 |
 | **云端通道映射** | `edge-sync-mapping*.db` 的 `msg_channel` | 按 `convmsg:{uid}` 记账 | ✅ **v1.6.3 新增** | 删除旧账号的映射行，让 EdgeSync 按新账号通道重传（回滚时从备份还原） |
@@ -243,6 +256,49 @@ python3 scripts/migrate_session.py --from domestic --to intl --session-id <SESSI
 > 大小统计），脚本本身是跨平台的（路径走 pathlib、进程检测 Windows 用 `tasklist`、其他平台用
 > `ps`），但跨版本迁移全流程在 macOS / Linux 未经实测，欢迎提 Issue 反馈。
 
+### 自动换号路由（v1.6.4）
+
+免费模型（如 **DeepSeek-V4.1-Flash**，`credits: x0.00`）每天有额度上限。
+额度用尽后手动换号、再把正在做的对话挪过去，很打断思路。**自动换号路由**把这两步连起来：
+
+1. 后台按间隔检查当前账号的免费额度；
+2. 用尽后，从 `saved_accounts/` 里挑一个仍有额度、且不在冷却期的账号；
+3. **先把当前对话移交到目标账号**（含独占的 Group），再写入目标凭据、重启 WorkBuddy；
+4. 重启后对话就在新账号列表顶部，直接继续。
+
+**GUI**：主窗口新增 **🤖 Auto Account Router** 标签页，可设置监控模型、检查间隔、
+剩余阈值、是否移交对话 / 自动重启 / 演练模式，并查看所有账号的实时额度与日志。
+关闭主窗口时会自动停止监控线程。
+
+**CLI**：
+
+```bash
+# 只看额度（不切换）
+python scripts/auto_router.py --status
+
+# 检查一次，必要时切换
+python scripts/auto_router.py --once
+
+# 常驻监控（默认每 60 秒检查一次）
+python scripts/auto_router.py --watch --interval 60
+
+# 演练：只记录“将会切换到谁”，不真正改凭据
+python scripts/auto_router.py --once --dry-run
+```
+
+**额度判定**：WorkBuddy 目前在 `storage/user-<uid>-*/scoped/*/model-rate-limit-cap`
+里只记录“被限流的重置时间”（`resetAt`），不提供剩余次数，因此路由以
+**「cap 存在且 `resetAt` 未到」= 已用尽** 来判定；如果客户端以后写入 `remaining`
+字段，会优先按其数值判断，并支持 `--margin N` 提前切换。切换会有冷却时间
+（默认 300 秒）与每日上限（默认 20 次），避免抖动。
+
+**配置**：GUI 的“保存设置”或 CLI `--save` 会写入 `auto_router_config.json`
+（已在 `.gitignore` 中，避免把个人偏好带进仓库）；运行状态见 `auto_router_state.json`，
+日志在 `auto_router_logs/YYYY-MM-DD.log`。
+
+> 说明：换号会重启客户端，正在进行中的 AI 回合会被中断；路由保证的是
+> **对话本身随账号切换并可在新账号继续**，不会自动重放被打断的那一次回答。
+
 ### 工作原理
 
 **Step 1：自动诊断** — 从数据库、Memory 文件、Connector 目录三个来源自动发现所有账号。当前登录账号的判定顺序（v1.6.3）：**① `{数据目录}/storage/skeleton/account-snapshot.json` 的 `primary.uid`** → ② `storage.json` 的 `genie.userId` → ③ DB 中 session 数最多的 user_id。三者与 daemon 日志里的面板 uid 会一起打印出来，不一致时明确告警。
@@ -308,6 +364,10 @@ A: 没丢。数据文件全部还在磁盘上，只是 UI 按 `user_id` 过滤�
 
 A: Session 的 `user_id` 被改为新账号，所以在旧账号的 UI 下不可见了。Memory 和 Connector 的源文件仍然保留，可手动清理。
 
+**Q: 迁移后对话都过来了，但左侧 Groups（组）不见了，组里显示 “No tasks yet”？**
+
+A: 这是旧版本只迁移了 `sessions.user_id`、没有迁移 `spaces.user_id` 导致的：会话已经归到新账号，但组本身还挂在旧账号下，侧栏按组所属账号过滤时就看不到。当前版本会在合并时一起迁移 Groups；已经迁过的数据可用 `python3 scripts/migrate.py --repair-groups --target <当前uid>`（或 GUI 里的 **🧩 Repair Groups** 按钮）一次性收编，然后重启 WorkBuddy。只会收编「组内会话已经属于目标账号」的组，不会误动其他账号还没迁移的组。
+
 **Q: 支持双向迁移吗？**
 
 A: 支持。从 B 迁到 A 后，可以登录 B 再执行 `--source <A的user_id>`，或者用 `--target` 直接指定目标账号、无需切换登录。Memory 按行去重、Connector 按 key 合并，反向迁移不会产生重复内容。注意：反向迁移会把 A 名下**所有** session 一起迁走（包括 A 原有的）；如果只是想撤销上一次迁移，用 `--rollback` 回滚更干净。
@@ -370,6 +430,17 @@ workbuddy-account-migrate/
 | 正文 id 改写范围 | 只改写 `"sessionId":"..."` 字段值。消息正文里引用到的旧 id（日志、路径）保持原样——那是用户可见内容，不应被改 |
 
 ### 更新日志
+
+#### v1.6.4 (2026-12-11)
+
+**新增：自动换号路由（Auto Account Router）**
+
+- 监控免费模型（默认 `deepseek-v4.1-flash`，`credits: x0.00`）的每日额度，用尽后自动切换到还有额度的已保存账号
+- 切换前用 `handoff_session()` 把正在进行的对话（必要时连同独占 Group）移到目标账号，并写单对话备份，重启后可在新账号继续
+- 排除 DeepSeek-SG 等付费路由；`model-rate-limit-cap` 同时支持“按账号嵌套”和“按 scope 扁平”两种存储布局，未来出现 `remaining` 时优先按数值判断
+- 冷却时间、每日切换上限、演练模式（`--dry-run`）
+- GUI 新增 **🤖 Auto Account Router** 标签页；CLI 新增 `scripts/auto_router.py --status/--once/--watch`
+- 新增 `tests/test_auto_router.py`（模型归一化、额度解析、候选排序、handoff 分组语义）
 
 #### v1.6.3 (2026-09-22)
 
@@ -613,7 +684,45 @@ python3 scripts/migrate_session.py --from domestic --to intl --session-id <ID>
 - Migrates the session row, usage stats, workspace entry **and** the `projects/*.jsonl` transcript — without the transcript the conversation opens empty.
 - Platform note: the full cross-edition flow is only tested on Windows (Win 11 + Python 3.13); on macOS, `--list` has been verified against a real domestic-edition fixture (2026-09-21). The script itself is cross-platform — issue reports welcome.
 
+### Automatic account routing
+
+Free models such as **DeepSeek-V4.1-Flash** (`credits: x0.00`) have a daily quota.
+The router watches that quota and, when it runs out, switches to another saved
+account **and hands the active conversation over** so you can continue where you
+left off.
+
+```bash
+python scripts/auto_router.py --status        # quota of every saved account
+python scripts/auto_router.py --once          # check once, switch if needed
+python scripts/auto_router.py --watch         # keep watching (default 60 s)
+python scripts/auto_router.py --once --dry-run
+```
+
+The GUI has a matching **🤖 Auto Account Router** tab (model, interval, threshold,
+handoff / restart / dry-run toggles, live quota table and log).
+
+Quota source: the client only persists `resetAt` in
+`storage/user-<uid>-*/scoped/*/model-rate-limit-cap`, so the router treats
+“cap present and not yet reset” as exhausted. If a numeric `remaining` field
+appears it is used first, enabling `--margin N` proactive switching. Switches are
+rate-limited by a cooldown (300 s) and a daily cap (20).
+
+> A switch restarts WorkBuddy and interrupts the in-flight AI turn. The router
+> guarantees the **conversation** follows the account; it does not replay the
+> interrupted answer.
+
 ### Changelog
+
+#### v1.6.4 (2026-12-11)
+
+**New: automatic account routing**
+
+- Watches the free-model daily quota (default `deepseek-v4.1-flash`, `credits: x0.00`) and switches to another saved account when it runs out
+- Before switching, `handoff_session()` moves the active conversation (and its exclusive Group) to the target account with a per-session backup, so it can be continued after the restart
+- Paid routes such as DeepSeek-SG are excluded; `model-rate-limit-cap` supports both nested-by-account and flat-by-scope layouts, and an optional `remaining` count is honoured when present
+- Cooldown, daily switch cap, and dry-run mode
+- New **🤖 Auto Account Router** GUI tab and `scripts/auto_router.py --status/--once/--watch`
+- New `tests/test_auto_router.py`
 
 #### v1.6.3 (2026-09-22)
 

@@ -15,6 +15,7 @@ WorkBuddy 账号迁移工具
   python3 migrate.py --restore-tasks           # 恢复历史任务到当前 session
   python3 migrate.py --restore-tasks --session SESSION_ID  # 恢复指定 session 的任务
   python3 migrate.py --list-tasks              # 列出所有历史任务概览
+  python3 migrate.py --repair-groups           # 修复历史迁移遗留的 Groups（组仍挂在旧账号）
 """
 
 import argparse
@@ -39,11 +40,20 @@ from pathlib import Path
 def _strip_sandbox_shim():
     """WorkBuddy 会话内运行时，注入的 PYTHONPATH 指向沙箱 shim（sitecustomize.py），
     会劫持 Path.mkdir 等文件操作：即使 exist_ok=True，目录已存在也抛 EEXIST。
-    本脚本仅用标准库，直接剥离 PYTHONPATH 后 re-exec 自身，根治劫持。
-    （等价于 `env -u PYTHONPATH python3 migrate.py ...`，但用户无需记住特殊用法）
+    本脚本仅用标准库，直接剥离 PYTHONPATH 后重跑，根治劫持。
     """
-    if os.environ.pop("PYTHONPATH", None) is not None:
-        os.execv(sys.executable, [sys.executable] + sys.argv)
+    if os.environ.get("_WORKBUDDY_STRIPPED") == "1":
+        return
+    if "PYTHONPATH" in os.environ:
+        val = os.environ.pop("PYTHONPATH", "")
+        if "sitecustomize" in val or "workbuddy" in val.lower():
+            if platform.system() == "Windows":
+                env = os.environ.copy()
+                env["_WORKBUDDY_STRIPPED"] = "1"
+                ret = subprocess.run([sys.executable] + sys.argv, env=env)
+                sys.exit(ret.returncode)
+            else:
+                os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
 def restart_client(delay=3):
@@ -331,6 +341,9 @@ def get_all_user_ids():
                 if _looks_like_uid(d.name):
                     user_ids.add(d.name)
 
+    # 从 Groups（spaces）表 —— 会话可能早就迁走了，只剩组还挂在旧账号下
+    user_ids.update(get_space_counts().keys())
+
     return sorted(user_ids)
 
 
@@ -346,6 +359,32 @@ def get_session_counts():
                 counts[row[0]] = row[1]
         except sqlite3.OperationalError:
             pass
+        conn.close()
+    return counts
+
+
+def get_space_counts():
+    """获取各 user_id 名下的 Groups（spaces）数量
+
+    左侧「Groups」区块来自 spaces 表，sessions.space_id 只是指向组的外键。
+    只改 sessions.user_id 而不改 spaces.user_id，会出现「会话迁走了、组留在
+    旧账号」：新账号侧栏没有组，组内会话也不会显示在组下。
+    """
+    counts = {}
+    if not DB_PATH.exists():
+        return counts
+    conn = sqlite3.connect(str(DB_PATH))
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT user_id, COUNT(*) FROM spaces WHERE user_id IS NOT NULL GROUP BY user_id"
+        )
+        for row in cur.fetchall():
+            counts[row[0]] = row[1]
+    except sqlite3.OperationalError:
+        # 旧版数据库可能还没有 spaces 表（Groups 是后续版本才加入的）
+        pass
+    finally:
         conn.close()
     return counts
 
@@ -413,22 +452,24 @@ def diagnose():
     current_uid = get_current_user_id(verbose=False)
     all_uids = get_all_user_ids()
     session_counts = get_session_counts()
+    space_counts = get_space_counts()
     memory_sizes = get_memory_sizes()
     connector_info = get_connector_info()
 
     print(f"\n当前登录（本次判定）: {current_uid}\n")
 
-    print(f"{'user_id':<40} {'Sessions':>8} {'Memory':>10} {'Connectors':>12} {'当前':>4}")
-    print("-" * 80)
+    print(f"{'user_id':<40} {'Sessions':>8} {'Groups':>7} {'Memory':>10} {'Connectors':>12} {'当前':>4}")
+    print("-" * 89)
 
     for uid in all_uids:
         sc = session_counts.get(uid, 0)
+        gc = space_counts.get(uid, 0)
         ms = memory_sizes.get(uid, 0)
         ms_str = f"{ms / 1024:.1f}KB" if ms > 0 else "-"
         ci = connector_info.get(uid, {})
         conn_str = f"{ci.get('mcp_servers', 0)}mcp/{ci.get('connector_states', 0)}conn" if ci else "-"
         is_current = "✅" if uid == current_uid else ""
-        print(f"{uid:<40} {sc:>8} {ms_str:>10} {conn_str:>12} {is_current:>4}")
+        print(f"{uid:<40} {sc:>8} {gc:>7} {ms_str:>10} {conn_str:>12} {is_current:>4}")
 
     print(f"\n总计: {len(all_uids)} 个账号")
     print()
@@ -440,22 +481,31 @@ def diagnose():
     # 建议迁移方向：按数据量排序，只对真正有数据的账号给命令（0 session + 0KB 的噪音不列）
     other_uids = [u for u in all_uids if u != current_uid]
     other_uids.sort(
-        key=lambda u: (session_counts.get(u, 0), memory_sizes.get(u, 0)),
+        key=lambda u: (session_counts.get(u, 0), space_counts.get(u, 0), memory_sizes.get(u, 0)),
         reverse=True,
     )
     if other_uids:
         print("💡 迁移建议（按数据量排序）:")
         for uid in other_uids:
             sc = session_counts.get(uid, 0)
+            gc = space_counts.get(uid, 0)
             ms = memory_sizes.get(uid, 0)
-            print(f"   {uid[:20]}... → 当前账号 ({sc} sessions, {ms / 1024:.1f}KB memory)")
+            print(f"   {uid[:20]}... → 当前账号 ({sc} sessions, {gc} groups, {ms / 1024:.1f}KB memory)")
 
         targets = [u for u in other_uids
-                   if session_counts.get(u, 0) > 0 or memory_sizes.get(u, 0) > 0]
+                   if session_counts.get(u, 0) > 0 or space_counts.get(u, 0) > 0
+                   or memory_sizes.get(u, 0) > 0]
         if targets:
             print(f"\n   执行命令: python3 migrate.py --source {targets[0]} --target {current_uid}")
             print("   （--target 必须写成上面【客户端登录态】的 uid，否则数据会并到面板看不到的账号）")
             print("   （源账号 memory 文件按设计保留，重复执行是幂等的，不会重复写入）")
+
+        # 之前版本只迁 sessions.user_id，组会留在旧账号下；一条命令统一收编
+        orphan_spaces = get_orphan_spaces(current_uid)
+        if orphan_spaces:
+            print(f"\n   🧩 检测到 {len(orphan_spaces)} 个 Group 的会话已属于当前账号，"
+                  f"但组仍挂在旧账号下（历史迁移遗留）")
+            print(f"      修复命令: python3 migrate.py --repair-groups --target {current_uid}")
 
 
 def _backup_db(src: Path, dst: Path) -> bool:
@@ -600,6 +650,153 @@ def migrate_sessions(source_uid, target_uid):
 
     print(f"  ✅ 迁移 {migrated} 个 session（{source_uid[:12]}... → {target_uid[:12]}...）")
     return migrated
+
+
+def _table_exists(cur, table):
+    """当前数据库是否存在某张表（兼容旧版 schema）"""
+    cur.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,))
+    return cur.fetchone() is not None
+
+
+def migrate_spaces(source_uid, target_uid):
+    """迁移 Groups（spaces 表）归属
+
+    UI 左侧的 Groups 按 spaces.user_id 过滤，sessions.space_id 只是指向组的外键。
+    旧逻辑只 UPDATE sessions.user_id，结果：
+      - 组仍属于旧账号 → 新账号侧栏里根本没有这些组；
+      - 组内会话虽然已经归到新账号，但父组不在新账号名下 → 组里显示
+        “No tasks yet”，这些对话只能散落在 Recent 中或完全看不到。
+    这里把源账号名下的 spaces 一并划过去。space_folders 以 space_id 为主键，
+    组迁走后目录绑定关系不需要改动。
+
+    返回迁移的组数。
+    """
+    conn = sqlite3.connect(str(DB_PATH))
+    cur = conn.cursor()
+
+    checkpoint_ok = _wal_checkpoint(cur, "迁移 Groups 前 ")
+
+    if not _table_exists(cur, "spaces"):
+        print("  ⏭️  当前数据库没有 spaces 表（旧版本没有 Groups），跳过")
+        conn.close()
+        return 0
+
+    cur.execute("SELECT COUNT(*) FROM spaces WHERE user_id = ?", (source_uid,))
+    count = cur.fetchone()[0]
+    if count == 0:
+        print("  ⏭️  源账号无 Group，跳过")
+        conn.close()
+        return 0
+
+    cur.execute("UPDATE spaces SET user_id = ? WHERE user_id = ?", (target_uid, source_uid))
+    migrated = cur.rowcount
+    conn.commit()
+
+    checkpoint_ok = _wal_checkpoint(cur, "迁移 Groups 后 ") and checkpoint_ok
+
+    cur.execute("SELECT COUNT(*) FROM spaces WHERE user_id = ?", (source_uid,))
+    remaining = cur.fetchone()[0]
+    if remaining > 0:
+        print(f"  ⚠️  警告：源账号仍有 {remaining} 个 Group 未迁移！")
+    elif not checkpoint_ok:
+        print("  ⚠️  校验未完成：WAL checkpoint 被锁占用，无法确认 Groups 是否已落盘")
+    else:
+        print("  ✅ 验证通过：源账号 Group 已全部迁移")
+
+    conn.close()
+
+    print(f"  ✅ 迁移 {migrated} 个 Group（{source_uid[:12]}... → {target_uid[:12]}...）")
+    return migrated
+
+
+def get_orphan_spaces(target_uid):
+    """找出「组内会话已全部属于 target、组却仍属于别的账号」的组
+
+    返回 [(space_id, space_owner_uid, space_name, session_count), ...]。
+    这是历史版本只迁 sessions.user_id 留下的典型残留。要求组内**所有**会话
+    都属于 target，避免把其他账号还在使用的混合组抢过来。
+    """
+    orphans = []
+    if not DB_PATH.exists():
+        return orphans
+    conn = sqlite3.connect(str(DB_PATH))
+    cur = conn.cursor()
+    try:
+        if not _table_exists(cur, "spaces"):
+            return orphans
+        cur.execute(
+            "SELECT sp.id, sp.user_id, sp.name, COUNT(s.id) "
+            "FROM sessions s JOIN spaces sp ON sp.id = s.space_id "
+            "WHERE s.space_id IS NOT NULL AND sp.user_id <> ? "
+            "GROUP BY sp.id, sp.user_id, sp.name "
+            "HAVING SUM(CASE WHEN s.user_id = ? THEN 1 ELSE 0 END) > 0 "
+            "   AND SUM(CASE WHEN s.user_id <> ? THEN 1 ELSE 0 END) = 0 "
+            "ORDER BY sp.name",
+            (target_uid, target_uid, target_uid),
+        )
+        orphans = cur.fetchall()
+    except sqlite3.OperationalError:
+        pass
+    finally:
+        conn.close()
+    return orphans
+
+
+def repair_groups(target_uid):
+    """收编历史迁移遗留的 Groups（组内会话已全部归 target，组还挂在旧账号）
+
+    只处理能被「组内所有 session 都属于 target」证明归属的组，不碰空组或
+    混合组，避免误伤其他账号还没迁移的组。返回 (修复组数, 涉及旧账号数)。
+    """
+    orphans = get_orphan_spaces(target_uid)
+    if not orphans:
+        print("  ✅ 没有需要修复的 Group（没有组挂在别的账号下）")
+        return 0, 0
+
+    print(f"  发现 {len(orphans)} 个 Group 的会话已属于当前账号，但组仍属于旧账号：")
+    for _sid, owner, name, n in orphans:
+        print(f"    - {name}（旧账号 {owner[:12]}…，组内 {n} 个会话）")
+
+    # 改 DB 前先备份，和正式迁移一样可回滚
+    backup_tag = f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{target_uid[:8]}_groups"
+    backup_path = BACKUP_DIR / backup_tag
+    if DB_PATH.exists():
+        if not BACKUP_DIR.exists():
+            BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        if not backup_path.exists():
+            backup_path.mkdir(parents=True, exist_ok=True)
+        if _backup_db(DB_PATH, backup_path / "workbuddy.db"):
+            print(f"  📦 已备份数据库 → {backup_path / 'workbuddy.db'}")
+        else:
+            shutil.copy2(str(DB_PATH), str(backup_path / "workbuddy.db"))
+            print(f"  ⚠️  在线备份失败，已退回文件复制 → {backup_path / 'workbuddy.db'}")
+        with open(backup_path / "meta.json", "w", encoding="utf-8") as f:
+            json.dump({"timestamp": backup_tag, "target_uid": target_uid,
+                       "kind": "groups_repair"}, f, indent=2)
+        print(f"  🔙 回滚: python3 migrate.py --rollback {backup_tag} --yes")
+
+    conn = sqlite3.connect(str(DB_PATH))
+    cur = conn.cursor()
+    checkpoint_ok = _wal_checkpoint(cur, "修复 Groups 前 ")
+    repaired = 0
+    old_owners = set()
+    for space_id, owner, _name, _n in orphans:
+        cur.execute(
+            "UPDATE spaces SET user_id = ? WHERE id = ? AND user_id <> ?",
+            (target_uid, space_id, target_uid),
+        )
+        repaired += cur.rowcount
+        old_owners.add(owner)
+    conn.commit()
+    checkpoint_ok = _wal_checkpoint(cur, "修复 Groups 后 ") and checkpoint_ok
+    conn.close()
+
+    if checkpoint_ok:
+        print(f"  ✅ 已收编 {repaired} 个 Group（来自 {len(old_owners)} 个旧账号）到当前账号")
+    else:
+        print(f"  ⚠️  已写入 {repaired} 个 Group，但 WAL checkpoint 未完成，请关闭客户端后复查")
+    print("  ℹ️  重启 WorkBuddy 后，左侧 Groups 与组内任务即可显示")
+    return repaired, len(old_owners)
 
 
 def reset_cloud_mapping(source_uid, backup_dir=None):
@@ -886,13 +1083,16 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
     # Phase 1: 诊断
     print("📊 Phase 1: 诊断数据分布...")
     session_counts = get_session_counts()
+    space_counts = get_space_counts()
     memory_sizes = get_memory_sizes()
     src_sessions = session_counts.get(source_uid, 0)
+    src_spaces = space_counts.get(source_uid, 0)
     src_memory = memory_sizes.get(source_uid, 0)
-    print(f"  源账号: {src_sessions} sessions, {src_memory / 1024:.1f}KB memory")
-    print(f"  目标账号: {session_counts.get(target_uid, 0)} sessions, {memory_sizes.get(target_uid, 0) / 1024:.1f}KB memory")
+    print(f"  源账号: {src_sessions} sessions, {src_spaces} groups, {src_memory / 1024:.1f}KB memory")
+    print(f"  目标账号: {session_counts.get(target_uid, 0)} sessions, "
+          f"{space_counts.get(target_uid, 0)} groups, {memory_sizes.get(target_uid, 0) / 1024:.1f}KB memory")
 
-    if src_sessions == 0 and src_memory == 0:
+    if src_sessions == 0 and src_spaces == 0 and src_memory == 0:
         print("\n⚠️  源账号无任何数据，无需迁移")
         return
 
@@ -914,6 +1114,9 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
     print("\n  [Session 迁移]")
     migrated_sessions = migrate_sessions(source_uid, target_uid)
 
+    print("\n  [Groups 迁移]")
+    migrated_spaces = migrate_spaces(source_uid, target_uid)
+
     print("\n  [Memory 迁移]")
     migrate_memory(source_uid, target_uid)
 
@@ -931,8 +1134,11 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
     # Phase 4: 验证
     print("\n✅ Phase 4: 验证...")
     new_session_counts = get_session_counts()
+    new_space_counts = get_space_counts()
     new_target_sessions = new_session_counts.get(target_uid, 0)
+    new_target_spaces = new_space_counts.get(target_uid, 0)
     print(f"  当前账号 session 数: {session_counts.get(target_uid, 0)} → {new_target_sessions}")
+    print(f"  当前账号 Group 数:   {space_counts.get(target_uid, 0)} → {new_target_spaces}")
 
     # Phase 4.5: 面板一致性检查 —— 数据迁对了但面板看不到，是最常见的"看起来没成功"
     client_uid = get_client_login_uid()
@@ -952,7 +1158,7 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
     print("迁移完成！")
     print("=" * 70)
     print(f"\n  📦 备份标签: {backup_tag}")
-    print(f"  🔄 已迁移: {migrated_sessions} sessions + memory + connectors"
+    print(f"  🔄 已迁移: {migrated_sessions} sessions + {migrated_spaces} groups + memory + connectors"
           f"{' + 云端通道映射已重置' if reset_mapping else ''}")
     print(f"\n  ⚠️  请重启 WorkBuddy 客户端让变更生效！")
     print(f"  📁 备份位置: {BACKUP_DIR / backup_tag}")
@@ -1076,6 +1282,7 @@ def interactive_migrate(skip_edition_prompt=False, keep_cloud_mapping=False):
 
     all_uids = get_all_user_ids()
     session_counts = get_session_counts()
+    space_counts = get_space_counts()
     memory_sizes = get_memory_sizes()
     connector_info = get_connector_info()
 
@@ -1086,23 +1293,24 @@ def interactive_migrate(skip_edition_prompt=False, keep_cloud_mapping=False):
     # 显示所有账号
     def format_uid(uid):
         sc = session_counts.get(uid, 0)
+        gc = space_counts.get(uid, 0)
         ms = memory_sizes.get(uid, 0)
         ms_str = f"{ms / 1024:.1f}KB" if ms > 0 else "-"
         ci = connector_info.get(uid, {})
         conn_str = f"{ci.get('mcp_servers', 0)}mcp/{ci.get('connector_states', 0)}conn" if ci else "-"
-        return sc, ms_str, conn_str
+        return sc, gc, ms_str, conn_str
 
     print("=" * 70)
     print("WorkBuddy 账号迁移向导")
     print("=" * 70)
     client_uid = get_client_login_uid()
     print("\n请选择迁移方向：先选【目标账号】（接收数据），再选【源账号】（被迁移）\n")
-    print(f"  {'序号':<4} {'user_id':<40} {'Sessions':>8} {'Memory':>10} {'Connectors':>12}")
-    print("  " + "-" * 72)
+    print(f"  {'序号':<4} {'user_id':<40} {'Sessions':>8} {'Groups':>7} {'Memory':>10} {'Connectors':>12}")
+    print("  " + "-" * 81)
     for i, uid in enumerate(all_uids, 1):
-        sc, ms_str, conn_str = format_uid(uid)
+        sc, gc, ms_str, conn_str = format_uid(uid)
         mark = "  ← 客户端登录态（面板按它过滤）" if uid == client_uid else ""
-        print(f"  {i:<4} {uid:<40} {sc:>8} {ms_str:>10} {conn_str:>12}{mark}")
+        print(f"  {i:<4} {uid:<40} {sc:>8} {gc:>7} {ms_str:>10} {conn_str:>12}{mark}")
 
     if client_uid:
         nick = get_client_login_nickname()
@@ -1122,7 +1330,8 @@ def interactive_migrate(skip_edition_prompt=False, keep_cloud_mapping=False):
             idx = int(choice) - 1
             if 0 <= idx < len(all_uids):
                 target_uid = all_uids[idx]
-                print(f"  ✅ 目标账号: {target_uid[:20]}... ({session_counts.get(target_uid, 0)} sessions)")
+                print(f"  ✅ 目标账号: {target_uid[:20]}... ({session_counts.get(target_uid, 0)} sessions, "
+                      f"{space_counts.get(target_uid, 0)} groups)")
                 break
             else:
                 print(f"⚠️  无效序号，请输入 1-{len(all_uids)} 之间的数字")
@@ -1136,12 +1345,12 @@ def interactive_migrate(skip_edition_prompt=False, keep_cloud_mapping=False):
     other_uids = [u for u in all_uids if u != target_uid]
     print()
     print(f"  可迁移到 {target_uid[:20]}... 的源账号：\n")
-    print(f"  {'序号':<4} {'user_id':<40} {'Sessions':>8} {'Memory':>10} {'Connectors':>12}")
-    print("  " + "-" * 72)
+    print(f"  {'序号':<4} {'user_id':<40} {'Sessions':>8} {'Groups':>7} {'Memory':>10} {'Connectors':>12}")
+    print("  " + "-" * 81)
     for i, uid in enumerate(other_uids, 1):
-        sc, ms_str, conn_str = format_uid(uid)
+        sc, gc, ms_str, conn_str = format_uid(uid)
         mark = "  ← 客户端登录态" if uid == client_uid else ""
-        print(f"  {i:<4} {uid:<40} {sc:>8} {ms_str:>10} {conn_str:>12}{mark}")
+        print(f"  {i:<4} {uid:<40} {sc:>8} {gc:>7} {ms_str:>10} {conn_str:>12}{mark}")
 
     while True:
         try:
@@ -1500,10 +1709,26 @@ def main():
     parser.add_argument("--rollback", "-r", type=str, help="回滚到指定备份标签")
     parser.add_argument("--restore-tasks", action="store_true", help="恢复历史任务到当前 session")
     parser.add_argument("--list-tasks", action="store_true", help="列出所有历史任务概览")
+    parser.add_argument("--repair-groups", action="store_true",
+                        help="修复历史迁移遗留的 Groups（会话已归当前账号，但组仍挂在旧账号下）")
     parser.add_argument("--session", type=str, help="指定要恢复任务的 session ID")
+    parser.add_argument("--gui", "-g", action="store_true", help="启动图形界面 (GUI)")
     parser.add_argument("--generate-commands", action="store_true", help="生成 TaskCreate 命令（与 --restore-tasks 配合使用）")
 
     args = parser.parse_args()
+
+    if args.gui:
+        try:
+            from gui_app.app import MainWindow
+            from PySide6.QtWidgets import QApplication
+            app = QApplication(sys.argv)
+            window = MainWindow()
+            window.show()
+            sys.exit(app.exec())
+        except ImportError as e:
+            print(f"❌ 无法启动 GUI: {e}")
+            print("   请确保已安装 PySide6: pip install PySide6")
+            sys.exit(1)
 
     # 目录优先级：--dir > --intl > 自动探测（模块导入时已按 _find_workbuddy_dir() 算好）
     if args.dir:
@@ -1512,12 +1737,29 @@ def main():
         _setup_paths("intl")
 
     # 互斥参数检查：以前 --source 与 --rollback 一起给时 rollback 会静默优先
-    if args.rollback and (args.source or args.restore_tasks or args.list_tasks):
-        print("❌ --rollback 不能与 --source / --restore-tasks / --list-tasks 同时使用")
+    if args.rollback and (args.source or args.restore_tasks or args.list_tasks or args.repair_groups):
+        print("❌ --rollback 不能与 --source / --restore-tasks / --list-tasks / --repair-groups 同时使用")
         print("   请单独执行，例如：python3 migrate.py --rollback <TAG> --yes")
         sys.exit(1)
 
-    if args.diagnose:
+    if args.repair_groups and (args.source or args.restore_tasks or args.list_tasks):
+        print("❌ --repair-groups 不能与 --source / --restore-tasks / --list-tasks 同时使用")
+        sys.exit(1)
+
+    if args.repair_groups:
+        target_uid = args.target or get_current_user_id()
+        if not target_uid:
+            print("❌ 无法获取目标账号 user_id，请用 --target 指定")
+            sys.exit(1)
+        print("=" * 70)
+        print("WorkBuddy Groups 修复")
+        print("=" * 70)
+        print(f"\n  目标账号: {target_uid}")
+        print("  说明: 只收编「组内会话已属于目标账号」的组，不动其他账号的数据\n")
+        repair_groups(target_uid)
+        if args.restart:
+            restart_client()
+    elif args.diagnose:
         diagnose()
     elif args.rollback:
         rollback(args.rollback, skip_confirm=args.yes)

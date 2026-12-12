@@ -8,6 +8,8 @@
 ~/.workbuddy/
 ├── workbuddy.db                  # SQLite 主数据库
 │   ├── sessions 表               # 按 user_id 隔离 ← 迁移目标
+│   ├── spaces 表                 # Groups，按 spaces.user_id 隔离 ← 迁移目标
+│   │                             #   sessions.space_id 指向组；只迁 sessions 会让组留在旧账号
 │   ├── workspaces 表             # 无 user_id，全局共享
 │   ├── automations 表            # 无 user_id，全局共享
 │   └── automation_runs 表        # 无 user_id，全局共享
@@ -85,6 +87,7 @@ cat ~/Library/Application\ Support/WorkBuddy/User/globalStorage/storage.json | \
 | 数据 | 隔离维度 | 迁移方式 | 风险等级 |
 |:---|:---|:---|:---|
 | sessions | user_id 字段 | UPDATE SQL | 🟡 中（改DB） |
+| **spaces（Groups）** | **user_id 字段** | **UPDATE SQL** | **🟡 中（改DB）** |
 | memory | 文件名 | 追加合并 | 🟢 低（文本） |
 | connectors/mcp.json | 子目录 | JSON 深度合并 | 🟡 中（配置） |
 | connectors/states.json | 子目录 | JSON 深度合并 | 🟢 低 |
@@ -94,6 +97,12 @@ cat ~/Library/Application\ Support/WorkBuddy/User/globalStorage/storage.json | \
 | skills | 无 | 不需要迁移 | - |
 | automations | 无 | 不需要迁移 | - |
 | settings/mcp/models | 无 | 不需要迁移 | - |
+| **model-rate-limit-cap** | **storage/user-<uid>-*/scoped/*** | **按账号读取，不迁移** | 🟢 低（只读） |
+
+> 自动换号路由（`gui_app/utils/auto_router.py`）正是利用上表的隔离规则：
+> 先把 `sessions.user_id`（必要时连同 `spaces.user_id`）改到目标账号，
+> 再切换凭据并重启。免费额度只看各账号自己的
+> `model-rate-limit-cap`，不跨账号共享。
 
 ### WAL 模式处理
 
