@@ -701,12 +701,27 @@ left off.
 ```bash
 python scripts/auto_router.py --status        # quota of every saved account
 python scripts/auto_router.py --once          # check once, switch if needed
-python scripts/auto_router.py --watch         # keep watching (default 60 s)
+python scripts/auto_router.py --watch         # instant trigger + fallback checks
 python scripts/auto_router.py --once --dry-run
 ```
 
-The GUI has a matching **🤖 Auto Account Router** tab (model, interval, threshold,
-handoff / restart / dry-run toggles, live quota table and log).
+The GUI has a matching **🤖 Auto Account Router** tab (model, fallback interval,
+instant trigger, threshold, handoff / restart / reopen-chat / auto-continue /
+dry-run toggles, live quota table and log).
+
+Detection is event-driven: the client log is tailed once per second and a new
+HTTP 429 quota record for the configured model triggers a check immediately.
+The fallback interval is only a safety net for state changes that do not write
+a new log line. Each record also carries the `conversation_id`, so the router
+hands over (and later reopens) the exact chat that hit the limit.
+
+After the restart the client is started with a `workbuddy://chat/<id>` deep
+link, which reopens that conversation. With **Auto-continue task** enabled the
+client is also started with a local debugging port
+(`WORKBUDDY_REMOTE_DEBUGGING_PORT`); the router waits for the composer, writes
+the continue message through the app's own prefill channel and submits it. If
+the conversation was not active recently, or the 429 came from another chat,
+the message is not sent.
 
 Quota detection: the router trusts a real HTTP 429 quota error written to the
 client log (`logs/<date>/*.log`, `"error_category":"quota"` for the configured
@@ -721,8 +736,8 @@ proactive switching. Switches are rate-limited by a cooldown (300 s) and a daily
 cap (20).
 
 > A switch restarts WorkBuddy and interrupts the in-flight AI turn. The router
-> guarantees the **conversation** follows the account; it does not replay the
-> interrupted answer.
+> moves the conversation to the new account, reopens it and (optionally) sends a
+> continue message; it does not replay the interrupted answer itself.
 
 ### Changelog
 

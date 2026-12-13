@@ -29,6 +29,7 @@ _QUOTA_LOG_TS_RE = re.compile(r"^\[(\d{1,2}/\d{1,2}/\d{4}, \d{1,2}:\d{2}:\d{2} [
 _QUOTA_ISO_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?Z?")
 _QUOTA_429_RE = re.compile(r'"error_category"\s*:\s*"quota"')
 _QUOTA_MODEL_RE = re.compile(r'"model"\s*:\s*"([^"]+)"')
+_QUOTA_CONVERSATION_RE = re.compile(r'"conversation_id"\s*:\s*"([^"]+)"')
 _QUOTA_RESET_RE = re.compile(
     r"usage will reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC([+-]\d{1,2})"
 )
@@ -386,9 +387,13 @@ class Bridge:
                 model_match = _QUOTA_MODEL_RE.search(line)
                 ts_ms = cls._quota_log_ts_ms(line)
                 if model_match and ts_ms is not None:
+                    conversation_match = _QUOTA_CONVERSATION_RE.search(line)
                     entry["events"].append({
                         "ts_ms": ts_ms,
                         "model_id": model_match.group(1),
+                        "conversation_id": (
+                            conversation_match.group(1) if conversation_match else ""
+                        ),
                         "file": key,
                     })
                 continue
@@ -479,6 +484,7 @@ class Bridge:
             events.append({
                 "ts_ms": ts_ms,
                 "model": model,
+                "conversation_id": raw_event.get("conversation_id") or "",
                 "reset_at": reset_at,
                 "reset_friendly": cls.friendly_reset(reset_at),
                 "file": raw_event["file"],

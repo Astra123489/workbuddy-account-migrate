@@ -7,7 +7,7 @@ import platform
 import subprocess
 import csv
 from pathlib import Path
-from typing import List, Dict, Tuple
+from typing import Dict, List, Optional, Tuple
 
 PROC_KEYWORDS = ("workbuddy", "codebuddy")
 
@@ -188,43 +188,60 @@ def find_workbuddy_executable() -> str:
     return ""
 
 
-def launch_workbuddy(exe_path: str = "") -> Tuple[bool, str]:
-    """Launch WorkBuddy process detached from GUI."""
+def launch_workbuddy(
+    exe_path: str = "",
+    args: Optional[List[str]] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[bool, str]:
+    """Launch WorkBuddy process detached from GUI.
+
+    ``args`` are extra command line arguments (for example a
+    ``workbuddy://chat/<id>`` deep link) and ``env`` holds extra environment
+    variables for the child process, such as the debugging port.
+    """
     target = exe_path or find_workbuddy_executable()
     if not target or not Path(target).exists():
         return False, "Could not find WorkBuddy executable automatically."
 
+    extra_args = list(args or [])
+    child_env = {**os.environ, **env} if env else None
     system = platform.system()
     try:
         if system == "Windows":
-            if not _launch_windows_detached(target):
+            if not _launch_windows_detached(target, extra_args, child_env):
                 return False, "Failed to launch WorkBuddy detached from this terminal."
         elif system == "Darwin":
             if target.endswith(".app"):
+                command = ["open", "-a", target]
+                if extra_args:
+                    command.extend(["--args", *extra_args])
                 subprocess.Popen(
-                    ["open", "-a", target],
+                    command,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     close_fds=True,
+                    env=child_env,
                 )
             else:
                 subprocess.Popen(
-                    [target],
+                    [target, *extra_args],
                     start_new_session=True,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     close_fds=True,
+                    env=child_env,
                 )
         else:
             subprocess.Popen(
-                [target],
+                [target, *extra_args],
                 start_new_session=True,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 close_fds=True,
+                env=child_env,
             )
 
         _save_cached_exe(target)
@@ -233,7 +250,11 @@ def launch_workbuddy(exe_path: str = "") -> Tuple[bool, str]:
         return False, f"Failed to launch WorkBuddy: {e}"
 
 
-def _launch_windows_detached(target: str) -> bool:
+def _launch_windows_detached(
+    target: str,
+    args: Optional[List[str]] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> bool:
     """Start WorkBuddy so that closing the launching terminal cannot close it.
 
     ``DETACHED_PROCESS`` keeps the child off the terminal's console, but modern
@@ -248,15 +269,26 @@ def _launch_windows_detached(target: str) -> bool:
         stderr=subprocess.DEVNULL,
         close_fds=True,
         shell=False,
+        env=env,
     )
+    command = [target, *(args or [])]
     flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
 
     # Preferred: fully detached, including breaking out of the terminal's job.
     try:
-        subprocess.Popen([target], creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **stdio)
+        subprocess.Popen(command, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **stdio)
         return True
     except OSError:
         pass
+
+    if args:
+        # ``explorer.exe`` and ``os.startfile`` cannot forward arguments, so a
+        # plain detached launch is the only way to keep the deep link.
+        try:
+            subprocess.Popen(command, creationflags=flags, **stdio)
+            return True
+        except OSError:
+            return False
 
     # The terminal's job may forbid breakaway. Ask the Windows shell (which
     # lives outside that job) to start the app, like a double-click would.
@@ -275,7 +307,7 @@ def _launch_windows_detached(target: str) -> bool:
 
     # Last resort: plain detached launch (still survives console closure).
     try:
-        subprocess.Popen([target], creationflags=flags, **stdio)
+        subprocess.Popen(command, creationflags=flags, **stdio)
         return True
     except OSError:
         return False

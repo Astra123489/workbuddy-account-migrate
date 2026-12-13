@@ -89,13 +89,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--status", action="store_true", help="print quota only, never switch")
     parser.add_argument("--once", action="store_true", help="check once and switch if needed")
-    parser.add_argument("--watch", action="store_true", help="keep checking at a fixed interval")
+    parser.add_argument("--watch", action="store_true", help="keep watching (instant log trigger)")
     parser.add_argument("--model", choices=sorted(FREE_MODEL_CHOICES),
                         help="free model to monitor (default: deepseek-v4.1-flash)")
     parser.add_argument("--edition", choices=["intl", "domestic"],
                         help="WorkBuddy edition (default: intl)")
     parser.add_argument("--custom-dir", default="", help="custom data directory")
-    parser.add_argument("--interval", type=int, help="check interval in seconds")
+    parser.add_argument("--interval", type=int, help="fallback check interval in seconds")
+    parser.add_argument("--no-instant", action="store_true",
+                        help="disable the instant quota-log trigger and poll only")
     parser.add_argument("--margin", type=int,
                         help="switch when the remaining count drops to this value")
     parser.add_argument("--dry-run", action="store_true",
@@ -104,6 +106,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="do not hand off the active conversation")
     parser.add_argument("--no-restart", action="store_true",
                         help="do not restart WorkBuddy after switching")
+    parser.add_argument("--no-restore-chat", action="store_true",
+                        help="do not reopen the conversation after the restart")
+    parser.add_argument("--no-continue", action="store_true",
+                        help="do not send the automatic continue message")
     parser.add_argument("--save", action="store_true",
                         help="persist these options to auto_router_config.json")
     return parser
@@ -119,6 +125,8 @@ def make_config(args: argparse.Namespace) -> RouterConfig:
         cfg.custom_dir = args.custom_dir
     if args.interval:
         cfg.poll_interval_sec = max(10, args.interval)
+    if args.no_instant:
+        cfg.instant_trigger = False
     if args.margin is not None:
         cfg.safety_margin = max(0, args.margin)
     if args.dry_run:
@@ -127,6 +135,10 @@ def make_config(args: argparse.Namespace) -> RouterConfig:
         cfg.resume_session = False
     if args.no_restart:
         cfg.restart_app = False
+    if args.no_restore_chat:
+        cfg.restore_chat = False
+    if args.no_continue:
+        cfg.auto_continue = False
     if args.save:
         cfg.save()
     return cfg
@@ -151,7 +163,8 @@ def main(argv=None) -> int:
         return 0 if decision.get("action") in ("stay", "switch", "none") else 1
 
     # --watch
-    print(f"Watching every {cfg.poll_interval_sec}s. Press Ctrl+C to stop.")
+    mode = "instant log trigger" if cfg.instant_trigger else "interval polling"
+    print(f"Watching ({mode}, fallback {cfg.poll_interval_sec}s). Press Ctrl+C to stop.")
     router.start()
     try:
         while router.is_running():

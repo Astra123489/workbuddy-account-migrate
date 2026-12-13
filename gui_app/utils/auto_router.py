@@ -22,6 +22,11 @@ client's own log (``logs/<date>/*.log``: ``"error_category": "quota"`` with a
 the reset instant and is matched against the account's
 ``storage/user-<uid>-*/scoped/*/model-rate-limit-cap`` file.
 
+The monitor reacts to those records as soon as they are written: the log tail
+is polled once per second and a new matching record triggers an immediate
+check.  The configured interval is only a safety net for changes that do not
+produce a new log line (for example a cap file rewritten after a restart).
+
 The cap file on its own is *not* used as evidence: the client also rewrites it
 from the conversation state when a conversation is opened, so a freshly
 activated account inherits the previous account's "used up" timestamp from a
@@ -30,6 +35,15 @@ switch away from perfectly usable accounts.
 
 If a numeric ``remaining`` field ever appears in the client state it is
 honoured directly, enabling proactive switching via ``safety_margin``.
+
+Resuming the task
+-----------------
+The router restarts the client with a ``workbuddy://chat/<id>`` deep link so
+the exact conversation that hit the quota error is reopened.  When
+``auto_continue`` is enabled the client is also started with a local debugging
+port; after the window is ready the router fills the composer and submits a
+"continue from where you left off" message.  Both steps are visible in the
+router log and can be disabled in the GUI.
 
 The module is GUI-agnostic and can be driven from the CLI:
 ``python scripts/auto_router.py --once``.
@@ -51,6 +65,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 # ``scripts/`` on sys.path so ``migrate_session`` becomes importable.
 from gui_app.utils.bridge import Bridge
 
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -68,10 +83,13 @@ LOG_DIR = PROJECT_ROOT / "auto_router_logs"
 FREE_MODEL_CHOICES: Dict[str, str] = dict(Bridge.TRACKED_FREE_MODELS)
 
 # A switch is useful, not free: it restarts the client and interrupts the
-# current AI turn.  Keep the default interval conservative.
+# current AI turn.  The interval below is only a fallback; real 429 errors are
+# picked up within about a second by the log watcher.
 DEFAULT_POLL_SEC = 60
 DEFAULT_COOLDOWN_SEC = 300
 DEFAULT_MAX_SWITCHES_PER_DAY = 20
+WATCH_TICK_SEC = 1.0
+CONTINUE_WINDOW_MIN = 20
 
 
 def _now_ms() -> float:
@@ -95,11 +113,20 @@ class RouterConfig:
     custom_dir: str = ""
     model: str = "deepseek-v4.1-flash"
     poll_interval_sec: int = DEFAULT_POLL_SEC
+    # Watch the client log for new quota errors and react within ~1 s instead
+    # of waiting for the fallback interval.
+    instant_trigger: bool = True
     # Switch when the numeric remaining count is <= this value.  With the
     # current client the count is unknown, so switching happens on cap.
     safety_margin: int = 0
     resume_session: bool = True
     restart_app: bool = True
+    # Reopen the conversation that hit the quota error after the restart.
+    restore_chat: bool = True
+    # Send a follow-up message so an interrupted task resumes by itself.
+    auto_continue: bool = True
+    continue_prompt: str = ""
+    debug_port: int = 9333
     dry_run: bool = False
     cooldown_sec: int = DEFAULT_COOLDOWN_SEC
     max_switches_per_day: int = DEFAULT_MAX_SWITCHES_PER_DAY
@@ -117,6 +144,9 @@ class RouterConfig:
         cfg.cooldown_sec = max(0, int(cfg.cooldown_sec or 0))
         cfg.safety_margin = max(0, int(cfg.safety_margin or 0))
         cfg.max_switches_per_day = max(1, int(cfg.max_switches_per_day or 1))
+        cfg.debug_port = min(65535, max(1024, int(cfg.debug_port or 9333)))
+        if not isinstance(cfg.continue_prompt, str):
+            cfg.continue_prompt = ""
         if cfg.model not in FREE_MODEL_CHOICES:
             cfg.model = "deepseek-v4.1-flash"
         if cfg.edition not in ("intl", "domestic"):
@@ -199,6 +229,69 @@ def select_session_for_handoff(
         return dict(row) if row else None
     except Exception:
         return None
+
+
+def fetch_session(
+    session_id: str,
+    uid: str = "",
+    edition: str = "intl",
+    custom_dir: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Return one conversation row (id, title, timestamp) if it still exists."""
+    ep = resolve_edition_paths(edition, custom_dir)
+    if ep is None or not ep.db.exists() or not session_id:
+        return None
+    try:
+        conn = sqlite3.connect(f"{ep.db.as_uri()}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        sql = (
+            "SELECT id, user_id, "
+            "       COALESCE(custom_title, title, '') AS title, "
+            "       COALESCE(last_activity_at, updated_at, created_at, 0) AS ts "
+            "FROM sessions WHERE id = ? AND (deleted_at IS NULL OR deleted_at < 0)"
+        )
+        params: Tuple[Any, ...] = (session_id,)
+        if uid:
+            sql += " AND user_id = ?"
+            params = (session_id, uid)
+        row = conn.execute(sql, params).fetchone()
+        conn.close()
+        return dict(row) if row else None
+    except Exception:
+        return None
+
+
+def build_launch_plan(
+    config: "RouterConfig",
+    session_id: str,
+    interrupted_session_id: str = "",
+    recently_active: bool = True,
+) -> Tuple[List[str], Dict[str, str], bool]:
+    """Return ``(args, env, auto_continue)`` for the client restart.
+
+    ``args`` carries the deep link that reopens the exact conversation and
+    ``env`` enables the local debugging port used for the continue message.
+    Keeping this pure makes the restart behaviour easy to test.
+    """
+    from gui_app.utils import client_control
+
+    args: List[str] = []
+    env: Dict[str, str] = {}
+    if session_id and config.restore_chat:
+        args.append(client_control.chat_deep_link(session_id))
+    same_conversation = (
+        not interrupted_session_id or interrupted_session_id == session_id
+    )
+    continue_ok = bool(
+        session_id
+        and config.restore_chat
+        and config.auto_continue
+        and same_conversation
+        and recently_active
+    )
+    if continue_ok:
+        env.update(client_control.debug_env(config.debug_port))
+    return args, env, continue_ok
 
 
 def handoff_session(
@@ -356,7 +449,10 @@ class RouterState:
 
     def switch_count_last_day(self, now: Optional[float] = None) -> int:
         now = now or time.time()
-        return sum(1 for item in self.history if now - float(item.get("ts", 0)) < 86400)
+        return sum(
+            1 for item in self.history
+            if item.get("to") and now - float(item.get("ts", 0)) < 86400
+        )
 
 
 class AccountRouter:
@@ -374,6 +470,9 @@ class AccountRouter:
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._run_lock = threading.Lock()
+        self._continue_thread: Optional[threading.Thread] = None
+        self._last_events: List[Dict[str, Any]] = []
+        self._last_activation_ms: float = 0.0
 
     # ------------------------------------------------------------------ logging
     def log(self, message: str) -> None:
@@ -437,12 +536,9 @@ class AccountRouter:
         state = (quota.get("models") or {}).get(self.config.model) or {}
         if not state or state.get("is_capped"):
             return
-        # Only recent events matter; older ones belong to previous sessions.
-        floor = max(activation_ms, now_ms - 15 * 60 * 1000)
-        live = [event for event in events if (event.get("ts_ms") or 0) >= floor]
-        if not live:
+        event = self._latest_live_event(events, now_ms, activation_ms)
+        if not event:
             return
-        event = live[-1]
         reset_at = event.get("reset_at")
         if reset_at is not None and reset_at <= now_ms:
             return  # the quota window already rolled over
@@ -459,6 +555,17 @@ class AccountRouter:
             f"🔴 Exhausted (resets {state['reset_friendly']})"
             if state.get("reset_friendly") else "🔴 Exhausted"
         )
+
+    @staticmethod
+    def _latest_live_event(
+        events: List[Dict[str, Any]],
+        now_ms: float,
+        activation_ms: float,
+    ) -> Optional[Dict[str, Any]]:
+        """Newest 429 that happened under the current account and window."""
+        floor = max(activation_ms, now_ms - 15 * 60 * 1000)
+        live = [event for event in events if (event.get("ts_ms") or 0) >= floor]
+        return live[-1] if live else None
 
     def _drop_inherited_caps(self, accounts: List[Dict[str, Any]], model: str) -> None:
         """Ignore caps that were copied in by a handed-off conversation.
@@ -514,6 +621,8 @@ class AccountRouter:
         )
         now_ms = time.time() * 1000
         activation_ms = self._account_activation_ms()
+        self._last_events = events
+        self._last_activation_ms = activation_ms
 
         result: List[Dict[str, Any]] = []
         for uid, info in saved.items():
@@ -628,10 +737,23 @@ class AccountRouter:
             reason = f"{model_name} has only {remaining} request(s) left."
 
         session = None
+        live_event = self._latest_live_event(
+            self._last_events, time.time() * 1000, self._last_activation_ms
+        )
+        interrupted_id = (live_event or {}).get("conversation_id") or ""
         if self.config.resume_session:
-            session = select_session_for_handoff(
-                current_uid, self.config.edition, self.config.custom_dir
-            )
+            # The conversation that actually hit the 429 is the one to move;
+            # fall back to the newest titled conversation if the log record
+            # does not name it.
+            if interrupted_id:
+                session = fetch_session(
+                    interrupted_id, current_uid,
+                    self.config.edition, self.config.custom_dir,
+                )
+            if session is None:
+                session = select_session_for_handoff(
+                    current_uid, self.config.edition, self.config.custom_dir
+                )
 
         base.update({
             "action": "switch",
@@ -640,6 +762,7 @@ class AccountRouter:
             "target_email": chosen.get("email", chosen["uid"]),
             "target_quota": chosen_state,
             "session": session,
+            "interrupted_session_id": interrupted_id,
             "skipped": skipped,
             "candidates": [
                 {
@@ -653,12 +776,62 @@ class AccountRouter:
         })
         return base
 
+    # ------------------------------------------------------- resume support
+    def _session_recently_active(
+        self, session_id: str, window_min: int = CONTINUE_WINDOW_MIN
+    ) -> bool:
+        """True when the conversation was used within the last ``window_min``."""
+        row = fetch_session(
+            session_id, "", self.config.edition, self.config.custom_dir
+        )
+        if not row:
+            return False
+        last_ts = float(row.get("ts") or 0)
+        if not last_ts:
+            return True
+        return (time.time() * 1000 - last_ts) <= window_min * 60 * 1000
+
+    def _start_continue_worker(self, session_id: str, port: int) -> None:
+        current = self._continue_thread
+        if current is not None and current.is_alive():
+            self.log("A continue task is already running; not starting another.")
+            return
+        self._continue_thread = threading.Thread(
+            target=self._continue_worker,
+            args=(session_id, port),
+            name="AutoRouterContinue",
+            daemon=True,
+        )
+        self._continue_thread.start()
+
+    def _continue_worker(self, session_id: str, port: int) -> None:
+        """Wait for the restarted client, then send the continue message."""
+        from gui_app.utils import client_control
+
+        prompt = (self.config.continue_prompt or "").strip() or client_control.CONTINUE_PROMPT
+        self.log("Waiting for the restarted client to become ready...")
+        if not client_control.wait_for_client(port, timeout=180):
+            self.log("⚠️ The client debug endpoint did not appear; auto-continue skipped.")
+            return
+        ok, message = client_control.send_continue_prompt(
+            prompt, session_id, port, timeout=150, log=self.log
+        )
+        self.log(("✅ " if ok else "⚠️ ") + message)
+        self.state.history.append({
+            "ts": time.time(),
+            "event": "auto_continue",
+            "session_id": session_id,
+            "ok": ok,
+        })
+        self.state.save()
+
     # ------------------------------------------------------------------ actions
     def switch_to(
         self,
         target_uid: str,
         session_id: Optional[str] = None,
         session_title: str = "",
+        interrupted_session_id: str = "",
     ) -> Tuple[bool, str]:
         """Hand off the session, switch credentials and restart WorkBuddy."""
         from gui_app.utils.process_helper import (
@@ -721,11 +894,30 @@ class AccountRouter:
             return False, msg
 
         # 4. Restart the client under the new account.
+        launched = True
+        recently_active = bool(interrupted_session_id) or (
+            bool(session_id) and self._session_recently_active(session_id)
+        )
+        launch_args, launch_env, can_continue = build_launch_plan(
+            self.config, session_id or "", interrupted_session_id, recently_active
+        )
+        if launch_args:
+            self.log("The client will reopen the switched conversation.")
+        if launch_env:
+            self.log(
+                f"A follow-up message will be sent after the restart "
+                f"(debug port {self.config.debug_port})."
+            )
+        if session_id and not can_continue and self.config.auto_continue:
+            self.log(
+                "Auto-continue does not apply here (chat reopen disabled, "
+                "another chat hit the limit, or the conversation was idle)."
+            )
         if self.config.restart_app:
-            launched, launch_msg = launch_workbuddy()
+            launched, launch_msg = launch_workbuddy(args=launch_args, env=launch_env)
             self.log(launch_msg)
         else:
-            launched = True
+            self.log("Restart is disabled; open the client manually to continue.")
 
         # 5. Remember the switch for cooldown / rate limiting.
         now = time.time()
@@ -738,6 +930,9 @@ class AccountRouter:
             "handoff": bool(handoff_msg and "Handed off" in handoff_msg),
         })
         self.state.save()
+
+        if launched and self.config.restart_app and can_continue and session_id:
+            self._start_continue_worker(session_id, self.config.debug_port)
 
         summary = f"Switched to {target_email}."
         if session_id:
@@ -776,6 +971,7 @@ class AccountRouter:
                     decision["target_uid"],
                     session_id=(decision.get("session") or {}).get("id"),
                     session_title=(decision.get("session") or {}).get("title", ""),
+                    interrupted_session_id=decision.get("interrupted_session_id", ""),
                 )
                 decision["switch_ok"] = ok
                 decision["switch_message"] = msg
@@ -788,6 +984,31 @@ class AccountRouter:
         return decision
 
     # ------------------------------------------------------------------ monitor
+    def watch_key(self) -> Optional[Tuple[Any, ...]]:
+        """Cheap fingerprint of the evidence the monitor reacts to.
+
+        A change means new quota evidence may exist: a fresh 429 record in the
+        client log, a different signed-in account, or an activation write.
+        """
+        try:
+            events = Bridge.get_quota_events(
+                self.config.model, self.config.edition, self.config.custom_dir or None
+            )
+        except Exception:
+            return None
+        uid, _ = self.current_account()
+        latest = events[-1] if events else {}
+        try:
+            snapshot = (
+                Bridge.resolve_workbuddy_dir(
+                    self.config.edition, self.config.custom_dir or None
+                ) / "storage" / "skeleton" / "account-snapshot.json"
+            )
+            snapshot_ns = snapshot.stat().st_mtime_ns
+        except OSError:
+            snapshot_ns = 0
+        return (uid, snapshot_ns, len(events), latest.get("ts_ms") or 0)
+
     def start(self) -> bool:
         """Start the background monitor. Returns False if already running."""
         with self._lock:
@@ -798,9 +1019,13 @@ class AccountRouter:
                 target=self._loop, name="AutoAccountRouter", daemon=True
             )
             self._thread.start()
+        trigger = (
+            "instant quota-log trigger" if self.config.instant_trigger
+            else "interval only"
+        )
         self.log(
-            f"Auto router started (model={self.config.model}, "
-            f"every {self.config.poll_interval_sec}s, dry_run={self.config.dry_run})."
+            f"Auto router started (model={self.config.model}, {trigger}, "
+            f"fallback {self.config.poll_interval_sec}s, dry_run={self.config.dry_run})."
         )
         return True
 
@@ -817,9 +1042,36 @@ class AccountRouter:
         return self._thread is not None and self._thread.is_alive()
 
     def _loop(self) -> None:
+        last_key: Optional[Tuple[Any, ...]] = None
+        last_run = 0.0
+        last_notice = 0.0
+        first = True
         while not self._stop_event.is_set():
-            try:
-                self.run_once()
-            except Exception as e:  # noqa: BLE001 - keep the monitor alive
-                self.log(f"Router error: {e!r}")
-            self._stop_event.wait(max(10, int(self.config.poll_interval_sec)))
+            key: Optional[Tuple[Any, ...]] = None
+            if self.config.instant_trigger:
+                try:
+                    key = self.watch_key()
+                except Exception as e:  # noqa: BLE001 - keep the monitor alive
+                    self.log(f"Quota watcher error: {e!r}")
+            changed = key is not None and last_key is not None and key != last_key
+            if key is not None:
+                last_key = key
+
+            interval = max(10, int(self.config.poll_interval_sec))
+            now = time.time()
+            if first or changed or (now - last_run) >= interval:
+                if changed and now - last_notice >= 30:
+                    last_notice = now
+                    self.log("New quota evidence detected; checking now.")
+                first = False
+                last_run = now
+                try:
+                    self.run_once()
+                except Exception as e:  # noqa: BLE001 - keep the monitor alive
+                    self.log(f"Router error: {e!r}")
+                if self.config.instant_trigger:
+                    try:
+                        last_key = self.watch_key()
+                    except Exception:
+                        pass
+            self._stop_event.wait(WATCH_TICK_SEC)

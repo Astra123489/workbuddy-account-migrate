@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -54,27 +55,45 @@ class RouterTab(QWidget):
         # 1. Settings card
         cfg_card = QFrame()
         cfg_card.setProperty("class", "Card")
-        cfg_layout = QHBoxLayout(cfg_card)
+        cfg_layout = QVBoxLayout(cfg_card)
         cfg_layout.setContentsMargins(10, 8, 10, 8)
-        cfg_layout.setSpacing(8)
+        cfg_layout.setSpacing(6)
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
 
-        cfg_layout.addWidget(QLabel("<b>Model:</b>"))
+        row1.addWidget(QLabel("<b>Model:</b>"))
         self.cmb_model = QComboBox()
         for key, name in FREE_MODEL_CHOICES.items():
             self.cmb_model.addItem(f"{name}  ({key})", key)
         idx = self.cmb_model.findData(self.config.model)
         self.cmb_model.setCurrentIndex(idx if idx >= 0 else 0)
         self.cmb_model.setMinimumWidth(230)
-        cfg_layout.addWidget(self.cmb_model)
+        row1.addWidget(self.cmb_model)
 
-        cfg_layout.addWidget(QLabel("<b>Check every:</b>"))
+        row1.addWidget(QLabel("<b>Fallback check:</b>"))
         self.spin_interval = QSpinBox()
         self.spin_interval.setRange(10, 3600)
         self.spin_interval.setSuffix(" s")
         self.spin_interval.setValue(int(self.config.poll_interval_sec))
-        cfg_layout.addWidget(self.spin_interval)
+        self.spin_interval.setToolTip(
+            "Safety-net interval only.\n\n"
+            "Real quota errors are detected in the client log within about a\n"
+            "second and trigger a check immediately; this interval covers\n"
+            "changes that do not write a new log line."
+        )
+        row1.addWidget(self.spin_interval)
 
-        cfg_layout.addWidget(QLabel("<b>Switch at:</b>"))
+        self.chk_instant = QCheckBox("React instantly")
+        self.chk_instant.setChecked(self.config.instant_trigger)
+        self.chk_instant.setToolTip(
+            "Watch the client log for new HTTP 429 quota errors and act at once\n"
+            "instead of waiting for the fallback interval."
+        )
+        row1.addWidget(self.chk_instant)
+
+        row1.addWidget(QLabel("<b>Switch at:</b>"))
         self.spin_margin = QSpinBox()
         self.spin_margin.setRange(0, 10000)
         self.spin_margin.setToolTip(
@@ -83,7 +102,7 @@ class RouterTab(QWidget):
             "Only applies when the client reports a remaining count."
         )
         self.spin_margin.setValue(int(self.config.safety_margin))
-        cfg_layout.addWidget(self.spin_margin)
+        row1.addWidget(self.spin_margin)
 
         self.chk_resume = QCheckBox("Hand off conversation")
         self.chk_resume.setChecked(self.config.resume_session)
@@ -91,26 +110,57 @@ class RouterTab(QWidget):
             "Move the active conversation to the target account before switching,\n"
             "so it can be continued from the top of the list after the restart."
         )
-        cfg_layout.addWidget(self.chk_resume)
+        row1.addWidget(self.chk_resume)
 
         self.chk_restart = QCheckBox("Restart client")
         self.chk_restart.setChecked(self.config.restart_app)
-        cfg_layout.addWidget(self.chk_restart)
+        row1.addWidget(self.chk_restart)
 
         self.chk_dry = QCheckBox("Dry run")
         self.chk_dry.setChecked(self.config.dry_run)
         self.chk_dry.setToolTip("Log what would happen without switching accounts.")
-        cfg_layout.addWidget(self.chk_dry)
+        row1.addWidget(self.chk_dry)
 
-        cfg_layout.addStretch()
+        row1.addStretch()
 
         self.btn_save = QPushButton("💾 Save Settings")
         self.btn_save.clicked.connect(self._on_save)
-        cfg_layout.addWidget(self.btn_save)
+        row1.addWidget(self.btn_save)
 
         self.btn_refresh = QPushButton("🔄 Refresh Quota")
         self.btn_refresh.clicked.connect(self.refresh_status)
-        cfg_layout.addWidget(self.btn_refresh)
+        row1.addWidget(self.btn_refresh)
+
+        self.chk_restore_chat = QCheckBox("Reopen exact chat")
+        self.chk_restore_chat.setChecked(self.config.restore_chat)
+        self.chk_restore_chat.setToolTip(
+            "After the restart, open the same conversation that hit the quota\n"
+            "error through the client's own workbuddy://chat/<id> deep link."
+        )
+        row2.addWidget(self.chk_restore_chat)
+
+        self.chk_continue = QCheckBox("Auto-continue task")
+        self.chk_continue.setChecked(self.config.auto_continue)
+        self.chk_continue.setToolTip(
+            "Send a follow-up message so an interrupted task resumes by itself.\n"
+            "Uses a local debugging port opened only for this purpose; the\n"
+            "message is written into the normal chat composer and submitted."
+        )
+        row2.addWidget(self.chk_continue)
+
+        row2.addWidget(QLabel("Message:"))
+        self.edit_prompt = QLineEdit()
+        self.edit_prompt.setPlaceholderText(
+            "Continue from where you left off (default message)"
+        )
+        self.edit_prompt.setText(self.config.continue_prompt or "")
+        self.edit_prompt.setToolTip(
+            "Leave empty to use the default continue message."
+        )
+        row2.addWidget(self.edit_prompt, 1)
+
+        cfg_layout.addLayout(row1)
+        cfg_layout.addLayout(row2)
 
         layout.addWidget(cfg_card)
 
@@ -172,9 +222,13 @@ class RouterTab(QWidget):
         """Copy the current widget values into ``self.config``."""
         self.config.model = self.cmb_model.currentData() or self.config.model
         self.config.poll_interval_sec = int(self.spin_interval.value())
+        self.config.instant_trigger = self.chk_instant.isChecked()
         self.config.safety_margin = int(self.spin_margin.value())
         self.config.resume_session = self.chk_resume.isChecked()
         self.config.restart_app = self.chk_restart.isChecked()
+        self.config.restore_chat = self.chk_restore_chat.isChecked()
+        self.config.auto_continue = self.chk_continue.isChecked()
+        self.config.continue_prompt = self.edit_prompt.text().strip()
         self.config.dry_run = self.chk_dry.isChecked()
 
     def _append_log(self, line: str) -> None:
@@ -282,6 +336,12 @@ class RouterTab(QWidget):
                 sess = decision["session"]
                 text += (f"<br/>Conversation to hand over: "
                          f"{sess.get('title') or sess.get('id', '')[:8]}")
+                if decision.get("interrupted_session_id"):
+                    text += " (the chat that hit the quota error)"
+                if self.chk_restore_chat.isChecked():
+                    text += " · it will be reopened after the restart"
+                if self.chk_continue.isChecked():
+                    text += " · the task will be resumed automatically"
         else:
             text = f"<b>Decision:</b> {reason}"
         self.lbl_decision.setText(text)

@@ -56,6 +56,38 @@ def router_tests(check, root):
           cfg.safety_margin == 0 and cfg.cooldown_sec == 0)
     check("每日切换上限至少为 1", cfg.max_switches_per_day == 1)
 
+    # --- 2b) resume/instant settings and launch plan ---
+    cfg2 = ar.RouterConfig.from_dict({"debug_port": 1, "continue_prompt": 5})
+    check("debug port is clamped into range", cfg2.debug_port == 1024)
+    check("non-string continue prompt is dropped", cfg2.continue_prompt == "")
+
+    default = ar.RouterConfig()
+    check("instant log trigger is on by default", default.instant_trigger is True)
+    check("chat restore and auto-continue are on by default",
+          default.restore_chat is True and default.auto_continue is True)
+
+    from gui_app.utils import client_control
+    check("deep link targets the chat route",
+          client_control.chat_deep_link("abc def") == "workbuddy://chat/abc%20def")
+
+    args, env, cont = ar.build_launch_plan(default, "sess-1", "sess-1", True)
+    check("launch plan reopens the conversation",
+          args == ["workbuddy://chat/sess-1"], str(args))
+    check("launch plan enables the debug port",
+          env.get("WORKBUDDY_REMOTE_DEBUGGING_PORT") == "9333", str(env))
+    check("launch plan resumes the same conversation", cont is True)
+
+    args, env, cont = ar.build_launch_plan(default, "sess-1", "other", True)
+    check("no continue message when the 429 came from another chat",
+          cont is False and not env, f"{env} {cont}")
+
+    args, env, cont = ar.build_launch_plan(default, "sess-1", "", False)
+    check("no continue message for an idle conversation", cont is False)
+
+    off = ar.RouterConfig(restore_chat=False)
+    args, env, cont = ar.build_launch_plan(off, "sess-1", "sess-1", True)
+    check("chat restore can be disabled", args == [] and cont is False, str(args))
+
     # --- 3) 额度证据：cap 文件本身不算用尽，必须匹配真实的 429 ---
     tmp = Path(tempfile.mkdtemp(prefix="wb-router-"))
     try:
@@ -195,6 +227,32 @@ def router_tests(check, root):
         check("重置时间不一致的 429 不匹配",
               Bridge.match_cap_event(events, 1_030_000, 9_000_000) is None)
 
+        # --- 3b) 事件驱动：日志出现新的 429 时监控指纹必须变化 ---
+        watch_cfg = ar.RouterConfig(
+            model="deepseek-v4.1-flash", custom_dir=str(tmp), instant_trigger=True
+        )
+        watch_router = ar.AccountRouter(watch_cfg)
+        watch_router.current_account = lambda: ("", "")  # type: ignore[assignment]
+        key_before = watch_router.watch_key()
+        watch_log = log_dir / "workspace__watch.log"
+        watch_stamp = datetime.now().strftime("%m/%d/%Y, %I:%M:%S %p")
+        watch_log.write_text(
+            '[%s.100] [Error] [pid=1] {"model":"deepseek-v4.1-flash",'
+            '"error_category":"quota","http_status_code":429,'
+            '"conversation_id":"conv-watch"}\n' % watch_stamp,
+            encoding="utf-8",
+        )
+        key_after = watch_router.watch_key()
+        check("log watcher notices a new quota error", key_before != key_after,
+              f"{key_before} vs {key_after}")
+        watch_events = Bridge.get_quota_events("deepseek-v4.1-flash", custom_dir=str(tmp))
+        check("quota event carries the conversation id",
+              watch_events[-1].get("conversation_id") == "conv-watch",
+              str(watch_events[-1]))
+        check("live event helper picks the newest matching record",
+              (ar.AccountRouter._latest_live_event(
+                  [{"ts_ms": 1_000}, {"ts_ms": 9_000}], 10_000, 500) or {}).get("ts_ms") == 9_000)
+
         # --- 4) 决策：当前账号用尽 → 选剩余最多且不在冷却的账号 ---
         accounts = [
             {"uid": "cur", "email": "cur@x", "mtime": 3, "is_current": True,
@@ -328,6 +386,12 @@ def router_tests(check, root):
         conn.close()
         check("独占组随会话一起迁移", row == (dst_uid, "sp-solo") and owner == dst_uid,
               f"{row} owner={owner}")
+
+        moved = ar.fetch_session("s-solo", dst_uid, "intl", str(tmp))
+        check("fetch_session returns the moved conversation",
+              bool(moved) and moved.get("id") == "s-solo", str(moved))
+        check("fetch_session rejects a different account",
+              ar.fetch_session("s-solo", src_uid, "intl", str(tmp)) is None)
 
         backups = sorted((tmp / "migrate_backups").glob("*"))
         check("handoff 已写入备份", bool(backups))
