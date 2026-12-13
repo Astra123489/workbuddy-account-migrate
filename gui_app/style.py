@@ -1,5 +1,7 @@
 """Modern styling and theme definitions for WorkBuddy Migrate GUI."""
 
+from pathlib import Path
+
 MODERN_STYLE = """
 /* Global Window and Base Font */
 QWidget {
@@ -140,6 +142,12 @@ QPushButton.DangerButton:pressed {
     background-color: #b91c1c;
 }
 
+QPushButton.DangerButton:disabled {
+    background-color: #fca5a5;
+    border-color: #fca5a5;
+    color: #ffffff;
+}
+
 /* Input Fields & Combos */
 QLineEdit, QComboBox, QSpinBox {
     background-color: #ffffff;
@@ -149,7 +157,7 @@ QLineEdit, QComboBox, QSpinBox {
     color: #0f172a;
 }
 
-QLineEdit:focus, QComboBox:focus {
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus {
     border-color: #2563eb;
 }
 
@@ -222,4 +230,53 @@ QScrollBar::handle:vertical:hover {
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0px;
 }
+"""
+
+# Spin-box steppers: the native buttons overflow the rounded input border and
+# look out of place on Windows. Style them explicitly and use small chevrons.
+_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+
+MODERN_STYLE += f"""
+QSpinBox {{
+    padding-right: 24px;
+}}
+
+QSpinBox::up-button {{
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 20px;
+    background-color: #f1f5f9;
+    border-left: 1px solid #cbd5e1;
+    border-bottom: 1px solid #e2e8f0;
+    border-top-right-radius: 6px;
+}}
+
+QSpinBox::down-button {{
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 20px;
+    background-color: #f1f5f9;
+    border-left: 1px solid #cbd5e1;
+    border-bottom-right-radius: 6px;
+}}
+
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
+    background-color: #e2e8f0;
+}}
+
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed {{
+    background-color: #cbd5e1;
+}}
+
+QSpinBox::up-arrow {{
+    image: url("{(_ASSETS_DIR / 'spin_up.png').as_posix()}");
+    width: 8px;
+    height: 5px;
+}}
+
+QSpinBox::down-arrow {{
+    image: url("{(_ASSETS_DIR / 'spin_down.png').as_posix()}");
+    width: 8px;
+    height: 5px;
+}}
 """

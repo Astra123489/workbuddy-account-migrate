@@ -38,11 +38,11 @@ class TaskWorker(QThread):
             self.kwargs["log_cb"] = self._on_log
             success = self.task_fn(**self.kwargs)
             if success:
-                self.finished_signal.emit(True, "操作成功完成")
+                self.finished_signal.emit(True, "Operation completed successfully.")
             else:
-                self.finished_signal.emit(False, "操作未能完全成功，请查看日志")
+                self.finished_signal.emit(False, "Operation did not complete successfully; check the log.")
         except Exception as e:
-            self.log_signal.emit(f"❌ 运行异常: {e}")
+            self.log_signal.emit(f"❌ Runtime error: {e}")
             self.finished_signal.emit(False, str(e))
 
     def _on_log(self, text: str):

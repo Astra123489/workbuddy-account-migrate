@@ -1,4 +1,4 @@
-"""Auto Account Router Tab: 额度监控与自动换号。"""
+"""Auto Account Router tab: quota monitoring and automatic account switching."""
 
 from datetime import datetime
 from typing import Any, Dict, List
@@ -27,7 +27,7 @@ from gui_app.worker import run_async
 
 
 class RouterTab(QWidget):
-    """Tab: 监控免费模型额度，用尽时自动切换到其他账号并移交当前对话。"""
+    """Watch the free-model quota and switch accounts when it runs out."""
 
     log_signal = Signal(str)
 
@@ -40,7 +40,7 @@ class RouterTab(QWidget):
         self.log_signal.connect(self._append_log)
         self.refresh_status()
 
-        # 额度是磁盘上的状态，低频轮询即可，避免无谓的 IO
+        # Quota lives on disk; a low-frequency poll is enough and avoids IO churn.
         self.status_timer = QTimer(self)
         self.status_timer.timeout.connect(self.refresh_status)
         self.status_timer.start(10000)
@@ -51,84 +51,91 @@ class RouterTab(QWidget):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
 
-        # 1. 设置卡片
+        # 1. Settings card
         cfg_card = QFrame()
         cfg_card.setProperty("class", "Card")
         cfg_layout = QHBoxLayout(cfg_card)
         cfg_layout.setContentsMargins(10, 8, 10, 8)
-        cfg_layout.setSpacing(10)
+        cfg_layout.setSpacing(8)
 
-        cfg_layout.addWidget(QLabel("<b>监控模型:</b>"))
+        cfg_layout.addWidget(QLabel("<b>Model:</b>"))
         self.cmb_model = QComboBox()
         for key, name in FREE_MODEL_CHOICES.items():
             self.cmb_model.addItem(f"{name}  ({key})", key)
         idx = self.cmb_model.findData(self.config.model)
         self.cmb_model.setCurrentIndex(idx if idx >= 0 else 0)
-        self.cmb_model.setMinimumWidth(240)
+        self.cmb_model.setMinimumWidth(230)
         cfg_layout.addWidget(self.cmb_model)
 
-        cfg_layout.addWidget(QLabel("<b>检查间隔:</b>"))
+        cfg_layout.addWidget(QLabel("<b>Check every:</b>"))
         self.spin_interval = QSpinBox()
         self.spin_interval.setRange(10, 3600)
-        self.spin_interval.setSuffix(" 秒")
+        self.spin_interval.setSuffix(" s")
         self.spin_interval.setValue(int(self.config.poll_interval_sec))
         cfg_layout.addWidget(self.spin_interval)
 
-        cfg_layout.addWidget(QLabel("<b>剩余阈值:</b>"))
+        cfg_layout.addWidget(QLabel("<b>Switch at:</b>"))
         self.spin_margin = QSpinBox()
         self.spin_margin.setRange(0, 10000)
-        self.spin_margin.setToolTip("剩余次数低于该值时提前切换；0 表示用尽后再切换。仅当客户端提供剩余次数时生效。")
+        self.spin_margin.setToolTip(
+            "Switch when the remaining count is at or below this value.\n"
+            "0 means switch only after the quota is used up.\n"
+            "Only applies when the client reports a remaining count."
+        )
         self.spin_margin.setValue(int(self.config.safety_margin))
         cfg_layout.addWidget(self.spin_margin)
 
-        self.chk_resume = QCheckBox("移交当前对话")
+        self.chk_resume = QCheckBox("Hand off conversation")
         self.chk_resume.setChecked(self.config.resume_session)
-        self.chk_resume.setToolTip("切换前把正在进行的对话移到目标账号，重启后可在列表顶部继续")
+        self.chk_resume.setToolTip(
+            "Move the active conversation to the target account before switching,\n"
+            "so it can be continued from the top of the list after the restart."
+        )
         cfg_layout.addWidget(self.chk_resume)
 
-        self.chk_restart = QCheckBox("切换后重启客户端")
+        self.chk_restart = QCheckBox("Restart client")
         self.chk_restart.setChecked(self.config.restart_app)
         cfg_layout.addWidget(self.chk_restart)
 
-        self.chk_dry = QCheckBox("演练模式")
+        self.chk_dry = QCheckBox("Dry run")
         self.chk_dry.setChecked(self.config.dry_run)
-        self.chk_dry.setToolTip("只记录将要执行的操作，不真正切换账号")
+        self.chk_dry.setToolTip("Log what would happen without switching accounts.")
         cfg_layout.addWidget(self.chk_dry)
 
         cfg_layout.addStretch()
 
-        self.btn_save = QPushButton("💾 保存设置")
+        self.btn_save = QPushButton("💾 Save Settings")
         self.btn_save.clicked.connect(self._on_save)
         cfg_layout.addWidget(self.btn_save)
 
-        self.btn_refresh = QPushButton("🔍 刷新额度")
+        self.btn_refresh = QPushButton("🔄 Refresh Quota")
         self.btn_refresh.clicked.connect(self.refresh_status)
         cfg_layout.addWidget(self.btn_refresh)
 
         layout.addWidget(cfg_card)
 
-        # 2. 操作卡片
+        # 2. Actions card
         act_card = QFrame()
         act_card.setProperty("class", "Card")
         act_layout = QHBoxLayout(act_card)
         act_layout.setContentsMargins(10, 8, 10, 8)
-        act_layout.setSpacing(10)
+        act_layout.setSpacing(8)
 
-        self.lbl_state = QLabel("<b>监控状态:</b> 已停止")
+        self.lbl_state = QLabel("<b>Monitor:</b> Stopped")
         act_layout.addWidget(self.lbl_state)
         act_layout.addStretch()
 
-        self.btn_check = QPushButton("⚡ 立即检查")
-        self.btn_check.setToolTip("按当前设置检查一次，必要时立即切换")
+        self.btn_check = QPushButton("⚡ Check Now")
+        self.btn_check.setToolTip("Check once with the current settings and switch if needed.")
         self.btn_check.clicked.connect(self._on_check_once)
         act_layout.addWidget(self.btn_check)
 
-        self.btn_start = QPushButton("▶ 启动监控")
+        self.btn_start = QPushButton("▶ Start Monitor")
         self.btn_start.setProperty("class", "PrimaryButton")
         self.btn_start.clicked.connect(self._on_start)
         act_layout.addWidget(self.btn_start)
 
-        self.btn_stop = QPushButton("⏹ 停止监控")
+        self.btn_stop = QPushButton("⏹ Stop Monitor")
         self.btn_stop.setProperty("class", "DangerButton")
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self._on_stop)
@@ -136,16 +143,16 @@ class RouterTab(QWidget):
 
         layout.addWidget(act_card)
 
-        # 3. 判定提示
-        self.lbl_decision = QLabel("尚未检查。")
+        # 3. Decision banner
+        self.lbl_decision = QLabel("Not checked yet.")
         self.lbl_decision.setWordWrap(True)
         self.lbl_decision.setStyleSheet("color: #334155; padding: 2px 4px;")
         layout.addWidget(self.lbl_decision)
 
-        # 4. 账号额度表 + 日志
+        # 4. Account quota table + log
         self.tbl = QTableWidget()
         self.tbl.setColumnCount(4)
-        self.tbl.setHorizontalHeaderLabels(["账号", "当前", "额度", "重置时间"])
+        self.tbl.setHorizontalHeaderLabels(["Account", "Active", "Quota", "Resets"])
         self.tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
@@ -157,12 +164,12 @@ class RouterTab(QWidget):
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
         self.log_box.setMaximumBlockCount(1000)
-        self.log_box.setPlaceholderText("自动换号日志会显示在这里…")
+        self.log_box.setPlaceholderText("Auto-router activity will appear here…")
         layout.addWidget(self.log_box, 2)
 
     # ------------------------------------------------------------- helpers
     def _apply_ui_to_config(self) -> None:
-        """把界面上的设置写回 ``self.config`` 并持久化。"""
+        """Copy the current widget values into ``self.config``."""
         self.config.model = self.cmb_model.currentData() or self.config.model
         self.config.poll_interval_sec = int(self.spin_interval.value())
         self.config.safety_margin = int(self.spin_margin.value())
@@ -183,7 +190,9 @@ class RouterTab(QWidget):
         self.btn_start.setEnabled(not running and not self._busy)
         self.btn_stop.setEnabled(running and not self._busy)
         self.lbl_state.setText(
-            "<b>监控状态:</b> " + ("<span style='color:#16a34a;'>运行中</span>" if running else "已停止")
+            "<b>Monitor:</b> " + (
+                "<span style='color:#16a34a;'>Running</span>" if running else "Stopped"
+            )
         )
 
     # --------------------------------------------------------------- actions
@@ -193,10 +202,10 @@ class RouterTab(QWidget):
         if self.router.is_running():
             self._on_stop()
             self._on_start()
-        self._append_log(f"[{datetime.now().strftime('%H:%M:%S')}] 设置已保存。")
+        self._append_log(f"[{datetime.now().strftime('%H:%M:%S')}] Settings saved.")
 
     def refresh_status(self) -> None:
-        """后台读取所有账号额度并刷新表格。"""
+        """Read every account's quota on a worker thread and refresh the table."""
         if self._busy:
             return
         self._busy = True
@@ -205,7 +214,7 @@ class RouterTab(QWidget):
                   on_error=self._on_status_error)
 
     def _collect_status(self) -> Dict[str, Any]:
-        # 使用当前界面设置，但不要修改/覆盖尚未保存的配置对象
+        # Use the current UI selection without mutating the saved config object.
         from dataclasses import replace
 
         cfg = replace(self.config, model=self.cmb_model.currentData() or self.config.model)
@@ -233,19 +242,19 @@ class RouterTab(QWidget):
             name_item = QTableWidgetItem(email)
             if is_current:
                 name_item.setForeground(QColor("#16a34a"))
-                name_item.setText(f"{email} [当前]")
+                name_item.setText(f"{email} [current]")
 
             curr_item = QTableWidgetItem("●" if is_current else "")
             curr_item.setTextAlignment(Qt.AlignCenter)
 
             if state.get("is_capped"):
-                quota_str = "已用尽"
+                quota_str = "Exhausted"
                 color = QColor("#dc2626")
             elif state.get("remaining") is not None:
-                quota_str = f"剩余 {state['remaining']} 次"
+                quota_str = f"{state['remaining']} left"
                 color = QColor("#16a34a")
             else:
-                quota_str = "可用"
+                quota_str = "Available"
                 color = QColor("#16a34a")
             quota_item = QTableWidgetItem(quota_str)
             quota_item.setForeground(color)
@@ -261,19 +270,25 @@ class RouterTab(QWidget):
         action = decision.get("action", "stay")
         reason = decision.get("reason", "")
         if action == "switch":
-            text = (f"<b style='color:#b45309;'>建议切换 → {decision.get('target_email', '-')}</b>"
-                    f"<br/>{reason}")
+            text = (
+                f"<b style='color:#b45309;'>Recommended switch → "
+                f"{decision.get('target_email', '-')}</b><br/>{reason}"
+            )
             if decision.get("session"):
-                text += f"<br/>将移交对话: {decision['session'].get('title') or decision['session'].get('id', '')[:8]}"
+                sess = decision["session"]
+                text += (f"<br/>Conversation to hand over: "
+                         f"{sess.get('title') or sess.get('id', '')[:8]}")
         else:
-            text = f"<b>判定:</b> {reason}"
+            text = f"<b>Decision:</b> {reason}"
         self.lbl_decision.setText(text)
         self._sync_monitor_buttons()
 
     def _on_status_error(self, msg: str) -> None:
         self._busy = False
         self._sync_monitor_buttons()
-        self.lbl_decision.setText(f"<span style='color:#dc2626;'>读取额度失败: {msg}</span>")
+        self.lbl_decision.setText(
+            f"<span style='color:#dc2626;'>Failed to read quota: {msg}</span>"
+        )
 
     def _on_check_once(self) -> None:
         if self._busy:
@@ -290,9 +305,15 @@ class RouterTab(QWidget):
         action = decision.get("action")
         if action == "switch":
             if decision.get("switch_ok"):
-                QMessageBox.information(self, "自动换号", decision.get("switch_message", "已切换账号。"))
+                QMessageBox.information(
+                    self, "Auto Account Router",
+                    decision.get("switch_message", "Account switched."),
+                )
             elif not self.config.dry_run:
-                QMessageBox.warning(self, "自动换号", decision.get("switch_message", "切换失败，请查看日志。"))
+                QMessageBox.warning(
+                    self, "Auto Account Router",
+                    decision.get("switch_message", "Switch failed; see the log."),
+                )
         self.refresh_status()
 
     def _on_start(self) -> None:
@@ -300,17 +321,21 @@ class RouterTab(QWidget):
         self.config.save()
         self.router.config = self.config
         if self.router.start():
-            self._append_log(f"[{datetime.now().strftime('%H:%M:%S')}] 已启动自动换号监控。")
+            self._append_log(
+                f"[{datetime.now().strftime('%H:%M:%S')}] Auto-router monitor started."
+            )
         self._sync_monitor_buttons()
 
     def _on_stop(self) -> None:
         self.router.stop()
-        self._append_log(f"[{datetime.now().strftime('%H:%M:%S')}] 已停止自动换号监控。")
+        self._append_log(
+            f"[{datetime.now().strftime('%H:%M:%S')}] Auto-router monitor stopped."
+        )
         self._sync_monitor_buttons()
 
     # ------------------------------------------------------------- lifecycle
     def on_app_close(self) -> None:
-        """主窗口关闭时确保后台线程退出。"""
+        """Stop the background thread when the main window closes."""
         self.status_timer.stop()
         if self.router.is_running():
             self.router.stop()

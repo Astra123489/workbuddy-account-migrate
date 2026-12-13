@@ -652,7 +652,8 @@ class Bridge:
                             db_session_ts[uid] = float(max_ts) / 1000.0 if float(max_ts) > 1e11 else float(max_ts)
                 except Exception:
                     pass
-                # Groups 也按 user_id 隔离；会话迁走但组留在旧账号时，这里能兜住空组账号
+                # Groups are scoped by user_id too; when a session moves but its group
+        # stays with the old account, this keeps the empty-group account visible.
                 try:
                     cur.execute("SELECT user_id, COUNT(*) FROM spaces WHERE user_id IS NOT NULL GROUP BY user_id")
                     for uid, count in cur.fetchall():
