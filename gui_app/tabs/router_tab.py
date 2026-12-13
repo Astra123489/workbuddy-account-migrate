@@ -79,7 +79,7 @@ class RouterTab(QWidget):
         self.spin_margin.setRange(0, 10000)
         self.spin_margin.setToolTip(
             "Switch when the remaining count is at or below this value.\n"
-            "0 means switch only after the quota is used up.\n"
+            "0 means switch only after a real quota error is reported.\n"
             "Only applies when the client reports a remaining count."
         )
         self.spin_margin.setValue(int(self.config.safety_margin))
@@ -250,15 +250,19 @@ class RouterTab(QWidget):
             if state.get("is_capped"):
                 quota_str = "Exhausted"
                 color = QColor("#dc2626")
+                tooltip = "The client reported an HTTP 429 quota error for this model."
             elif state.get("remaining") is not None:
                 quota_str = f"{state['remaining']} left"
                 color = QColor("#16a34a")
+                tooltip = "Remaining request count reported by the client."
             else:
-                quota_str = "Available"
+                quota_str = "Ready"
                 color = QColor("#16a34a")
+                tooltip = "No quota error reported. A cap file alone is not treated as exhaustion."
             quota_item = QTableWidgetItem(quota_str)
             quota_item.setForeground(color)
             quota_item.setTextAlignment(Qt.AlignCenter)
+            quota_item.setToolTip(tooltip)
 
             reset_item = QTableWidgetItem(state.get("reset_friendly") or "-")
 

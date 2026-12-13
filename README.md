@@ -286,11 +286,14 @@ python scripts/auto_router.py --watch --interval 60
 python scripts/auto_router.py --once --dry-run
 ```
 
-**额度判定**：WorkBuddy 目前在 `storage/user-<uid>-*/scoped/*/model-rate-limit-cap`
-里只记录“被限流的重置时间”（`resetAt`），不提供剩余次数，因此路由以
-**「cap 存在且 `resetAt` 未到」= 已用尽** 来判定；如果客户端以后写入 `remaining`
-字段，会优先按其数值判断，并支持 `--margin N` 提前切换。切换会有冷却时间
-（默认 300 秒）与每日上限（默认 20 次），避免抖动。
+**额度判定**：路由只认真实的 HTTP 429 额度错误（客户端日志
+`logs/<日期>/*.log` 中该模型的 `"error_category":"quota"`），并与账号的
+`storage/user-<uid>-*/scoped/*/model-rate-limit-cap` 按时间与重置时刻匹配。
+**单独存在 cap 文件不算用尽**：客户端在打开对话时也会重写该文件，因此刚切换的
+账号会从移交过来的对话继承上一个账号的「已用尽」时间。当前账号还会直接检查
+激活之后是否出现过 429。若客户端以后写入 `remaining` 字段，会优先按其数值判断，
+并支持 `--margin N` 提前切换。切换会有冷却时间（默认 300 秒）与每日上限
+（默认 20 次），避免抖动。
 
 **配置**：GUI 的“保存设置”或 CLI `--save` 会写入 `auto_router_config.json`
 （已在 `.gitignore` 中，避免把个人偏好带进仓库）；运行状态见 `auto_router_state.json`，
@@ -705,11 +708,17 @@ python scripts/auto_router.py --once --dry-run
 The GUI has a matching **🤖 Auto Account Router** tab (model, interval, threshold,
 handoff / restart / dry-run toggles, live quota table and log).
 
-Quota source: the client only persists `resetAt` in
-`storage/user-<uid>-*/scoped/*/model-rate-limit-cap`, so the router treats
-“cap present and not yet reset” as exhausted. If a numeric `remaining` field
-appears it is used first, enabling `--margin N` proactive switching. Switches are
-rate-limited by a cooldown (300 s) and a daily cap (20).
+Quota detection: the router trusts a real HTTP 429 quota error written to the
+client log (`logs/<date>/*.log`, `"error_category":"quota"` for the configured
+model) and matches it against the account's
+`storage/user-<uid>-*/scoped/*/model-rate-limit-cap` by time and reset instant.
+The cap file alone is **not** treated as exhaustion: the client also rewrites it
+when a conversation is opened, so a freshly activated account inherits the
+previous account's "used up" timestamp from a handed-off conversation. The
+active account is also checked directly for a 429 logged after it was activated.
+If a numeric `remaining` field appears it is used first, enabling `--margin N`
+proactive switching. Switches are rate-limited by a cooldown (300 s) and a daily
+cap (20).
 
 > A switch restarts WorkBuddy and interrupts the in-flight AI turn. The router
 > guarantees the **conversation** follows the account; it does not replay the

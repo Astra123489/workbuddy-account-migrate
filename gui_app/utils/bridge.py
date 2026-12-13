@@ -10,9 +10,34 @@ import shutil
 import re
 import io
 import time
+import threading
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Any, Callable, Tuple
+
+# ---------------------------------------------------------------------------
+# Quota evidence
+#
+# ``storage/.../model-rate-limit-cap`` alone is NOT proof that an account is
+# out of quota.  The client also rewrites that file from the conversation state
+# when a conversation is opened, so an account that just received a handed-off
+# conversation inherits the *previous* account's "used up" timestamp.  Only a
+# real 429 quota response from the model endpoint is trusted, and it is matched
+# against the cap file by both time and reset instant.
+# ---------------------------------------------------------------------------
+_QUOTA_LOG_TS_RE = re.compile(r"^\[(\d{1,2}/\d{1,2}/\d{4}, \d{1,2}:\d{2}:\d{2} [AP]M)")
+_QUOTA_ISO_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?Z?")
+_QUOTA_429_RE = re.compile(r'"error_category"\s*:\s*"quota"')
+_QUOTA_MODEL_RE = re.compile(r'"model"\s*:\s*"([^"]+)"')
+_QUOTA_RESET_RE = re.compile(
+    r"usage will reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC([+-]\d{1,2})"
+)
+CAP_EVENT_WINDOW_MS = 45_000
+RESET_MATCH_WINDOW_MS = 60_000
+# path -> parsed state; see Bridge._scan_log_file
+_QUOTA_FILE_CACHE: Dict[str, Dict[str, Any]] = {}
+# The GUI thread and the router monitor both read the cache.
+_QUOTA_CACHE_LOCK = threading.Lock()
 
 # Ensure scripts directory is in sys.path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -231,6 +256,268 @@ class Bridge:
                     if is_bucket(m_data):
                         yield str(m_id), m_data
 
+    # ------------------------------------------------------------ quota logs
+    @staticmethod
+    def friendly_reset(reset_ms: Optional[float]) -> Optional[str]:
+        """Format an epoch-millisecond reset time in the local timezone."""
+        if not reset_ms:
+            return None
+        try:
+            reset_dt = datetime.fromtimestamp(reset_ms / 1000)
+        except (TypeError, ValueError, OSError):
+            return None
+        today = datetime.now().date()
+        if reset_dt.date() == today:
+            return f"Today, {reset_dt.strftime('%H:%M')}"
+        if reset_dt.date() == today + timedelta(days=1):
+            return f"Tomorrow, {reset_dt.strftime('%H:%M')}"
+        if reset_dt.date() == today - timedelta(days=1):
+            return f"Yesterday, {reset_dt.strftime('%H:%M')}"
+        return reset_dt.strftime("%Y-%m-%d %H:%M")
+
+    @staticmethod
+    def _quota_log_ts_ms(line: str) -> Optional[float]:
+        """Parse the timestamp prefix of a client log line.
+
+        The app logs use ``[MM/DD/YYYY, H:MM:SS AM]``; the ``sdk`` logs use an
+        ISO-8601 ``YYYY-MM-DDTHH:MM:SS.sssZ`` prefix.
+        """
+        match = _QUOTA_LOG_TS_RE.match(line)
+        if match:
+            try:
+                return datetime.strptime(
+                    match.group(1), "%m/%d/%Y, %I:%M:%S %p"
+                ).timestamp() * 1000
+            except ValueError:
+                return None
+        match = _QUOTA_ISO_TS_RE.match(line)
+        if match:
+            try:
+                return datetime.strptime(
+                    match.group(1), "%Y-%m-%dT%H:%M:%S"
+                ).replace(tzinfo=timezone.utc).timestamp() * 1000
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _quota_log_reset_ms(line: str) -> Optional[float]:
+        """Parse ``... your usage will reset at YYYY-MM-DD HH:MM:SS UTC+8``."""
+        match = _QUOTA_RESET_RE.search(line)
+        if not match:
+            return None
+        try:
+            local = datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
+            offset = int(match.group(2))
+        except ValueError:
+            return None
+        aware = local.replace(tzinfo=timezone(timedelta(hours=offset)))
+        return aware.timestamp() * 1000
+
+    @classmethod
+    def _scan_log_file(cls, path: Path) -> Tuple[List[Dict[str, Any]], List[Tuple[float, float]]]:
+        """Thread-safe wrapper around the incremental log parser."""
+        with _QUOTA_CACHE_LOCK:
+            return cls._scan_log_file_unlocked(path)
+
+    @classmethod
+    def _scan_log_file_unlocked(
+        cls, path: Path
+    ) -> Tuple[List[Dict[str, Any]], List[Tuple[float, float]]]:
+        """Parse one client log file into quota events and reset markers.
+
+        The scan is incremental: the byte offset already parsed is cached per
+        file, so a growing log is only re-read from where it stopped.  Reading
+        only the tail would silently miss errors in large logs (some are
+        multi-megabyte), which is why the whole file is consumed on first run.
+
+        Returns ``(events, markers)`` where an event is
+        ``{"ts_ms", "model_id", "file"}`` and a marker is
+        ``(ts_ms, reset_ms)`` extracted from ``usage will reset at ...``.
+        """
+        key = str(path)
+        entry = _QUOTA_FILE_CACHE.get(key)
+        try:
+            stat = path.stat()
+            size = stat.st_size
+            mtime_ns = stat.st_mtime_ns
+        except OSError:
+            return [], []
+
+        if entry is not None and entry["size"] == size and entry["mtime_ns"] == mtime_ns:
+            return entry["events"], entry["markers"]
+
+        # ``offset`` counts fully consumed bytes; ``pending`` holds the tail
+        # after the last newline (a line still being written).  No growth with a
+        # new mtime means the file was rewritten in place, which an offset-based
+        # cache cannot detect; re-parse from the start in that case.
+        old_size = entry["size"] if entry else 0
+        rewritten = (
+            entry is not None
+            and size == entry["offset"] + len(entry["pending"])
+            and entry["mtime_ns"] != mtime_ns
+        )
+        if entry is None or size < old_size or rewritten:
+            entry = {"offset": 0, "pending": b"", "events": [], "markers": [],
+                     "size": 0, "mtime_ns": mtime_ns}
+
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(entry["size"])
+                raw = fh.read()
+        except OSError:
+            return entry["events"], entry["markers"]
+
+        data = entry["pending"] + raw
+        if not data:
+            entry["size"], entry["mtime_ns"] = size, mtime_ns
+            _QUOTA_FILE_CACHE[key] = entry
+            return entry["events"], entry["markers"]
+
+        parts = data.split(b"\n")
+        # ``parts[-1]`` is whatever follows the last newline: either b"" (the
+        # file ends on a line boundary) or a line still being written.
+        entry["offset"] += len(data) - len(parts[-1])
+        entry["pending"] = parts[-1]
+
+        for chunk in parts[:-1]:
+            line = chunk.decode("utf-8", errors="ignore")
+            if "429" in line and _QUOTA_429_RE.search(line):
+                model_match = _QUOTA_MODEL_RE.search(line)
+                ts_ms = cls._quota_log_ts_ms(line)
+                if model_match and ts_ms is not None:
+                    entry["events"].append({
+                        "ts_ms": ts_ms,
+                        "model_id": model_match.group(1),
+                        "file": key,
+                    })
+                continue
+            reset_ms = cls._quota_log_reset_ms(line)
+            if reset_ms is not None:
+                ts_ms = cls._quota_log_ts_ms(line)
+                if ts_ms is not None:
+                    entry["markers"].append((ts_ms, reset_ms))
+
+        entry["size"], entry["mtime_ns"] = size, mtime_ns
+        _QUOTA_FILE_CACHE[key] = entry
+        return entry["events"], entry["markers"]
+
+    @classmethod
+    def get_quota_events(
+        cls,
+        model: str,
+        edition: str = "intl",
+        custom_dir: Optional[str] = None,
+        days: int = 2,
+    ) -> List[Dict[str, Any]]:
+        """Return real quota-error (HTTP 429) events for ``model``.
+
+        The client writes a structured ``agent.model_call.completed`` record
+        with ``error_category="quota"`` whenever the model endpoint rejects a
+        request.  Those records are the only trustworthy exhaustion signal; a
+        ``model-rate-limit-cap`` file on its own is not (see the module-level
+        comment).
+
+        The reset instant is not part of that record, so it is taken from the
+        nearby ``usage will reset at ...`` line and attached to the closest
+        event.
+        """
+        workbuddy_dir = cls.resolve_workbuddy_dir(edition, custom_dir)
+        logs_dir = workbuddy_dir / "logs"
+        if not logs_dir.is_dir():
+            return []
+
+        day_dirs = sorted(
+            (d for d in logs_dir.iterdir()
+             if d.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d.name)),
+            key=lambda d: d.name,
+            reverse=True,
+        )[: max(1, days)]
+
+        files: List[Path] = []
+        for day_dir in day_dirs:
+            files.extend(sorted(p for p in day_dir.glob("*.log") if p.is_file()))
+
+        # Drop cached parses of logs that rolled out of the window.
+        alive = {str(p) for p in files}
+        with _QUOTA_CACHE_LOCK:
+            for stale in [k for k in _QUOTA_FILE_CACHE if k not in alive]:
+                _QUOTA_FILE_CACHE.pop(stale, None)
+        if not files:
+            return []
+
+        raw_events: List[Dict[str, Any]] = []
+        markers: List[Tuple[float, float]] = []
+        for path in files:
+            try:
+                file_events, file_markers = cls._scan_log_file(path)
+            except Exception:
+                continue
+            raw_events.extend(file_events)
+            markers.extend(file_markers)
+
+        markers.sort(key=lambda m: m[0])
+        events: List[Dict[str, Any]] = []
+        seen = set()
+        for raw_event in raw_events:
+            if cls._free_model_key(raw_event["model_id"]) != model:
+                continue
+            ts_ms = raw_event["ts_ms"]
+            # Log lines may be duplicated across files; keep one per second.
+            dedupe_key = (round(ts_ms / 1000), model)
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            reset_at = None
+            best_delta = None
+            for marker_ts, marker_reset in markers:
+                delta = abs(marker_ts - ts_ms)
+                if delta > 15_000:
+                    continue
+                if best_delta is None or delta < best_delta:
+                    best_delta, reset_at = delta, marker_reset
+            events.append({
+                "ts_ms": ts_ms,
+                "model": model,
+                "reset_at": reset_at,
+                "reset_friendly": cls.friendly_reset(reset_at),
+                "file": raw_event["file"],
+            })
+
+        events.sort(key=lambda event: event.get("ts_ms") or 0)
+        return events
+
+    @staticmethod
+    def match_cap_event(
+        events: List[Dict[str, Any]],
+        cap_mtime_ms: Optional[float],
+        reset_at: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Find the 429 that produced this cap file.
+
+        A genuine cap is written within a second of the 429; a cap inherited
+        from a handed-off conversation is written much later and therefore has
+        no nearby error.  The reset instant must also agree, which rejects a
+        coincidental error from another account.
+        """
+        if not events or not cap_mtime_ms:
+            return None
+        best: Optional[Dict[str, Any]] = None
+        best_delta: Optional[float] = None
+        for event in events:
+            event_ts = event.get("ts_ms")
+            if not event_ts:
+                continue
+            delta = abs(event_ts - cap_mtime_ms)
+            if delta > CAP_EVENT_WINDOW_MS:
+                continue
+            event_reset = event.get("reset_at")
+            if reset_at and event_reset and abs(event_reset - reset_at) > RESET_MATCH_WINDOW_MS:
+                continue
+            if best_delta is None or delta < best_delta:
+                best, best_delta = event, delta
+        return best
+
     @classmethod
     def get_account_quota(cls, uid: str, edition: str = "intl", custom_dir: Optional[str] = None) -> Dict[str, Any]:
         """Inspect and parse free model daily quota and rate limit status for an account."""
@@ -260,6 +547,9 @@ class Bridge:
                 "reset_at": None,
                 "reset_friendly": None,
                 "reset_dt_str": None,
+                "cap_present": False,
+                "cap_mtime_ms": None,
+                "evidence": "none",
             }
             for key, name in cls.TRACKED_FREE_MODELS.items()
         }
@@ -268,71 +558,87 @@ class Bridge:
             for cf in cap_files:
                 try:
                     data = json.loads(cf.read_text(encoding="utf-8"))
-                    for m_id, m_data in cls._iter_cap_entries(data):
-                        canonical_key = cls._free_model_key(m_id)
-                        if not canonical_key:
-                            continue  # ignore untracked/retired models (e.g. paid DeepSeek-SG)
+                except Exception:
+                    continue
+                try:
+                    cap_mtime_ms = cf.stat().st_mtime * 1000
+                except OSError:
+                    cap_mtime_ms = 0.0
 
-                        reset_at = m_data.get("resetAt")
-                        has_reset = bool(reset_at) and isinstance(reset_at, (int, float))
+                for m_id, m_data in cls._iter_cap_entries(data):
+                    canonical_key = cls._free_model_key(m_id)
+                    if not canonical_key:
+                        continue  # ignore untracked/retired models (e.g. paid DeepSeek-SG)
 
-                        # The current client only persists ``resetAt``; newer
-                        # payloads may also carry a remaining count. Keep it
-                        # optional so the router can use it when present.
-                        remaining = m_data.get("remaining", m_data.get("remain"))
-                        try:
-                            remaining = int(remaining) if remaining is not None else None
-                        except (TypeError, ValueError):
-                            remaining = None
+                    reset_at = m_data.get("resetAt")
+                    has_reset = isinstance(reset_at, (int, float)) and reset_at > 0
 
-                        if not has_reset and remaining is None:
-                            continue
+                    # The current client only persists ``resetAt``; newer
+                    # payloads may also carry a remaining count. Keep it
+                    # optional so the router can use it when present.
+                    remaining = m_data.get("remaining", m_data.get("remain"))
+                    try:
+                        remaining = int(remaining) if remaining is not None else None
+                    except (TypeError, ValueError):
+                        remaining = None
 
-                        reset_dt = datetime.fromtimestamp(reset_at / 1000) if has_reset else None
-                        is_capped = bool(has_reset and now_ms < reset_at) or (
-                            remaining is not None and remaining <= 0
+                    if not has_reset and remaining is None:
+                        continue
+
+                    evidence = "none"
+                    is_capped = False
+                    if remaining is not None:
+                        evidence = "remaining"
+                        is_capped = remaining <= 0
+                    else:
+                        # A cap with a future ``resetAt`` is only exhaustion
+                        # when a real 429 was logged at the same moment.  Caps
+                        # inherited from a handed-off conversation have no such
+                        # event and must be ignored.
+                        events = cls.get_quota_events(canonical_key, edition, custom_dir)
+                        match = cls.match_cap_event(
+                            events, cap_mtime_ms, reset_at if has_reset else None
+                        )
+                        if match is not None:
+                            evidence = "quota-error"
+                            if match.get("reset_at"):
+                                reset_at = match["reset_at"]
+                                has_reset = True
+                            is_capped = bool(has_reset and now_ms < reset_at)
+
+                    reset_dt = datetime.fromtimestamp(reset_at / 1000) if has_reset else None
+                    reset_friendly = None
+                    if reset_dt and (is_capped or remaining is not None):
+                        reset_friendly = cls.friendly_reset(reset_at)
+
+                    if is_capped:
+                        status = "exhausted"
+                        status_str = (
+                            f"🔴 Exhausted (resets {reset_dt.strftime('%H:%M')})"
+                            if reset_dt else "🔴 Exhausted"
+                        )
+                    else:
+                        status = "available"
+                        status_str = (
+                            f"🟢 Available ({remaining} left)"
+                            if remaining is not None else "🟢 Available"
                         )
 
-                        now_dt = datetime.now()
-                        if reset_dt:
-                            if reset_dt.date() == now_dt.date():
-                                reset_friendly = f"Today, {reset_dt.strftime('%H:%M')}"
-                            elif reset_dt.date() == (now_dt.date() + timedelta(days=1)):
-                                reset_friendly = f"Tomorrow, {reset_dt.strftime('%H:%M')}"
-                            elif reset_dt.date() == (now_dt.date() - timedelta(days=1)):
-                                reset_friendly = f"Yesterday, {reset_dt.strftime('%H:%M')}"
-                            else:
-                                reset_friendly = reset_dt.strftime("%Y-%m-%d %H:%M")
-                        else:
-                            reset_friendly = None
-
-                        if is_capped:
-                            if reset_dt:
-                                status_str = f"🔴 Used Up (Resets {reset_dt.strftime('%H:%M')})"
-                            else:
-                                status_str = "🔴 Used Up"
-                            status = "exhausted"
-                        else:
-                            status_str = (
-                                f"🟢 Available ({remaining} left)"
-                                if remaining is not None else "🟢 Available"
-                            )
-                            status = "available"
-
-                        tracked_models[canonical_key] = {
-                            "name": tracked_models[canonical_key]["name"],
-                            "is_capped": is_capped,
-                            "status": status,
-                            "status_str": status_str,
-                            "remaining": remaining,
-                            "reset_at": reset_at if has_reset else None,
-                            "reset_friendly": reset_friendly,
-                            "reset_dt_str": (
-                                reset_dt.strftime("%Y-%m-%d %H:%M:%S") if reset_dt else None
-                            ),
-                        }
-                except Exception:
-                    pass
+                    tracked_models[canonical_key] = {
+                        "name": tracked_models[canonical_key]["name"],
+                        "is_capped": is_capped,
+                        "status": status,
+                        "status_str": status_str,
+                        "remaining": remaining,
+                        "reset_at": reset_at if has_reset else None,
+                        "reset_friendly": reset_friendly,
+                        "reset_dt_str": (
+                            reset_dt.strftime("%Y-%m-%d %H:%M:%S") if reset_dt else None
+                        ),
+                        "cap_present": True,
+                        "cap_mtime_ms": cap_mtime_ms or None,
+                        "evidence": evidence,
+                    }
 
         hy = tracked_models.get("hy4-flash", {})
         return {

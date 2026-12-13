@@ -15,6 +15,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -55,46 +56,144 @@ def router_tests(check, root):
           cfg.safety_margin == 0 and cfg.cooldown_sec == 0)
     check("每日切换上限至少为 1", cfg.max_switches_per_day == 1)
 
-    # --- 3) 额度解析：cap 文件 + 可选 remaining ---
+    # --- 3) 额度证据：cap 文件本身不算用尽，必须匹配真实的 429 ---
     tmp = Path(tempfile.mkdtemp(prefix="wb-router-"))
     try:
         uid = "aaaaaaaa-1111-2222-3333-444444444444"
         scoped = tmp / f"storage/user-{uid}-personal/scoped/deadbeef"
         scoped.mkdir(parents=True)
+        log_dir = tmp / "logs" / datetime.now().strftime("%Y-%m-%d")
+        log_dir.mkdir(parents=True)
+        log_file = log_dir / "workspace__test.log"
+        cap_file = scoped / "model-rate-limit-cap"
+        reset_at = int((time.time() + 3 * 3600) * 1000)
 
-        (scoped / "model-rate-limit-cap").write_text(json.dumps({
-            f"{uid}\u0000personal": {
-                "deepseek-v4.1-flash": {"resetAt": 9999999999999},
-            }
-        }), encoding="utf-8")
+        def write_cap(payload):
+            cap_file.write_text(json.dumps(payload), encoding="utf-8")
+
+        def write_quota_log(offset_sec=0, reset_ms=None):
+            reset_ms = reset_ms if reset_ms is not None else reset_at
+            stamp = datetime.fromtimestamp(
+                cap_file.stat().st_mtime + offset_sec
+            ).strftime("%m/%d/%Y, %I:%M:%S %p")
+            msg_reset = datetime.fromtimestamp(
+                reset_ms / 1000, tz=timezone(timedelta(hours=8))
+            ).strftime("%Y-%m-%d %H:%M:%S")
+            log_file.write_text(
+                '[%s.100] [Error] [pid=1] {"model":"deepseek-v4.1-flash",'
+                '"error_category":"quota","http_status_code":429,'
+                '"conversation_id":"c1"}\n'
+                '[%s.200] [Info] [pid=1] [Interruption] Catch block entered, error: '
+                '429 usage exceeds frequency limit, but don\'t worry, your usage will '
+                'reset at %s UTC+8, alternatively, you can switch to the other models '
+                'to continue using it.\n' % (stamp, stamp, msg_reset),
+                encoding="utf-8",
+            )
+
+        account_cap = {f"{uid}\u0000personal": {"deepseek-v4.1-flash": {"resetAt": reset_at}}}
+        write_cap(account_cap)
         state = Bridge.get_account_quota(uid, "intl", str(tmp))["models"]["deepseek-v4.1-flash"]
-        check("cap 文件被识别为已用尽", state["is_capped"] is True)
-        check("cap 文件提供重置时间", bool(state["reset_dt_str"]))
+        check("cap 文件本身不算用尽", state["is_capped"] is False, str(state))
+        check("cap 文件仍上报存在与重置时间",
+              state["cap_present"] is True and bool(state["reset_dt_str"]), str(state))
 
-        (scoped / "model-rate-limit-cap").write_text(json.dumps({
-            f"{uid}\u0000personal": {
-                "deepseek-v4.1-flash": {"remaining": 0},
-            }
-        }), encoding="utf-8")
+        write_quota_log(0)
+        state = Bridge.get_account_quota(uid, "intl", str(tmp))["models"]["deepseek-v4.1-flash"]
+        check("同一时刻的真实 429 才判为用尽", state["is_capped"] is True, str(state))
+        check("429 提供重置时间", bool(state["reset_friendly"]), str(state))
+
+        # 移交会话后客户端会把旧 cap 写给新账号；此时 429 已经很早，必须忽略。
+        write_quota_log(-600)
+        state = Bridge.get_account_quota(uid, "intl", str(tmp))["models"]["deepseek-v4.1-flash"]
+        check("晚于 429 才写入的 cap 不算用尽", state["is_capped"] is False, str(state))
+
+        # 数字 remaining 仍然优先
+        write_cap({f"{uid}\u0000personal": {"deepseek-v4.1-flash": {"remaining": 0}}})
         state = Bridge.get_account_quota(uid, "intl", str(tmp))["models"]["deepseek-v4.1-flash"]
         check("remaining=0 视为用尽", state["is_capped"] is True and state["remaining"] == 0)
 
-        (scoped / "model-rate-limit-cap").write_text(json.dumps({
-            f"{uid}\u0000personal": {
-                "deepseek-v4.1-flash": {"remaining": 7},
-            }
-        }), encoding="utf-8")
+        write_cap({f"{uid}\u0000personal": {"deepseek-v4.1-flash": {"remaining": 7}}})
         state = Bridge.get_account_quota(uid, "intl", str(tmp))["models"]["deepseek-v4.1-flash"]
         check("remaining>0 视为可用", state["is_capped"] is False and state["remaining"] == 7)
 
         # 当前客户端按 scope 存桶，文件内容直接是 {modelId: bucket}（没有账号外层）
-        (scoped / "model-rate-limit-cap").write_text(json.dumps({
-            "hy4flash-free": {"resetAt": 9999999999999, "optedIn": True},
-            "deepseek-v4.1-flash": {"resetAt": 9999999999999},
-        }), encoding="utf-8")
-        state = Bridge.get_account_quota(uid, "intl", str(tmp))["models"]
-        check("扁平 cap 布局可识别 DeepSeek", state["deepseek-v4.1-flash"]["is_capped"] is True)
-        check("扁平 cap 布局可识别 HY4-Flash", state["hy4-flash-free"]["is_capped"] is True)
+        write_cap({
+            "hy4flash-free": {"resetAt": reset_at, "optedIn": True},
+            "deepseek-v4.1-flash": {"resetAt": reset_at},
+        })
+        models = Bridge.get_account_quota(uid, "intl", str(tmp))["models"]
+        check("扁平 cap 布局可识别 DeepSeek",
+              models["deepseek-v4.1-flash"]["cap_present"] is True)
+        check("扁平 cap 布局可识别 HY4-Flash",
+              models["hy4-flash-free"]["cap_present"] is True)
+
+        # 大日志：早期 429 不能被“只读尾部”漏掉（回归用例）
+        big = log_dir / "workspace__big.log"
+        stamp_fmt = "%m/%d/%Y, %I:%M:%S %p"
+
+        def quota_pair(ts_sec, reset_ms):
+            stamp = datetime.fromtimestamp(ts_sec).strftime(stamp_fmt)
+            msg_reset = datetime.fromtimestamp(
+                reset_ms / 1000, tz=timezone(timedelta(hours=8))
+            ).strftime("%Y-%m-%d %H:%M:%S")
+            return (
+                '[%s.100] [Error] [pid=1] {"model":"deepseek-v4.1-flash",'
+                '"error_category":"quota","http_status_code":429}\n'
+                '[%s.200] [Info] [pid=1] 429 usage exceeds frequency limit, '
+                'your usage will reset at %s UTC+8.\n'
+                % (stamp, stamp, msg_reset)
+            )
+
+        early_reset = int((time.time() + 3_600) * 1000)
+        late_reset = int((time.time() + 7_200) * 1000)
+        with open(big, "w", encoding="utf-8") as fh:
+            fh.write(quota_pair(time.time() - 7_200, early_reset))
+            for _ in range(4_000):  # 约 800 KB 填充，超过旧的 512 KB 尾部窗口
+                fh.write("[pad] " + "x" * 180 + "\n")
+            fh.write(quota_pair(time.time() - 60, late_reset))
+
+        big_events = [
+            e for e in Bridge.get_quota_events("deepseek-v4.1-flash", custom_dir=str(tmp))
+            if e["file"].endswith("workspace__big.log")
+        ]
+        check("大日志中的早期 429 不被截断", len(big_events) == 2, str(big_events))
+        check("大日志中的 429 都带重置时间",
+              all(e.get("reset_at") for e in big_events), str(big_events))
+
+        # 半行写入：分两次扫描仍要能识别（回归：跨块的行不能丢）
+        partial = log_dir / "workspace__partial.log"
+        p_stamp = datetime.fromtimestamp(time.time() - 300).strftime(stamp_fmt)
+        p_reset = datetime.fromtimestamp(
+            (time.time() + 5_400), tz=timezone(timedelta(hours=8))
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        ev_line = (
+            '[%s.100] [Error] [pid=1] {"model":"deepseek-v4.1-flash",'
+            '"error_category":"quota","http_status_code":429}\n' % p_stamp
+        )
+        rs_line = (
+            '[%s.200] [Info] [pid=1] 429 usage exceeds frequency limit, '
+            'your usage will reset at %s UTC+8.\n' % (p_stamp, p_reset)
+        )
+        half = len(ev_line) // 2
+        partial.write_text(ev_line[:half], encoding="utf-8")
+        Bridge.get_quota_events("deepseek-v4.1-flash", custom_dir=str(tmp))
+        with open(partial, "a", encoding="utf-8") as fh:
+            fh.write(ev_line[half:] + rs_line)
+        p_events = [
+            e for e in Bridge.get_quota_events("deepseek-v4.1-flash", custom_dir=str(tmp))
+            if e["file"].endswith("workspace__partial.log")
+        ]
+        check("跨块写入的 429 仍能识别",
+              len(p_events) == 1 and bool(p_events[0].get("reset_at")), str(p_events))
+
+        # cap 与 429 的匹配规则
+        events = [{"ts_ms": 1_000_000, "reset_at": 5_000_000}]
+        check("时间接近且重置时间一致才算匹配",
+              Bridge.match_cap_event(events, 1_030_000, 5_000_000) is not None)
+        check("时间相隔太远的 429 不匹配",
+              Bridge.match_cap_event(events, 1_200_000, 5_000_000) is None)
+        check("重置时间不一致的 429 不匹配",
+              Bridge.match_cap_event(events, 1_030_000, 9_000_000) is None)
 
         # --- 4) 决策：当前账号用尽 → 选剩余最多且不在冷却的账号 ---
         accounts = [
@@ -137,6 +236,59 @@ def router_tests(check, root):
         accounts[0]["quota"]["models"]["deepseek-v4.1-flash"] = {"is_capped": False, "remaining": 5}
         decision = router.evaluate()
         check("当前账号有额度时不切换", decision["action"] == "stay", str(decision))
+
+        # --- 4b) 当前账号在激活后出现真实 429 → 判为用尽 ---
+        now_ms = time.time() * 1000
+
+        def fresh_quota():
+            return {"models": {"deepseek-v4.1-flash": {
+                "is_capped": False, "remaining": None, "status": "available",
+            }}}
+
+        quota = fresh_quota()
+        router._apply_live_quota_error(
+            quota, [{"ts_ms": now_ms - 5_000, "reset_at": now_ms + 3_600_000}],
+            now_ms, now_ms - 60_000,
+        )
+        check("激活后的真实 429 判为用尽",
+              quota["models"]["deepseek-v4.1-flash"]["is_capped"] is True)
+
+        quota = fresh_quota()
+        router._apply_live_quota_error(
+            quota, [{"ts_ms": now_ms - 120_000, "reset_at": now_ms + 3_600_000}],
+            now_ms, now_ms - 60_000,
+        )
+        check("激活之前的 429 被忽略",
+              quota["models"]["deepseek-v4.1-flash"]["is_capped"] is False)
+
+        quota = fresh_quota()
+        router._apply_live_quota_error(
+            quota, [{"ts_ms": now_ms - 5_000, "reset_at": now_ms - 1_000}],
+            now_ms, now_ms - 60_000,
+        )
+        check("重置时间已过的 429 不再触发切换",
+              quota["models"]["deepseek-v4.1-flash"]["is_capped"] is False)
+
+        # --- 4c) 继承来的 cap（同一重置时刻）不算用尽，最早写入的才算 ---
+        def capped_acc(mtime, reset):
+            return {"quota": {"models": {"deepseek-v4.1-flash": {
+                "is_capped": True, "evidence": "quota-error",
+                "reset_at": reset, "cap_mtime_ms": mtime,
+            }}}}
+
+        real, copy = capped_acc(1_000_000, 9_000_000), capped_acc(1_030_000, 9_000_000)
+        router._drop_inherited_caps([real, copy], "deepseek-v4.1-flash")
+        check("最早的 cap 仍判为用尽",
+              router._model_state(real)["is_capped"] is True)
+        check("移交时复制的 cap 被判为可用",
+              router._model_state(copy)["is_capped"] is False
+              and router._model_state(copy)["evidence"] == "inherited-cap")
+
+        first, second = capped_acc(1_000_000, 9_000_000), capped_acc(1_000_500, 9_400_000)
+        router._drop_inherited_caps([first, second], "deepseek-v4.1-flash")
+        check("不同重置时刻的两个账号都保持用尽",
+              router._model_state(first)["is_capped"] is True
+              and router._model_state(second)["is_capped"] is True)
 
         # --- 5) handoff：独占组随会话迁移，共享组则解绑 ---
         db = tmp / "workbuddy.db"

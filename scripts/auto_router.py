@@ -13,10 +13,11 @@ Usage:
   python scripts/auto_router.py --once --dry-run  # preview without switching
 
 Notes:
-  The current client only stores a reset timestamp in
-  ``model-rate-limit-cap`` (no remaining count), so the router treats
-  "cap present and resetAt still in the future" as exhausted. If a
-  ``remaining`` field ever appears it is honoured first, enabling
+  Exhaustion is detected from a real HTTP 429 quota error in the client's own
+  logs, not from the mere presence of ``model-rate-limit-cap``: the client
+  also rewrites that file when a handed-off conversation is opened, so a new
+  account can inherit the previous account's "used up" timestamp.  If a
+  numeric ``remaining`` field ever appears it is honoured first, enabling
   proactive switching via ``--margin``.
 """
 
@@ -45,7 +46,10 @@ def _fmt_quota(state: dict) -> str:
     remaining = state.get("remaining")
     if remaining is not None:
         return f"{remaining} left"
-    return "available"
+    if state.get("cap_present"):
+        # A cap exists but no 429 backs it up: inherited from a conversation.
+        return "ready (no quota error reported)"
+    return "ready"
 
 
 def cmd_status(router: AccountRouter) -> int:

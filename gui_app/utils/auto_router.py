@@ -1,10 +1,9 @@
 """Automatic WorkBuddy account router.
 
 The router watches the free-model daily quota of the signed-in account.  When
-the configured free model is used up (``model-rate-limit-cap`` is present and
-``resetAt`` is still in the future), it picks another saved account that still
-has quota, hands the current conversation over to that account, switches the
-credentials and restarts WorkBuddy.
+the configured free model is used up, it picks another saved account that
+still has quota, hands the current conversation over to that account, switches
+the credentials and restarts WorkBuddy.
 
 Why the session has to be handed over
 -------------------------------------
@@ -17,11 +16,20 @@ continued where it stopped.
 
 Quota source
 ------------
-The client persists only ``resetAt`` / ``optedIn`` in
-``storage/user-<uid>-*/scoped/*/model-rate-limit-cap`` (no remaining count).
-The router treats "cap file exists and resetAt is in the future" as exhausted.
-If a numeric ``remaining`` field ever appears in that payload it is honoured
-first, so proactive switching (``safety_margin``) also works.
+The only trustworthy exhaustion signal is a real HTTP 429 quota error in the
+client's own log (``logs/<date>/*.log``: ``"error_category": "quota"`` with a
+``"http_status_code": 429`` for the configured model).  Such an error carries
+the reset instant and is matched against the account's
+``storage/user-<uid>-*/scoped/*/model-rate-limit-cap`` file.
+
+The cap file on its own is *not* used as evidence: the client also rewrites it
+from the conversation state when a conversation is opened, so a freshly
+activated account inherits the previous account's "used up" timestamp from a
+handed-off conversation.  Treating that as exhaustion caused the router to
+switch away from perfectly usable accounts.
+
+If a numeric ``remaining`` field ever appears in the client state it is
+honoured directly, enabling proactive switching via ``safety_margin``.
 
 The module is GUI-agnostic and can be driven from the CLI:
 ``python scripts/auto_router.py --once``.
@@ -393,15 +401,125 @@ class AccountRouter:
         except Exception:
             return "", ""
 
+    def _account_activation_ms(self) -> float:
+        """Best-effort epoch-ms when the signed-in account became active.
+
+        ``account-snapshot.json`` is written both by this app and by the client
+        on login, and ``last_switch`` records router-driven switches.  Taking
+        the newest value means a 429 that happened under the previous account
+        is never attributed to the new one.
+        """
+        candidates: List[float] = []
+        workbuddy_dir = Bridge.resolve_workbuddy_dir(
+            self.config.edition, self.config.custom_dir or None
+        )
+        try:
+            candidates.append(
+                (workbuddy_dir / "storage" / "skeleton" / "account-snapshot.json")
+                .stat().st_mtime * 1000
+            )
+        except OSError:
+            pass
+        current_uid, _ = self.current_account()
+        last_switch = self.state.last_switch.get(current_uid, 0)
+        if last_switch:
+            candidates.append(float(last_switch) * 1000)
+        return max(candidates) if candidates else 0.0
+
+    def _apply_live_quota_error(
+        self,
+        quota: Dict[str, Any],
+        events: List[Dict[str, Any]],
+        now_ms: float,
+        activation_ms: float,
+    ) -> None:
+        """Mark the active account exhausted if it hit a 429 after activation."""
+        state = (quota.get("models") or {}).get(self.config.model) or {}
+        if not state or state.get("is_capped"):
+            return
+        # Only recent events matter; older ones belong to previous sessions.
+        floor = max(activation_ms, now_ms - 15 * 60 * 1000)
+        live = [event for event in events if (event.get("ts_ms") or 0) >= floor]
+        if not live:
+            return
+        event = live[-1]
+        reset_at = event.get("reset_at")
+        if reset_at is not None and reset_at <= now_ms:
+            return  # the quota window already rolled over
+        state["is_capped"] = True
+        state["status"] = "exhausted"
+        state["evidence"] = "live-quota-error"
+        state["reset_at"] = reset_at
+        state["reset_friendly"] = Bridge.friendly_reset(reset_at)
+        state["reset_dt_str"] = (
+            datetime.fromtimestamp(reset_at / 1000).strftime("%Y-%m-%d %H:%M:%S")
+            if reset_at else None
+        )
+        state["status_str"] = (
+            f"🔴 Exhausted (resets {state['reset_friendly']})"
+            if state.get("reset_friendly") else "🔴 Exhausted"
+        )
+
+    def _drop_inherited_caps(self, accounts: List[Dict[str, Any]], model: str) -> None:
+        """Ignore caps that were copied in by a handed-off conversation.
+
+        When an account opens a conversation that was handed over, the client
+        rewrites that account's cap file with the *previous* account's reset
+        instant.  Such a copy is indistinguishable from a genuine cap by
+        content alone, so the reset instant is used as the window identity:
+        the earliest cap for a given reset instant is the one a real 429
+        produced, every later cap with the same instant is inherited.
+
+        Reset instants are per-account rolling windows, so two accounts that
+        genuinely exhaust at different times never share one to the
+        millisecond.
+        """
+        owners: Dict[Any, Tuple[Dict[str, Any], float]] = {}
+        for acc in accounts:
+            state = self._model_state(acc, model)
+            if state.get("evidence") != "quota-error":
+                continue
+            cap_ms = state.get("cap_mtime_ms")
+            if not cap_ms:
+                continue
+            reset = state.get("reset_at")
+            key: Any = int(reset) if reset else ("cap", int(cap_ms))
+            best = owners.get(key)
+            if best is None or cap_ms < best[1]:
+                owners[key] = (acc, cap_ms)
+
+        for acc in accounts:
+            state = self._model_state(acc, model)
+            if state.get("evidence") != "quota-error":
+                continue
+            reset = state.get("reset_at")
+            key = int(reset) if reset else ("cap", int(state.get("cap_mtime_ms") or 0))
+            owner = owners.get(key)
+            if owner is None or owner[0] is acc:
+                continue
+            state["is_capped"] = False
+            state["status"] = "available"
+            state["status_str"] = "🟢 Available"
+            state["evidence"] = "inherited-cap"
+            state["reset_friendly"] = None
+            state["reset_dt_str"] = None
+
     def accounts(self) -> List[Dict[str, Any]]:
         """Saved accounts with their current quota snapshot."""
         saved = Bridge.get_saved_accounts(self.config.edition, self.config.custom_dir or None)
         labels = Bridge.get_account_labels(self.config.edition, self.config.custom_dir or None)
         current_uid, _ = self.current_account()
+        events = Bridge.get_quota_events(
+            self.config.model, self.config.edition, self.config.custom_dir or None
+        )
+        now_ms = time.time() * 1000
+        activation_ms = self._account_activation_ms()
 
         result: List[Dict[str, Any]] = []
         for uid, info in saved.items():
             quota = Bridge.get_account_quota(uid, self.config.edition, self.config.custom_dir or None)
+            if uid == current_uid:
+                self._apply_live_quota_error(quota, events, now_ms, activation_ms)
             result.append({
                 "uid": uid,
                 "email": info.get("email") or labels.get(uid, uid),
@@ -409,6 +527,7 @@ class AccountRouter:
                 "is_current": uid == current_uid,
                 "quota": quota,
             })
+        self._drop_inherited_caps(result, self.config.model)
         return result
 
     def _model_state(self, account: Dict[str, Any], model: Optional[str] = None) -> Dict[str, Any]:
@@ -451,7 +570,10 @@ class AccountRouter:
             if remaining is not None:
                 reason = f"{model_name} still has {remaining} request(s) left."
             else:
-                reason = f"{model_name} quota is available on the current account."
+                reason = (
+                    f"No quota error reported for {model_name} on "
+                    f"{base['current_email'] or 'the current account'}."
+                )
             return {**base, "action": "stay", "reason": reason}
 
         if self.state.switch_count_last_day() >= self.config.max_switches_per_day:
@@ -499,7 +621,9 @@ class AccountRouter:
         chosen = candidates[0]
         chosen_state = self._model_state(chosen, model)
         if capped:
-            reason = f"{model_name} is used up on {base['current_email']}."
+            reason = f"{model_name} reported a quota error on {base['current_email']}"
+            reset = current_state.get("reset_friendly")
+            reason += f" (resets {reset})." if reset else "."
         else:
             reason = f"{model_name} has only {remaining} request(s) left."
 
