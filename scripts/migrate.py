@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-WorkBuddy 账号迁移工具
-将旧账号的 Session、Memory、Connector 数据迁移到当前登录账号
+WorkBuddy account migration tool
+将旧账号的 Session、Memory、Connector 数据迁移到current sign-in账号
 
 用法:
-  python3 migrate.py                           # 交互式向导（推荐）
-  python3 migrate.py --diagnose                # 诊断模式：查看所有账号数据分布
-  python3 migrate.py --source USER_ID          # 指定源账号迁移（高级用户）
+  python3 migrate.py                           # 交互式向导 (推荐)
+  python3 migrate.py --diagnose                # Diagnostic mode: show the data distribution of every account
+  python3 migrate.py --source USER_ID          # 指定源账号迁移 (高级用户)
   python3 migrate.py --source USER_ID --yes    # 跳过确认直接迁移
-  python3 migrate.py --intl                    # 强制使用国际版数据目录 ~/.workbuddy-ai
-  python3 migrate.py --dir PATH                # 显式指定数据目录（优先级高于 --intl）
+  python3 migrate.py --intl                    # 强制使用International数据目录 ~/.workbuddy-ai
+  python3 migrate.py --dir PATH                # 显式指定数据目录 (优先级高于 --intl)
   python3 migrate.py --rollback TIMESTAMP      # 回滚到指定备份
-  python3 migrate.py --restore-tasks           # 恢复历史任务到当前 session
+  python3 migrate.py --restore-tasks           # Restore historical tasks into the current session
   python3 migrate.py --restore-tasks --session SESSION_ID  # 恢复指定 session 的任务
-  python3 migrate.py --list-tasks              # 列出所有历史任务概览
-  python3 migrate.py --repair-groups           # 修复历史迁移遗留的 Groups（组仍挂在旧账号）
+  python3 migrate.py --list-tasks              # List an overview of all historical tasks
+  python3 migrate.py --repair-groups           # 修复历史迁移遗留的 Groups (组仍挂在旧账号)
 """
 
 import argparse
@@ -38,8 +38,8 @@ from datetime import datetime
 from pathlib import Path
 
 def _strip_sandbox_shim():
-    """WorkBuddy 会话内运行时，注入的 PYTHONPATH 指向沙箱 shim（sitecustomize.py），
-    会劫持 Path.mkdir 等文件操作：即使 exist_ok=True，目录已存在也抛 EEXIST。
+    """WorkBuddy 会话内运行时，注入的 PYTHONPATH 指向沙箱 shim (sitecustomize.py)，
+    会劫持 Path.mkdir 等文件操作: 即使 exist_ok=True，目录已存在也抛 EEXIST。
     本脚本仅用标准库，直接剥离 PYTHONPATH 后重跑，根治劫持。
     """
     if os.environ.get("_WORKBUDDY_STRIPPED") == "1":
@@ -57,10 +57,10 @@ def _strip_sandbox_shim():
 
 
 def restart_client(delay=3):
-    """迁移完成后延迟自动重启 WorkBuddy 客户端（macOS）
+    """迁移完成后延迟自动重启 WorkBuddy 客户端 (macOS)
 
-    必须后台延迟执行：若从 WorkBuddy 会话内（AI/Bash）调用本脚本，quit 会
-    连带杀掉当前进程树。start_new_session 脱离进程组 + 先 sleep，让脚本把
+    必须后台延迟执行: 若从 WorkBuddy 会话内 (AI/Bash)调用本脚本，quit 会
+    连带杀掉current进程树。start_new_session 脱离进程组 + 先 sleep，让脚本把
     结果输出完整，再退出客户端并重新拉起，会话列表立即刷新。
     """
     system = platform.system()
@@ -72,23 +72,23 @@ def restart_client(delay=3):
         )
         subprocess.Popen(["bash", "-c", chain], start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print(f"  🔄 {delay} 秒后自动重启 WorkBuddy 客户端（当前会话会中断，属预期行为）")
+        print(f"  🔄 {delay} seconds until WorkBuddy restarts automatically (the current session will be interrupted; this is expected)")
     else:
-        print(f"  ⚠️  自动重启目前仅支持 macOS，请手动重启 WorkBuddy 让变更生效")
+        print(f"    ⚠️  Automatic restart is only supported on macOS; restart WorkBuddy manually to apply the changes")
 
 
 def _home_override() -> str:
-    """WORKBUDDY_MIGRATE_HOME 的值（未设置时返回空串）"""
+    """WORKBUDDY_MIGRATE_HOME 的值 (未设置时返回空串)"""
     return os.environ.get("WORKBUDDY_MIGRATE_HOME", "")
 
 
 def _home() -> Path:
-    """home 目录，支持环境变量覆盖（测试时指向临时 fixture，不碰真实数据）"""
+    """home 目录，支持环境变量覆盖 (测试时指向临时 fixture，不碰真实数据)"""
     env = _home_override()
     return Path(env) if env else Path.home()
 
 
-# user_id 形如 eadd8ba3-4fd7-46e0-9027-854ef5696bd3（8-4-4-4-12 十六进制）。
+# user_id 形如 eadd8ba3-4fd7-46e0-9027-854ef5696bd3 (8-4-4-4-12 十六进制)。
 # 只凭"目录名里有连字符"判断会把 projects-backup 之类普通目录当成账号。
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
@@ -99,9 +99,9 @@ def _looks_like_uid(name: str) -> bool:
 
 
 def _find_workbuddy_dir():
-    """自动探测数据目录：国际版用 ~/.workbuddy-ai，国内版用 ~/.workbuddy"""
+    """自动探测数据目录: International用 ~/.workbuddy-ai，Domestic用 ~/.workbuddy"""
     ai_dir = _home() / ".workbuddy-ai"
-    # 目录存在且非空即视为国际版（不依赖 DB 是否已生成）
+    # 目录存在且非空即视为International (不依赖 DB 是否已生成)
     if ai_dir.is_dir() and any(ai_dir.iterdir()):
         return ai_dir
     return _home() / ".workbuddy"
@@ -111,7 +111,7 @@ def _setup_paths(edition):
     """按版本切换到对应的 WorkBuddy 数据目录
 
     Args:
-        edition: "domestic" 使用 ~/.workbuddy，其他值（"intl"）使用 ~/.workbuddy-ai
+        edition: "domestic" 使用 ~/.workbuddy，其他值 ("intl")使用 ~/.workbuddy-ai
 
     等价于 _set_workbuddy_dir(_home() / "<版本目录>")，与 _find_workbuddy_dir()
     共用同一套派生路径推导，避免两处逻辑各自演化。
@@ -120,11 +120,11 @@ def _setup_paths(edition):
 
 
 def _get_storage_json_path():
-    """storage.json 候选路径：仅返回确实存在的路径，否则返回 None
+    """storage.json 候选路径: 仅返回确实存在的路径，否则返回 None
 
-    国内版登录态权威来源。国际版不使用此文件（改用 account-snapshot.json）。
+    Domestic登录态权威来源。International不使用此文件 (改用 account-snapshot.json)。
 
-    候选路径一律基于 _home()：一旦用 WORKBUDDY_MIGRATE_HOME 指向 fixture，
+    候选路径一律基于 _home(): 一旦用 WORKBUDDY_MIGRATE_HOME 指向 fixture，
     就不会再去读真实机器的平台路径，避免把真实登录态带进测试/迁移。
     """
     import platform
@@ -148,7 +148,7 @@ def _get_storage_json_path():
 
 
 def _set_workbuddy_dir(path):
-    """设置数据目录并重算所有派生路径（供 --dir 覆盖时调用）"""
+    """设置数据目录并重算所有派生路径 (供 --dir 覆盖时调用)"""
     global WORKBUDDY_DIR, DB_PATH, MEMORY_DIR, CONNECTORS_DIR, TASKS_DIR
     global STORAGE_JSON, ACCOUNT_SNAPSHOT, BACKUP_DIR
     WORKBUDDY_DIR = Path(path).expanduser()
@@ -168,7 +168,7 @@ CONNECTORS_DIR = WORKBUDDY_DIR / "connectors"
 TASKS_DIR = WORKBUDDY_DIR / "tasks"
 STORAGE_JSON = _get_storage_json_path()
 
-# 国际版登录态权威来源：account-snapshot.json 的 primary.uid
+# International登录态权威来源: account-snapshot.json 的 primary.uid
 ACCOUNT_SNAPSHOT = WORKBUDDY_DIR / "storage" / "skeleton" / "account-snapshot.json"
 
 # 备份目录
@@ -176,11 +176,11 @@ BACKUP_DIR = WORKBUDDY_DIR / "migrate_backups"
 
 
 def get_client_login_uid():
-    """客户端真实登录态：{数据目录}/storage/skeleton/account-snapshot.json → primary.uid
+    """客户端真实登录态: {数据目录}/storage/skeleton/account-snapshot.json → primary.uid
 
     这是**左侧会话列表按哪个 uid 过滤**的直接来源——面板跟着它走。
-    国内版历史上只认平台 storage.json，而两者可能长期不一致
-    （2026-09-22 实例：storage.json 记的是扩展侧账号，客户端实际登录的却是另一个账号），
+    Domestic历史上只认平台 storage.json，而两者可能长期不一致
+     (2026-09-22 实例: storage.json 记的是扩展侧账号，客户端实际登录的却是另一个账号)，
     导致迁移每次都并到面板看不到的账号，重启后面板依旧空白。
     """
     if ACCOUNT_SNAPSHOT.exists():
@@ -207,9 +207,9 @@ def get_client_login_nickname():
 
 
 def get_storage_json_uid():
-    """扩展侧记录的账号：平台 storage.json → genie.userId
+    """扩展侧记录的账号: 平台 storage.json → genie.userId
 
-    可能滞后于客户端登录态（账号切换后不一定同步更新），因此只作为第二优先级。
+    可能滞后于客户端登录态 (账号切换后不一定同步更新)，因此只作为第二优先级。
     """
     if STORAGE_JSON is None:
         return ""
@@ -221,9 +221,9 @@ def get_storage_json_uid():
 
 
 def get_panel_uid_hint():
-    """旁证：daemon.log 里最近一次 listSessions 用的 uid —— 面板实际过滤用的就是它
+    """旁证: daemon.log 里最近一次 listSessions 用的 uid —— 面板实际过滤用的就是它
 
-    只用于打印，不参与目标账号判定（日志解析不该成为决策依据）。
+    只用于打印，不参与目标账号判定 (日志解析不该成为决策依据)。
     """
     log_file = WORKBUDDY_DIR / "logs" / "daemon.log"
     if not log_file.exists():
@@ -239,7 +239,7 @@ def get_panel_uid_hint():
     hit = ""
     for line in tail.splitlines():
         if "listSessions" in line:
-            # daemon.log 里嵌套 JSON 的引号是转义的（\"userId\"），必须容忍反斜杠
+            # daemon.log 里嵌套 JSON 的引号是转义的 (\"userId\")，必须容忍反斜杠
             m = re.search(r'\\?"userId\\?"\s*:\s*\\?"([0-9a-fA-F-]{36})', line)
             if m:
                 hit = m.group(1)
@@ -247,7 +247,7 @@ def get_panel_uid_hint():
 
 
 def get_db_top_uid():
-    """DB 中 session 数最多的 user_id（辅助验证，不能当权威）"""
+    """DB 中 session 数最多的 user_id (辅助验证，不能当权威)"""
     if not DB_PATH.exists():
         return ""
     conn = None
@@ -268,46 +268,46 @@ def get_db_top_uid():
 
 
 def get_current_user_id(verbose=True):
-    """获取当前登录的 user_id
+    """获取current sign-in的 user_id
 
-    优先级（v1.6.3 调整）：
-    1. **account-snapshot.json → primary.uid**（客户端真实登录态，左侧面板按它过滤）
-    2. storage.json → genie.userId（扩展侧记录，账号切换后可能滞后）
-    3. workbuddy.db 中 session 数最多的 user_id（辅助兜底）
+    优先级 (v1.6.3 调整): 
+    1. **account-snapshot.json → primary.uid** (客户端真实登录态，左侧面板按它过滤)
+    2. storage.json → genie.userId (扩展侧记录，账号切换后可能滞后)
+    3. workbuddy.db 中 session 数最多的 user_id (辅助兜底)
 
-    verbose=False 时不重复打印「两个来源不一致」（diagnose 已经单独排版展示过）。
+    verbose=False 时不重复打印[两个来源不一致] (diagnose 已经单独排版展示过)。
 
-    ⚠️  不要再用「storage.json 优先」（v1.4~v1.6.2 的旧策略）：
-    国内版实测两者会长期不一致，迁移会并到面板看不到的账号，重启后面板依旧空白。
-    ⚠️  也不要用「最新 session」：旧账号切换前的最后一条 session 可能更新。
+    ⚠️  不要再用[storage.json 优先] (v1.4~v1.6.2 的旧策略): 
+    Domestic实测两者会长期不一致，迁移会并到面板看不到的账号，重启后面板依旧空白。
+    ⚠️  也不要用[最新 session]: 旧账号切换前的最后一条 session 可能更新。
     """
     client_uid = get_client_login_uid()
     storage_uid = get_storage_json_uid()
     db_uid = get_db_top_uid()
 
     if verbose and client_uid and storage_uid and client_uid != storage_uid:
-        print("⚠️  登录态有两个来源且不一致！")
-        print(f"   客户端登录态 (account-snapshot.json，面板按它过滤): {client_uid}"
+        print("⚠️  Sign-in state has two sources and they disagree!")
+        print(f"    Client sign-in    (account-snapshot.json, the side panel filters by it): {client_uid}"
               f"{' (' + get_client_login_nickname() + ')' if get_client_login_nickname() else ''}")
-        print(f"   扩展侧记录   (storage.json  genie.userId)         : {storage_uid}")
+        print(f"    Extension record  (storage.json  genie.userId)                     : {storage_uid}")
         hint = get_panel_uid_hint()
         if hint and hint != client_uid:
-            print(f"   daemon 最近 listSessions 的 uid                    : {hint}")
-            print("   （与客户端登录态也不一致，说明期间发生过账号切换，重启后以登录态为准）")
-        print(f"   → 本次以客户端登录态为准: {client_uid}")
-        print(f"   → 迁移请显式指定 --target {client_uid}，否则数据会并到面板看不到的账号")
+            print(f"    daemon last listSessions uid                                      : {hint}")
+            print("    (also differs from the client sign-in state, so an account switch happened; after a restart the sign-in state wins)")
+        print(f"    → Using the client sign-in state for this run: {client_uid}")
+        print(f"    → Pass --target explicitly when migrating {client_uid}, otherwise the data lands on an account the panel cannot see")
         print()
 
     if client_uid:
         return client_uid
     if storage_uid:
-        print(f"⚠️  未读到客户端登录态，回落到 storage.json 记录的账号: {storage_uid}")
+        print(f"⚠️  No client sign-in state found; falling back to the account recorded in storage.json: {storage_uid}")
         return storage_uid
     if db_uid:
-        print(f"⚠️  未读到任何登录态，回落到 DB 中 session 最多的账号: {db_uid}")
+        print(f"⚠️  No sign-in state found at all; falling back to the account with the most sessions in the DB: {db_uid}")
         return db_uid
 
-    print("❌ 无法获取当前 user_id（account-snapshot.json / storage.json 和 DB 均无数据）")
+    print("❌ Cannot determine the current user_id (no data in account-snapshot.json / storage.json or the DB)")
     return ""
 
 
@@ -337,11 +337,11 @@ def get_all_user_ids():
     if CONNECTORS_DIR.exists():
         for d in CONNECTORS_DIR.iterdir():
             if d.is_dir() and d.name not in ("default", "skills") and not d.name.startswith("."):
-                # 只认 UUID 形态的目录（"含连字符"会把普通目录误判成账号）
+                # 只认 UUID 形态的目录 ("含连字符"会把普通目录误判成账号)
                 if _looks_like_uid(d.name):
                     user_ids.add(d.name)
 
-    # 从 Groups（spaces）表 —— 会话可能早就迁走了，只剩组还挂在旧账号下
+    # 从 Groups (spaces)表 —— 会话可能早就迁走了，只剩组还挂在旧账号下
     user_ids.update(get_space_counts().keys())
 
     return sorted(user_ids)
@@ -364,11 +364,11 @@ def get_session_counts():
 
 
 def get_space_counts():
-    """获取各 user_id 名下的 Groups（spaces）数量
+    """获取各 user_id 名下的 Groups (spaces)数量
 
-    左侧「Groups」区块来自 spaces 表，sessions.space_id 只是指向组的外键。
-    只改 sessions.user_id 而不改 spaces.user_id，会出现「会话迁走了、组留在
-    旧账号」：新账号侧栏没有组，组内会话也不会显示在组下。
+    左侧[Groups]区块来自 spaces 表，sessions.space_id 只是指向组的外键。
+    只改 sessions.user_id 而不改 spaces.user_id，会出现[会话迁走了、组留在
+    旧账号]: 新账号侧栏没有组，组内会话也不会显示在组下。
     """
     counts = {}
     if not DB_PATH.exists():
@@ -382,7 +382,7 @@ def get_space_counts():
         for row in cur.fetchall():
             counts[row[0]] = row[1]
     except sqlite3.OperationalError:
-        # 旧版数据库可能还没有 spaces 表（Groups 是后续版本才加入的）
+        # 旧版数据库可能还没有 spaces 表 (Groups 是后续版本才加入的)
         pass
     finally:
         conn.close()
@@ -411,43 +411,43 @@ def get_connector_info():
                 states_count = 0
                 if mcp_file.exists():
                     try:
-                        # 必须显式 utf-8：Windows 默认 GBK，含中文的 mcp.json 会解码失败
+                        # 必须显式 utf-8: Windows 默认 GBK，含中文的 mcp.json 会解码失败
                         with open(mcp_file, encoding="utf-8") as f:
                             mcp_data = json.load(f)
                         mcp_servers = len(mcp_data.get("mcpServers", {}))
                     except Exception as e:
-                        print(f"  ⚠️  读取失败 {mcp_file.name}: {e}")
+                        print(f"    ⚠️  Failed to read {mcp_file.name}: {e}")
                 if states_file.exists():
                     try:
                         with open(states_file, encoding="utf-8") as f:
                             states_data = json.load(f)
                         states_count = len(states_data) if isinstance(states_data, dict) else 0
                     except Exception as e:
-                        print(f"  ⚠️  读取失败 {states_file.name}: {e}")
+                        print(f"    ⚠️  Failed to read {states_file.name}: {e}")
                 info[d.name] = {"mcp_servers": mcp_servers, "connector_states": states_count}
     return info
 
 
 def diagnose():
-    """诊断模式：展示所有账号数据分布"""
+    """诊断模式: 展示所有账号数据分布"""
     client_uid = get_client_login_uid()
     storage_uid = get_storage_json_uid()
     panel_uid = get_panel_uid_hint()
 
     print("=" * 70)
-    print("WorkBuddy 账号数据诊断")
+    print("WorkBuddy account data diagnostics")
     print("=" * 70)
 
-    # 登录态可能有两个来源，先把它们摆出来 —— 这是「迁移后左侧面板仍空白」的头号原因
-    print("\n登录态来源:")
+    # 登录态可能有两个来源，先把它们摆出来 —— 这是[迁移后左侧面板仍空白]的头号原因
+    print("\nSign-in state sources:")
     nick = get_client_login_nickname()
-    print(f"  account-snapshot.json 客户端登录态（左侧面板按它过滤）: {client_uid or '-'}"
-          f"{('  「' + nick + '」') if nick else ''}")
-    print(f"  storage.json genie.userId 扩展侧记录（账号切换后可能滞后）: {storage_uid or '-'}")
-    print(f"  daemon 最近 listSessions uid（面板最近一次刷新用的）    : {panel_uid or '-'}")
+    print(f"    account-snapshot.json client sign-in state (the side panel filters by it): {client_uid or '-'}"
+          f"{('  [' + nick + ']') if nick else ''}")
+    print(f"    storage.json genie.userId extension record (may lag behind after a switch): {storage_uid or '-'}")
+    print(f"    daemon last listSessions uid (used by the latest panel refresh)          : {panel_uid or '-'}")
     if client_uid and storage_uid and client_uid != storage_uid:
-        print("\n  ⚠️  前两者不一致 —— 这是「迁移完左侧列表仍空白」的典型原因。")
-        print("     迁移时务必显式加 --target，并指向【客户端登录态】那个 uid。")
+        print("\n  ⚠️  The first two disagree — this is the classic cause of an empty session list after migrating.")
+        print("       Always pass --target when migrating, pointing at the [client sign-in state] uid.")
 
     current_uid = get_current_user_id(verbose=False)
     all_uids = get_all_user_ids()
@@ -456,9 +456,9 @@ def diagnose():
     memory_sizes = get_memory_sizes()
     connector_info = get_connector_info()
 
-    print(f"\n当前登录（本次判定）: {current_uid}\n")
+    print(f"\nSigned in now (this run's decision): {current_uid}\n")
 
-    print(f"{'user_id':<40} {'Sessions':>8} {'Groups':>7} {'Memory':>10} {'Connectors':>12} {'当前':>4}")
+    print(f"{'user_id':<40} {'Sessions':>8} {'Groups':>7} {'Memory':>10} {'Connectors':>12} {'current':>4}")
     print("-" * 89)
 
     for uid in all_uids:
@@ -471,47 +471,47 @@ def diagnose():
         is_current = "✅" if uid == current_uid else ""
         print(f"{uid:<40} {sc:>8} {gc:>7} {ms_str:>10} {conn_str:>12} {is_current:>4}")
 
-    print(f"\n总计: {len(all_uids)} 个账号")
+    print(f"\nTotal: {len(all_uids)} accounts")
     print()
 
     if len(all_uids) <= 1:
-        print("⚠️  只发现一个账号，无需迁移。")
+        print("⚠️  Only one account found; nothing to migrate.")
         return
 
-    # 建议迁移方向：按数据量排序，只对真正有数据的账号给命令（0 session + 0KB 的噪音不列）
+    # 建议迁移方向: 按数据量排序，只对真正有数据的账号给命令 (0 session + 0KB 的噪音不列)
     other_uids = [u for u in all_uids if u != current_uid]
     other_uids.sort(
         key=lambda u: (session_counts.get(u, 0), space_counts.get(u, 0), memory_sizes.get(u, 0)),
         reverse=True,
     )
     if other_uids:
-        print("💡 迁移建议（按数据量排序）:")
+        print("💡 Migration suggestions (sorted by data volume):")
         for uid in other_uids:
             sc = session_counts.get(uid, 0)
             gc = space_counts.get(uid, 0)
             ms = memory_sizes.get(uid, 0)
-            print(f"   {uid[:20]}... → 当前账号 ({sc} sessions, {gc} groups, {ms / 1024:.1f}KB memory)")
+            print(f"   {uid[:20]}... → current account ({sc} sessions, {gc} groups, {ms / 1024:.1f}KB memory)")
 
         targets = [u for u in other_uids
                    if session_counts.get(u, 0) > 0 or space_counts.get(u, 0) > 0
                    or memory_sizes.get(u, 0) > 0]
         if targets:
-            print(f"\n   执行命令: python3 migrate.py --source {targets[0]} --target {current_uid}")
-            print("   （--target 必须写成上面【客户端登录态】的 uid，否则数据会并到面板看不到的账号）")
-            print("   （源账号 memory 文件按设计保留，重复执行是幂等的，不会重复写入）")
+            print(f"\n   Run: python3 migrate.py --source {targets[0]} --target {current_uid}")
+            print("    (--target must be the [client sign-in state] uid shown above, or the data lands on an account the panel cannot see)")
+            print("    (source account memory files are kept by design; re-running is idempotent and will not duplicate data)")
 
         # 之前版本只迁 sessions.user_id，组会留在旧账号下；一条命令统一收编
         orphan_spaces = get_orphan_spaces(current_uid)
         if orphan_spaces:
-            print(f"\n   🧩 检测到 {len(orphan_spaces)} 个 Group 的会话已属于当前账号，"
-                  f"但组仍挂在旧账号下（历史迁移遗留）")
-            print(f"      修复命令: python3 migrate.py --repair-groups --target {current_uid}")
+            print(f"\n   🧩 Detected {len(orphan_spaces)} Groups whose sessions already belong to the current account,"
+                  f" but the group still belongs to an old account (leftover from an earlier migration)")
+            print(f"        Fix: python3 migrate.py --repair-groups --target {current_uid}")
 
 
 def _backup_db(src: Path, dst: Path) -> bool:
-    """用 sqlite backup API 复制数据库（能带上 WAL 里还没落盘的数据）
+    """用 sqlite backup API 复制数据库 (能带上 WAL 里还没落盘的数据)
 
-    直接 shutil.copy2 主库文件只能拿到上次 checkpoint 的快照：客户端崩溃或
+    直接 shutil.copy2 主库文件只能拿到上次 checkpoint 的快照: 客户端崩溃或
     未退出时，最近的会话还在 workbuddy.db-wal 里，备份会是陈旧的。
     失败时返回 False，调用方应提示用户。
     """
@@ -524,7 +524,7 @@ def _backup_db(src: Path, dst: Path) -> bool:
             src_conn.backup(dst_conn)
         return True
     except Exception as e:
-        print(f"  ⚠️  数据库在线备份失败（{e}）")
+        print(f"    ⚠️  Online database backup failed ({e})")
         return False
     finally:
         if src_conn is not None:
@@ -536,10 +536,10 @@ def _backup_db(src: Path, dst: Path) -> bool:
 def create_backup(target_uid, timestamp, source_uid=""):
     """创建备份
 
-    meta.json 除 target_uid（rollback 依赖它）外，额外记录 source_uid 与当时的
-    两个登录态来源、各账号数据量 —— 事后复盘「为什么并错了方向」时全靠它。
+    meta.json 除 target_uid (rollback 依赖它)外，额外记录 source_uid 与当时的
+    两个登录态来源、各账号数据量 —— 事后复盘[为什么并错了方向]时全靠它。
     """
-    # 先判断存在性再 mkdir：WorkBuddy 内置 Python shim 会劫持 Path.mkdir，
+    # 先判断存在性再 mkdir: WorkBuddy 内置 Python shim 会劫持 Path.mkdir，
     # 即使 exist_ok=True，目录已存在时也会抛 EEXIST PermissionError
     if not BACKUP_DIR.exists():
         BACKUP_DIR.mkdir(exist_ok=True)
@@ -548,21 +548,21 @@ def create_backup(target_uid, timestamp, source_uid=""):
     if not backup_path.exists():
         backup_path.mkdir(exist_ok=True)
 
-    # 备份数据库（必须带 WAL，否则客户端没退出时备份是陈旧快照）
+    # 备份数据库 (必须带 WAL，否则客户端没退出时备份是陈旧快照)
     if DB_PATH.exists():
         if _backup_db(DB_PATH, backup_path / "workbuddy.db"):
-            print(f"  ✅ 已备份数据库（含 WAL）→ {backup_path / 'workbuddy.db'}")
+            print(f"    ✅ Database backed up (including WAL) → {backup_path / 'workbuddy.db'}")
         else:
-            # 在线备份失败（例如源库被独占锁），退回文件复制，但明确告知风险
+            # 在线备份失败 (例如源库被独占锁)，退回文件复制，但明确告知风险
             shutil.copy2(str(DB_PATH), str(backup_path / "workbuddy.db"))
-            print(f"  ⚠️  已退回文件复制备份 → {backup_path / 'workbuddy.db'}")
-            print(f"     （可能不含 WAL 中未落盘的数据，回滚前请确认客户端已完全退出）")
+            print(f"    ⚠️  Fell back to a file copy backup → {backup_path / 'workbuddy.db'}")
+            print(f"      (may not include data still in the WAL; make sure the client has fully exited before rolling back)")
 
     # 备份 Memory
     mem_file = MEMORY_DIR / f"{target_uid}_memory.md"
     if mem_file.exists():
         shutil.copy2(str(mem_file), str(backup_path / f"{target_uid}_memory.md"))
-        print(f"  ✅ 已备份 Memory → {backup_path / f'{target_uid}_memory.md'}")
+        print(f"    ✅ Memory backed up → {backup_path / f'{target_uid}_memory.md'}")
 
     # 备份 Connectors
     conn_dir = CONNECTORS_DIR / target_uid
@@ -571,7 +571,7 @@ def create_backup(target_uid, timestamp, source_uid=""):
         if dst_dir.exists():
             shutil.rmtree(str(dst_dir))
         shutil.copytree(str(conn_dir), str(dst_dir))
-        print(f"  ✅ 已备份 Connectors → {backup_path / target_uid}/")
+        print(f"    ✅ Connectors backed up → {backup_path / target_uid}/")
 
     # 写入备份元数据
     # ⚠️ target_uid 是 --rollback 的依赖字段，不能改名/删掉
@@ -580,7 +580,7 @@ def create_backup(target_uid, timestamp, source_uid=""):
         "target_uid": target_uid,
         "source_uid": source_uid or "",
         "created_at": datetime.now().isoformat(),
-        # 事后复盘用：当时客户端登录态 vs 扩展侧记录（不一致是踩坑的信号）
+        # 事后复盘用: 当时客户端登录态 vs 扩展侧记录 (不一致是踩坑的信号)
         "client_login_uid": get_client_login_uid(),
         "storage_json_uid": get_storage_json_uid(),
         "session_counts": get_session_counts(),
@@ -588,7 +588,7 @@ def create_backup(target_uid, timestamp, source_uid=""):
     with open(backup_path / "meta.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2, ensure_ascii=False)
 
-    print(f"  📦 备份标签: {backup_tag}")
+    print(f"    📦 Backup tag: {backup_tag}")
     return backup_tag
 
 
@@ -603,10 +603,10 @@ def _wal_checkpoint(cur, label="") -> bool:
     row = cur.fetchone() or (1, 0, 0)
     busy = row[0] if len(row) > 0 else 1
     if busy:
-        print(f"  ⚠️  WAL checkpoint 未完成（{label}busy={busy}）："
-              f"有其他进程占用数据库锁，请关闭 WorkBuddy 客户端后重试")
+        print(f"    ⚠️  WAL checkpoint did not complete ({label}busy={busy}): "
+              "another process holds the database lock; close WorkBuddy and try again")
         return False
-    print(f"  📋 WAL checkpoint 完成（{label}log={row[1]}, checkpointed={row[2]}）")
+    print(f"    📋 WAL checkpoint complete ({label}log={row[1]}, checkpointed={row[2]})")
     return True
 
 
@@ -615,15 +615,15 @@ def migrate_sessions(source_uid, target_uid):
     conn = sqlite3.connect(str(DB_PATH))
     cur = conn.cursor()
 
-    # 先 checkpoint WAL（确保读取到最新数据）
-    checkpoint_ok = _wal_checkpoint(cur, "迁移前 ")
+    # 先 checkpoint WAL (确保读取到最新数据)
+    checkpoint_ok = _wal_checkpoint(cur, "Before migration ")
 
     # 统计
     cur.execute("SELECT COUNT(*) FROM sessions WHERE user_id = ?", (source_uid,))
     count = cur.fetchone()[0]
 
     if count == 0:
-        print(f"  ⏭️  源账号无 session，跳过")
+        print(f"    ⏭️  Source account has no sessions; skipping")
         conn.close()
         return 0
 
@@ -632,37 +632,37 @@ def migrate_sessions(source_uid, target_uid):
     migrated = cur.rowcount
     conn.commit()
 
-    # 迁移后再 checkpoint WAL（确保写入持久化）
-    checkpoint_ok = _wal_checkpoint(cur, "迁移后 ") and checkpoint_ok
+    # 迁移后再 checkpoint WAL (确保写入持久化)
+    checkpoint_ok = _wal_checkpoint(cur, "After migration ") and checkpoint_ok
 
-    # 验证：确认源账号不再有 session
+    # 验证: 确认源账号不再有 session
     cur.execute("SELECT COUNT(*) FROM sessions WHERE user_id = ?", (source_uid,))
     remaining = cur.fetchone()[0]
     if remaining > 0:
-        print(f"  ⚠️  警告：源账号仍有 {remaining} 个 session 未迁移！")
+        print(f"    ⚠️  Warning: the source account still has {remaining} sessions that were not migrated!")
     elif not checkpoint_ok:
         # checkpoint 没做完的话，这次查询的结果本身也不可信，不能报"验证通过"
-        print(f"  ⚠️  校验未完成：WAL checkpoint 被锁占用，无法确认迁移结果是否已落盘")
+        print(f"    ⚠️  Verification incomplete: the WAL checkpoint was blocked by a lock, so the migration result may not be on disk yet")
     else:
-        print(f"  ✅ 验证通过：源账号 session 已全部迁移")
+        print(f"    ✅ Verified: all sessions of the source account were migrated")
 
     conn.close()
 
-    print(f"  ✅ 迁移 {migrated} 个 session（{source_uid[:12]}... → {target_uid[:12]}...）")
+    print(f"    ✅ Migrated {migrated} sessions ({source_uid[:12]}... → {target_uid[:12]}...)")
     return migrated
 
 
 def _table_exists(cur, table):
-    """当前数据库是否存在某张表（兼容旧版 schema）"""
+    """current数据库是否存在某张表 (兼容旧版 schema)"""
     cur.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,))
     return cur.fetchone() is not None
 
 
 def migrate_spaces(source_uid, target_uid):
-    """迁移 Groups（spaces 表）归属
+    """迁移 Groups (spaces 表)归属
 
     UI 左侧的 Groups 按 spaces.user_id 过滤，sessions.space_id 只是指向组的外键。
-    旧逻辑只 UPDATE sessions.user_id，结果：
+    旧逻辑只 UPDATE sessions.user_id，结果: 
       - 组仍属于旧账号 → 新账号侧栏里根本没有这些组；
       - 组内会话虽然已经归到新账号，但父组不在新账号名下 → 组里显示
         “No tasks yet”，这些对话只能散落在 Recent 中或完全看不到。
@@ -674,17 +674,17 @@ def migrate_spaces(source_uid, target_uid):
     conn = sqlite3.connect(str(DB_PATH))
     cur = conn.cursor()
 
-    checkpoint_ok = _wal_checkpoint(cur, "迁移 Groups 前 ")
+    checkpoint_ok = _wal_checkpoint(cur, "Before Groups migration ")
 
     if not _table_exists(cur, "spaces"):
-        print("  ⏭️  当前数据库没有 spaces 表（旧版本没有 Groups），跳过")
+        print("    ⏭️  This database has no spaces table (older versions had no Groups); skipping")
         conn.close()
         return 0
 
     cur.execute("SELECT COUNT(*) FROM spaces WHERE user_id = ?", (source_uid,))
     count = cur.fetchone()[0]
     if count == 0:
-        print("  ⏭️  源账号无 Group，跳过")
+        print("    ⏭️  Source account has no Groups; skipping")
         conn.close()
         return 0
 
@@ -692,25 +692,25 @@ def migrate_spaces(source_uid, target_uid):
     migrated = cur.rowcount
     conn.commit()
 
-    checkpoint_ok = _wal_checkpoint(cur, "迁移 Groups 后 ") and checkpoint_ok
+    checkpoint_ok = _wal_checkpoint(cur, "After Groups migration ") and checkpoint_ok
 
     cur.execute("SELECT COUNT(*) FROM spaces WHERE user_id = ?", (source_uid,))
     remaining = cur.fetchone()[0]
     if remaining > 0:
-        print(f"  ⚠️  警告：源账号仍有 {remaining} 个 Group 未迁移！")
+        print(f"    ⚠️  Warning: the source account still has {remaining} Groups were not migrated!")
     elif not checkpoint_ok:
-        print("  ⚠️  校验未完成：WAL checkpoint 被锁占用，无法确认 Groups 是否已落盘")
+        print("    ⚠️  Verification incomplete: the WAL checkpoint was blocked by a lock, so the Groups may not be on disk yet")
     else:
-        print("  ✅ 验证通过：源账号 Group 已全部迁移")
+        print("    ✅ Verified: all Groups of the source account were migrated")
 
     conn.close()
 
-    print(f"  ✅ 迁移 {migrated} 个 Group（{source_uid[:12]}... → {target_uid[:12]}...）")
+    print(f"    ✅ Migrated {migrated} Groups ({source_uid[:12]}... → {target_uid[:12]}...)")
     return migrated
 
 
 def get_orphan_spaces(target_uid):
-    """找出「组内会话已全部属于 target、组却仍属于别的账号」的组
+    """找出[组内会话已全部属于 target、组却仍属于别的账号]的组
 
     返回 [(space_id, space_owner_uid, space_name, session_count), ...]。
     这是历史版本只迁 sessions.user_id 留下的典型残留。要求组内**所有**会话
@@ -743,19 +743,19 @@ def get_orphan_spaces(target_uid):
 
 
 def repair_groups(target_uid):
-    """收编历史迁移遗留的 Groups（组内会话已全部归 target，组还挂在旧账号）
+    """收编历史迁移遗留的 Groups (组内会话已全部归 target，组还挂在旧账号)
 
-    只处理能被「组内所有 session 都属于 target」证明归属的组，不碰空组或
+    只处理能被[组内所有 session 都属于 target]证明归属的组，不碰空组或
     混合组，避免误伤其他账号还没迁移的组。返回 (修复组数, 涉及旧账号数)。
     """
     orphans = get_orphan_spaces(target_uid)
     if not orphans:
-        print("  ✅ 没有需要修复的 Group（没有组挂在别的账号下）")
+        print("    ✅ No Groups need repair (no group belongs to another account)")
         return 0, 0
 
-    print(f"  发现 {len(orphans)} 个 Group 的会话已属于当前账号，但组仍属于旧账号：")
+    print(f"   Found {len(orphans)} Groups whose sessions already belong to the current account but the group still belongs to an old account:")
     for _sid, owner, name, n in orphans:
-        print(f"    - {name}（旧账号 {owner[:12]}…，组内 {n} 个会话）")
+        print(f"    - {name} (old account {owner[:12]}…, {n} sessions in the group)")
 
     # 改 DB 前先备份，和正式迁移一样可回滚
     backup_tag = f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{target_uid[:8]}_groups"
@@ -766,18 +766,18 @@ def repair_groups(target_uid):
         if not backup_path.exists():
             backup_path.mkdir(parents=True, exist_ok=True)
         if _backup_db(DB_PATH, backup_path / "workbuddy.db"):
-            print(f"  📦 已备份数据库 → {backup_path / 'workbuddy.db'}")
+            print(f"    📦 Database backed up → {backup_path / 'workbuddy.db'}")
         else:
             shutil.copy2(str(DB_PATH), str(backup_path / "workbuddy.db"))
-            print(f"  ⚠️  在线备份失败，已退回文件复制 → {backup_path / 'workbuddy.db'}")
+            print(f"    ⚠️  Online backup failed; fell back to a file copy → {backup_path / 'workbuddy.db'}")
         with open(backup_path / "meta.json", "w", encoding="utf-8") as f:
             json.dump({"timestamp": backup_tag, "target_uid": target_uid,
                        "kind": "groups_repair"}, f, indent=2)
-        print(f"  🔙 回滚: python3 migrate.py --rollback {backup_tag} --yes")
+        print(f"    🔙 Rollback: python3 migrate.py --rollback {backup_tag} --yes")
 
     conn = sqlite3.connect(str(DB_PATH))
     cur = conn.cursor()
-    checkpoint_ok = _wal_checkpoint(cur, "修复 Groups 前 ")
+    checkpoint_ok = _wal_checkpoint(cur, "Before Group repair ")
     repaired = 0
     old_owners = set()
     for space_id, owner, _name, _n in orphans:
@@ -788,27 +788,27 @@ def repair_groups(target_uid):
         repaired += cur.rowcount
         old_owners.add(owner)
     conn.commit()
-    checkpoint_ok = _wal_checkpoint(cur, "修复 Groups 后 ") and checkpoint_ok
+    checkpoint_ok = _wal_checkpoint(cur, "After Group repair ") and checkpoint_ok
     conn.close()
 
     if checkpoint_ok:
-        print(f"  ✅ 已收编 {repaired} 个 Group（来自 {len(old_owners)} 个旧账号）到当前账号")
+        print(f"    ✅ Adopted {repaired} Groups (from {len(old_owners)} old accounts) into the current account")
     else:
-        print(f"  ⚠️  已写入 {repaired} 个 Group，但 WAL checkpoint 未完成，请关闭客户端后复查")
-    print("  ℹ️  重启 WorkBuddy 后，左侧 Groups 与组内任务即可显示")
+        print(f"    ⚠️  Wrote {repaired} Groups, but the WAL checkpoint did not complete; close the client and check again")
+    print("    ℹ️  Restart WorkBuddy and the Groups with their tasks will appear on the left")
     return repaired, len(old_owners)
 
 
 def reset_cloud_mapping(source_uid, backup_dir=None):
     """清掉源账号在 `edge-sync-mapping*.db` 里的云端通道映射
 
-    为什么必须做：左侧列表按 `sessions.user_id` 过滤，但**云端同步**是按 edge-sync
+    为什么必须做: 左侧列表按 `sessions.user_id` 过滤，但**云端同步**是按 edge-sync
     的 `msg_channel` 记账的。会话的 user_id 改成新账号后，映射表里仍写着
     `convmsg:<旧账号>`，EdgeSync 会判定"这些对话早就同步过了"，于是**不重新上传**。
-    后果：本机看得到，换台设备登录新账号却看不到这些历史（云端归属还挂在旧账号）。
+    后果: 本机看得到，换台设备登录新账号却看不到这些历史 (云端归属还挂在旧账号)。
 
     清掉这些映射行后，EdgeSync 下次启动会按新账号的通道重新上传。
-    只删映射（不碰对话内容），删除前整库备份，失败也只告警不中断。
+    只删映射 (不碰对话内容)，删除前整库备份，失败也只告警不中断。
 
     返回 (删除行数, 涉及的库数)。
     """
@@ -839,7 +839,7 @@ def reset_cloud_mapping(source_uid, backup_dir=None):
                 conn.close()
                 continue
 
-            # 删除前整库备份（含 WAL/SHM）
+            # 删除前整库备份 (含 WAL/SHM)
             if backup_dir is not None:
                 if not backup_dir.exists():
                     backup_dir.mkdir(exist_ok=True)
@@ -858,9 +858,9 @@ def reset_cloud_mapping(source_uid, backup_dir=None):
             conn.close()
             total_deleted += deleted
             touched += 1
-            print(f"  🧹 {db_file.name}: 清掉 {deleted} 条指向旧账号云通道的映射")
+            print(f"  🧹 {db_file.name}: cleared {deleted} mappings that pointed at the old account's cloud channel")
         except sqlite3.Error as e:
-            print(f"  ⚠️  {db_file.name} 处理失败（不影响本地数据，可忽略）：{e}")
+            print(f"  ⚠️  {db_file.name} failed to process (local data is unaffected; safe to ignore):{e}")
             if conn is not None:
                 try:
                     conn.close()
@@ -868,7 +868,7 @@ def reset_cloud_mapping(source_uid, backup_dir=None):
                     pass
 
     if total_deleted:
-        print("  ℹ️  下次启动客户端时，EdgeSync 会把这些对话重新上传到新账号的云端通道")
+        print("    ℹ️  On the next client start EdgeSync will re-upload these conversations to the new account's cloud channel")
     return total_deleted, touched
 
 
@@ -876,7 +876,7 @@ RAW_JSON_RE = re.compile(r"<!--\s*RAW_JSON_START(.*?)RAW_JSON_END\s*-->", re.DOT
 
 
 def _extract_memory_block(content):
-    """从 memory 文件中提取【首个】memoryBlock 内容，解析失败返回 None"""
+    """从 memory 文件中提取[首个]memoryBlock 内容，解析失败返回 None"""
     m = RAW_JSON_RE.search(content)
     if not m:
         return None
@@ -888,9 +888,9 @@ def _extract_memory_block(content):
 
 
 def _extract_memory_blocks(content):
-    """提取 memory 文件中【所有】RAW_JSON 块里的 memoryBlock 文本
+    """提取 memory 文件中[所有]RAW_JSON 块里的 memoryBlock 文本
 
-    只比较首个块是不够的：迁移过一次后目标文件里会有两个块，再跑一次迁移时
+    只比较首个块是不够的: 迁移过一次后目标文件里会有两个块，再跑一次迁移时
     首块是目标自己的内容，与源块不同 → 同一个块被追加两遍。
     """
     blocks = []
@@ -906,26 +906,26 @@ def _extract_memory_blocks(content):
 
 
 def migrate_memory(source_uid, target_uid):
-    """迁移 Memory 文件（追加合并，语义块级去重）"""
+    """迁移 Memory 文件 (追加合并，语义块级去重)"""
     src_file = MEMORY_DIR / f"{source_uid}_memory.md"
     dst_file = MEMORY_DIR / f"{target_uid}_memory.md"
 
     if not src_file.exists():
-        print(f"  ⏭️  源账号无 Memory 文件，跳过")
+        print(f"    ⏭️  Source account has no Memory file; skipping")
         return
 
     src_content = src_file.read_text(encoding="utf-8").strip()
 
     if not src_content:
-        print(f"  ⏭️  源账号 Memory 为空，跳过")
+        print(f"    ⏭️  Source account Memory is empty; skipping")
         return
 
     if not dst_file.exists():
-        # 目标不存在，直接复制（memory 目录本身也可能不存在）
+        # 目标不存在，直接复制 (memory 目录本身也可能不存在)
         if not dst_file.parent.exists():
             dst_file.parent.mkdir(parents=True, exist_ok=True)
         dst_file.write_text(src_content, encoding="utf-8")
-        print(f"  ✅ 复制 Memory（目标为空，直接复制 {len(src_content)} 字符）")
+        print(f"    ✅ Copied Memory (the target was empty; copied {len(src_content)} characters)")
         return
 
     # 目标已存在，追加去重
@@ -934,14 +934,14 @@ def migrate_memory(source_uid, target_uid):
     dst_blocks = _extract_memory_blocks(dst_content)
 
     if src_blocks and dst_blocks:
-        # 结构化 memory：按 memoryBlock 语义块去重（避免空模板按行误追加）
-        # 与目标里【所有】已有块比对，保证重复执行不会追加第二遍
+        # 结构化 memory: 按 memoryBlock 语义块去重 (避免空模板按行误追加)
+        # 与目标里[所有]已有块比对，保证重复执行不会追加第二遍
         pending = [b for b in src_blocks if b.strip() and b not in dst_blocks]
         if not pending:
-            print(f"  ⏭️  源账号 Memory 的 memoryBlock 已存在于目标，跳过")
+            print(f"    ⏭️  The source memoryBlock already exists in the target; skipping")
             return
 
-        # 只追加尚未存在的那些块（完整注释块，保持 Markdown 合法）
+        # 只追加尚未存在的那些块 (完整注释块，保持 Markdown 合法)
         pending_set = set(pending)
         chunks = []
         for m in RAW_JSON_RE.finditer(src_content):
@@ -952,32 +952,32 @@ def migrate_memory(source_uid, target_uid):
             if data.get("memoryBlock", "") in pending_set:
                 chunks.append(m.group(0))
         if not chunks:
-            print(f"  ⏭️  源账号 Memory 无可追加内容，跳过")
+            print(f"    ⏭️  Source account Memory has nothing to append; skipping")
             return
 
         with open(dst_file, "a", encoding="utf-8") as f:
-            f.write(f"\n\n---\n## 迁移自 {source_uid[:12]}...\n\n" + "\n\n".join(chunks) + "\n")
-        print(f"  ✅ 追加源账号 Memory 语义块（{len(chunks)} 块）")
-        print(f"  ⚠️  注意：目标文件现在有 {len(dst_blocks) + len(chunks)} 个 RAW_JSON 块，"
-              f"WorkBuddy 客户端是否合并读取多个块尚未验证，请打开客户端确认记忆已生效")
+            f.write(f"\n\n---\n## Migrated from {source_uid[:12]}...\n\n" + "\n\n".join(chunks) + "\n")
+        print(f"    ✅ Appended the source account's Memory block ({len(chunks)} blocks)")
+        print(f"    ⚠️  Note: the target file now has {len(dst_blocks) + len(chunks)} RAW_JSON blocks,"
+              " and whether WorkBuddy merges multiple blocks is unverified; open the client to confirm the memory is active")
         return
 
-    # 旧格式/无 RAW_JSON：退回按行去重
+    # 旧格式/无 RAW_JSON: 退回按行去重
     src_lines = src_content.split("\n")
     dst_lines_set = set(dst_content.split("\n"))
     new_lines = [l for l in src_lines if l.strip() and l not in dst_lines_set]
 
     if not new_lines:
-        print(f"  ⏭️  源账号 Memory 内容已存在于目标，跳过")
+        print(f"    ⏭️  Source account Memory content already exists in the target; skipping")
         return
 
     # 追加
     with open(dst_file, "a", encoding="utf-8") as f:
-        f.write(f"\n\n---\n## 迁移自 {source_uid[:12]}...\n\n")
+        f.write(f"\n\n---\n## Migrated from {source_uid[:12]}...\n\n")
         f.write("\n".join(new_lines))
         f.write("\n")
 
-    print(f"  ✅ 追加 {len(new_lines)} 行新内容到 Memory")
+    print(f"    ✅ Appended {len(new_lines)} lines of new content to Memory")
 
 
 def deep_merge_dict(source, target):
@@ -991,12 +991,12 @@ def deep_merge_dict(source, target):
 
 
 def migrate_connectors(source_uid, target_uid):
-    """迁移 Connector 配置（深度合并）"""
+    """迁移 Connector 配置 (深度合并)"""
     src_dir = CONNECTORS_DIR / source_uid
     dst_dir = CONNECTORS_DIR / target_uid
 
     if not src_dir.exists():
-        print(f"  ⏭️  源账号无 Connector 目录，跳过")
+        print(f"    ⏭️  Source account has no Connector directory; skipping")
         return
 
     # 确保目标目录存在
@@ -1024,152 +1024,152 @@ def migrate_connectors(source_uid, target_uid):
                     deep_merge_dict(src_data, dst_data)
                     with open(dst_file, "w", encoding="utf-8") as f:
                         json.dump(dst_data, f, indent=2, ensure_ascii=False)
-                    print(f"  ✅ 合并 {fname}（新增 {len(added_keys)} 个 key: {added_keys[:5]}...）")
+                    print(f"    ✅ Merged {fname} (added {len(added_keys)} keys: {added_keys[:5]}...)")
                 else:
-                    print(f"  ⏭️  {fname} 无新增内容，跳过")
+                    print(f"  ⏭️  {fname} nothing new; skipping")
             else:
-                print(f"  ⚠️  {fname} 类型冲突，跳过（源={type(src_data).__name__}, 目标={type(dst_data).__name__}）")
+                print(f"  ⚠️  {fname} type conflict; skipping (source={type(src_data).__name__}, target={type(dst_data).__name__})")
         else:
             with open(dst_file, "w", encoding="utf-8") as f:
                 json.dump(src_data, f, indent=2, ensure_ascii=False)
-            print(f"  ✅ 复制 {fname}（目标不存在）")
+            print(f"    ✅ Copied {fname} (the target did not exist)")
 
 
 def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=False,
             reset_mapping=True):
     """执行完整迁移流程
 
-    target_uid: 目标账号 ID。如果为 None，则自动从登录态（account-snapshot.json / storage.json）推断。
-    target_is_manual: 目标账号是否由用户手动指定（--target 或交互向导），用于打印区分。
-    reset_mapping: 是否清理源账号的 edge-sync 云端通道映射（默认清理，见 reset_cloud_mapping）
+    target_uid: 目标账号 ID。如果为 None，则自动从登录态 (account-snapshot.json / storage.json)推断。
+    target_is_manual: 目标账号是否由用户specified manually (--target 或交互向导)，用于打印区分。
+    reset_mapping: 是否清理源账号的 edge-sync 云端通道映射 (默认清理，见 reset_cloud_mapping)
     """
     if target_uid is None:
         target_uid = get_current_user_id()
     if not target_uid:
-        print("❌ 无法获取目标账号 user_id，请确认 WorkBuddy 已登录")
-        print("   也可使用 --target <USER_ID> 手动指定目标账号")
+        print("❌ Cannot determine the target account user_id; make sure WorkBuddy is signed in")
+        print("    You can also pass --target <USER_ID> to choose the target account")
         sys.exit(1)
 
     if source_uid == target_uid:
-        print("❌ 源账号和目标账号相同，无需迁移")
+        print("❌ Source and target accounts are the same; nothing to migrate")
         sys.exit(1)
 
     timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
 
     print("=" * 70)
-    print("WorkBuddy 账号迁移")
+    print("WorkBuddy account migration")
     print("=" * 70)
-    print(f"\n  源账号:   {source_uid}")
-    target_label = "手动指定" if target_is_manual else "当前登录"
-    print(f"  目标账号: {target_uid} ({target_label})")
+    print(f"\n   Source account:   {source_uid}")
+    target_label = "specified manually" if target_is_manual else "current sign-in"
+    print(f"   Target account: {target_uid} ({target_label})")
 
     client_uid = get_client_login_uid()
     if client_uid:
         nick = get_client_login_nickname()
-        print(f"  客户端登录态: {client_uid}{('  「' + nick + '」') if nick else ''}")
+        print(f"   Client sign-in state: {client_uid}{('  [' + nick + ']') if nick else ''}")
     print()
 
-    # 目标账号 ≠ 客户端登录态的 uid → 迁移会「成功」但面板看不到（今天踩的坑）
+    # 目标账号 ≠ 客户端登录态的 uid → 迁移会[成功]但面板看不到 (今天踩的坑)
     if client_uid and client_uid != target_uid:
-        print("⚠️  目标账号不是客户端当前登录的账号！")
-        print(f"   左侧会话列表按客户端登录态（{client_uid[:8]}…）过滤，")
-        print("   迁完重启后大概率仍然看不到数据。")
+        print("⚠️  The target account is not the account the client is signed in as!")
+        print(f"    The left session list filters by the client sign-in state ({client_uid[:8]}…),")
+        print("    so after migrating and restarting the data will most likely still be invisible.")
         if target_is_manual:
-            print("   你已手动指定 --target，确认这是有意为之再继续。")
+            print("    You passed --target manually; continue only if this is intentional.")
         else:
-            print(f"   建议改用: --target {client_uid}")
+            print(f"    Consider using: --target {client_uid}")
         print()
 
     # Phase 1: 诊断
-    print("📊 Phase 1: 诊断数据分布...")
+    print("📊 Phase 1: diagnosing the data distribution...")
     session_counts = get_session_counts()
     space_counts = get_space_counts()
     memory_sizes = get_memory_sizes()
     src_sessions = session_counts.get(source_uid, 0)
     src_spaces = space_counts.get(source_uid, 0)
     src_memory = memory_sizes.get(source_uid, 0)
-    print(f"  源账号: {src_sessions} sessions, {src_spaces} groups, {src_memory / 1024:.1f}KB memory")
-    print(f"  目标账号: {session_counts.get(target_uid, 0)} sessions, "
+    print(f"   Source account: {src_sessions} sessions, {src_spaces} groups, {src_memory / 1024:.1f}KB memory")
+    print(f"   Target account: {session_counts.get(target_uid, 0)} sessions, "
           f"{space_counts.get(target_uid, 0)} groups, {memory_sizes.get(target_uid, 0) / 1024:.1f}KB memory")
 
     if src_sessions == 0 and src_spaces == 0 and src_memory == 0:
-        print("\n⚠️  源账号无任何数据，无需迁移")
+        print("\n⚠️  The source account has no data; nothing to migrate")
         return
 
     # 确认
     if not skip_confirm:
         print()
-        answer = input("确认执行迁移？(y/N): ").strip().lower()
+        answer = input("Run the migration? (y/N): ").strip().lower()
         if answer != "y":
-            print("已取消")
+            print("cancelled")
             return
 
     # Phase 2: 备份
-    print("\n📦 Phase 2: 创建备份...")
+    print("\n📦 Phase 2: creating a backup...")
     backup_tag = create_backup(target_uid, timestamp, source_uid=source_uid)
 
     # Phase 3: 迁移
-    print("\n🔄 Phase 3: 执行迁移...")
+    print("\n🔄 Phase 3: migrating...")
 
-    print("\n  [Session 迁移]")
+    print("\n  [Session migration]")
     migrated_sessions = migrate_sessions(source_uid, target_uid)
 
-    print("\n  [Groups 迁移]")
+    print("\n  [Groups migration]")
     migrated_spaces = migrate_spaces(source_uid, target_uid)
 
-    print("\n  [Memory 迁移]")
+    print("\n  [Memory migration]")
     migrate_memory(source_uid, target_uid)
 
-    print("\n  [Connector 迁移]")
+    print("\n  [Connector migration]")
     migrate_connectors(source_uid, target_uid)
 
-    print("\n  [云端通道映射（edge-sync）]")
+    print("\n  [Cloud channel mapping (edge-sync)]")
     if reset_mapping:
         reset_cloud_mapping(source_uid, backup_dir=BACKUP_DIR / backup_tag)
     else:
-        print("  ⏭️  已按 --keep-cloud-mapping 跳过")
-        print("     ⚠️  不清理的话，这些对话仍挂在旧账号的云端通道下，")
-        print("        换台设备登录新账号时看不到它们（本机不受影响）")
+        print("    ⏭️  Skipped because of --keep-cloud-mapping")
+        print("      ⚠️  Without cleanup these conversations stay on the old account's cloud channel,")
+        print("         so another device signed in to the new account will not see them (this machine is unaffected)")
 
     # Phase 4: 验证
-    print("\n✅ Phase 4: 验证...")
+    print("\n✅ Phase 4: verifying...")
     new_session_counts = get_session_counts()
     new_space_counts = get_space_counts()
     new_target_sessions = new_session_counts.get(target_uid, 0)
     new_target_spaces = new_space_counts.get(target_uid, 0)
-    print(f"  当前账号 session 数: {session_counts.get(target_uid, 0)} → {new_target_sessions}")
-    print(f"  当前账号 Group 数:   {space_counts.get(target_uid, 0)} → {new_target_spaces}")
+    print(f"   Current account sessions: {session_counts.get(target_uid, 0)} → {new_target_sessions}")
+    print(f"   Current account Groups:   {space_counts.get(target_uid, 0)} → {new_target_spaces}")
 
     # Phase 4.5: 面板一致性检查 —— 数据迁对了但面板看不到，是最常见的"看起来没成功"
     client_uid = get_client_login_uid()
     if client_uid and client_uid != target_uid:
         print()
-        print("⚠️  迁移已写入，但目标账号 ≠ 客户端当前登录账号：")
-        print(f"   目标账号     : {target_uid}")
-        print(f"   客户端登录态 : {client_uid}"
-              f"{('  「' + get_client_login_nickname() + '」') if get_client_login_nickname() else ''}")
-        print("   左侧会话列表按客户端登录态过滤，重启后可能仍然看不到数据。二选一：")
-        print(f"     ① 在客户端切到/登录 {target_uid[:8]}… 再看")
-        print(f"     ② 回滚后重跑并加 --target {client_uid}")
-        print(f"       回滚: python3 migrate.py --rollback {backup_tag} --yes")
+        print("⚠️  The migration was written, but the target account ≠ the account the client is signed in as:")
+        print(f"   Target account : {target_uid}")
+        print(f"   Client sign-in : {client_uid}"
+              f"{('  [' + get_client_login_nickname() + ']') if get_client_login_nickname() else ''}")
+        print("   The left session list filters by the client sign-in state, so the data may still be invisible after a restart. Choose one:")
+        print(f"     ① Switch to / sign in as {target_uid[:8]}… in the client and look again")
+        print(f"     ② Roll back, then re-run with --target {client_uid}")
+        print(f"        Rollback: python3 migrate.py --rollback {backup_tag} --yes")
 
     # Phase 5: 收尾
     print("\n" + "=" * 70)
-    print("迁移完成！")
+    print("Migration complete!")
     print("=" * 70)
-    print(f"\n  📦 备份标签: {backup_tag}")
-    print(f"  🔄 已迁移: {migrated_sessions} sessions + {migrated_spaces} groups + memory + connectors"
-          f"{' + 云端通道映射已重置' if reset_mapping else ''}")
-    print(f"\n  ⚠️  请重启 WorkBuddy 客户端让变更生效！")
-    print(f"  📁 备份位置: {BACKUP_DIR / backup_tag}")
-    print(f"  🔙 回滚命令: python3 migrate.py --rollback {backup_tag}")
+    print(f"\n    📦 Backup tag: {backup_tag}")
+    print(f"   🔄 Migrated: {migrated_sessions} sessions + {migrated_spaces} groups + memory + connectors"
+          f"{' + cloud channel mappings were reset' if reset_mapping else ''}")
+    print(f"\n  ⚠️  Restart WorkBuddy to apply the changes!")
+    print(f"   📁 Backup location: {BACKUP_DIR / backup_tag}")
+    print(f"   🔙 Rollback command: python3 migrate.py --rollback {backup_tag}")
 
 
 def rollback(backup_tag, skip_confirm=False):
     """回滚到指定备份"""
     backup_path = BACKUP_DIR / backup_tag
     if not backup_path.exists():
-        print(f"❌ 备份不存在: {backup_tag}")
+        print(f"❌ Backup not found: {backup_tag}")
         sys.exit(1)
 
     # 读取元数据
@@ -1183,54 +1183,54 @@ def rollback(backup_tag, skip_confirm=False):
         target_uid = ""
 
     print("=" * 70)
-    print("WorkBuddy 账号迁移回滚")
+    print("WorkBuddy account migration rollback")
     print("=" * 70)
-    print(f"\n  备份标签: {backup_tag}")
-    print(f"  目标账号: {target_uid}")
+    print(f"\n  Backup tag: {backup_tag}")
+    print(f"   Target account: {target_uid}")
     print()
 
     if skip_confirm:
         answer = "y"
     else:
-        answer = input("确认回滚？这将覆盖当前数据！(y/N): ").strip().lower()
+        answer = input("Roll back now? This overwrites the current data! (y/N): ").strip().lower()
     if answer != "y":
-        print("已取消")
+        print("cancelled")
         return
 
     # 恢复数据库
     db_backup = backup_path / "workbuddy.db"
     if db_backup.exists():
         shutil.copy2(str(db_backup), str(DB_PATH))
-        print("  ✅ 已恢复数据库")
+        print("    ✅ Database restored")
 
     if not target_uid:
         # target_uid 为空时 CONNECTORS_DIR / target_uid 会退化成整个 connectors 目录，
         # 此时绝不能做任何删除/覆盖操作，否则会误删全部连接器配置。
-        print("  ⚠️  备份缺少目标账号信息（meta.json 不完整），跳过 Memory / Connectors 恢复")
-        print("     （target_uid 为空时路径会退化成整个目录，不能做任何删除操作）")
+        print("    ⚠️  The backup has no target account info (incomplete meta.json); skipping the Memory / Connectors restore")
+        print("      (an empty target_uid would degrade the path to the whole directory, so no deletion is safe)")
     else:
-        # 恢复 Memory：只要备份里有就恢复，不要求目标文件当前必须存在
+        # 恢复 Memory: 只要备份里有就恢复，不要求目标文件current必须存在
         mem_backup = backup_path / f"{target_uid}_memory.md"
         if mem_backup.exists():
             if not MEMORY_DIR.exists():
                 MEMORY_DIR.mkdir(parents=True, exist_ok=True)
             shutil.copy2(str(mem_backup), str(MEMORY_DIR / f"{target_uid}_memory.md"))
-            print("  ✅ 已恢复 Memory")
+            print("    ✅ Memory restored")
 
-        # 恢复 Connectors：同样只看备份里有没有。
-        # 目标目录当前不存在是常见情况（比如迁移后手动清理过），此时应当重建而不是跳过。
+        # 恢复 Connectors: 同样只看备份里有没有。
+        # 目标目录current不存在是常见情况 (比如迁移后手动清理过)，此时应当重建而不是跳过。
         conn_backup = backup_path / target_uid
         conn_target = CONNECTORS_DIR / target_uid
         if conn_backup.exists():
             if conn_target.exists():
                 shutil.rmtree(str(conn_target))
             shutil.copytree(str(conn_backup), str(conn_target))
-            print("  ✅ 已恢复 Connectors")
+            print("    ✅ Connectors restored")
         else:
-            print("  ⏭️  备份中没有 Connector 数据，跳过")
+            print("    ⏭️  The backup contains no Connector data; skipping")
 
-        # 恢复 edge-sync 云端通道映射（迁移时清过，回滚要还原，否则映射永久丢失，
-        # 客户端会把所有对话当"未同步"重新上传一遍）
+        # 恢复 edge-sync 云端通道映射 (迁移时清过，回滚要还原，否则映射永久丢失，
+        # 客户端会把所有对话当"未同步"重新上传一遍)
         es_backup = backup_path / "edge-sync"
         if es_backup.exists():
             restored = 0
@@ -1239,45 +1239,45 @@ def rollback(backup_tag, skip_confirm=False):
                     shutil.copy2(str(f), str(WORKBUDDY_DIR / f.name))
                     restored += 1
             if restored:
-                print(f"  ✅ 已恢复 edge-sync 映射（{restored} 个文件）")
+                print(f"    ✅ edge-sync mappings restored ({restored} files)")
         else:
-            print("  ⏭️  备份中没有 edge-sync 映射，跳过")
+            print("    ⏭️  The backup contains no edge-sync mappings; skipping")
 
-    print("\n  ⚠️  请重启 WorkBuddy 客户端让变更生效！")
+    print("\n  ⚠️  Restart WorkBuddy to apply the changes!")
 
 
 def interactive_migrate(skip_edition_prompt=False, keep_cloud_mapping=False):
-    """交互式迁移向导：列出所有账号，用户分别选择源和目标"""
+    """交互式迁移向导: 列出所有账号，用户分别选择源和目标"""
 
-    # 版本选择：默认沿用自动探测结果，--intl 时跳过询问
+    # 版本选择: 默认沿用自动探测结果，--intl 时跳过询问
     detected = "intl" if WORKBUDDY_DIR.name == ".workbuddy-ai" else "domestic"
     if not skip_edition_prompt:
         default_choice = "2" if detected == "intl" else "1"
         print("=" * 70)
-        print("WorkBuddy 版本选择")
+        print("WorkBuddy edition")
         print("=" * 70)
         print()
-        print("  1. 国内版（数据目录 ~/.workbuddy）")
-        print("  2. 国际版（数据目录 ~/.workbuddy-ai）")
-        print(f"\n  当前自动探测：{'国际版' if detected == 'intl' else '国内版'}（{WORKBUDDY_DIR}）")
+        print("   1. Domestic edition (data directory ~/.workbuddy)")
+        print("   2. International edition (data directory ~/.workbuddy-ai)")
+        print(f"\n  Detected automatically: {'International' if detected == 'intl' else 'Domestic'} ({WORKBUDDY_DIR})")
         print()
         while True:
             try:
-                choice = input(f"请选择 WorkBuddy 版本（输入序号，默认 {default_choice}）: ").strip()
+                choice = input(f"Choose the WorkBuddy edition (enter a number, default {default_choice}): ").strip()
                 if not choice:
                     break
                 if choice == "2":
                     _setup_paths("intl")
-                    print("  -> 已选择国际版\n")
+                    print("  -> International edition selected\n")
                     break
                 elif choice == "1":
                     _setup_paths("domestic")
-                    print("  -> 已选择国内版\n")
+                    print("  -> Domestic edition selected\n")
                     break
                 else:
-                    print("  请输入 1 或 2")
+                    print("   Please enter 1 or 2")
             except (EOFError, KeyboardInterrupt):
-                print("\n已取消")
+                print("\ncancelled")
                 return
 
     all_uids = get_all_user_ids()
@@ -1287,7 +1287,7 @@ def interactive_migrate(skip_edition_prompt=False, keep_cloud_mapping=False):
     connector_info = get_connector_info()
 
     if len(all_uids) <= 1:
-        print("⚠️  只发现一个账号，无需迁移。")
+        print("⚠️  Only one account found; nothing to migrate.")
         return
 
     # 显示所有账号
@@ -1301,77 +1301,77 @@ def interactive_migrate(skip_edition_prompt=False, keep_cloud_mapping=False):
         return sc, gc, ms_str, conn_str
 
     print("=" * 70)
-    print("WorkBuddy 账号迁移向导")
+    print("WorkBuddy account migration wizard")
     print("=" * 70)
     client_uid = get_client_login_uid()
-    print("\n请选择迁移方向：先选【目标账号】（接收数据），再选【源账号】（被迁移）\n")
-    print(f"  {'序号':<4} {'user_id':<40} {'Sessions':>8} {'Groups':>7} {'Memory':>10} {'Connectors':>12}")
+    print("\nChoose the migration direction: first the [target account] (receives data), then the [source account] (migrated out)\n")
+    print(f"  {'#':<4} {'user_id':<40} {'Sessions':>8} {'Groups':>7} {'Memory':>10} {'Connectors':>12}")
     print("  " + "-" * 81)
     for i, uid in enumerate(all_uids, 1):
         sc, gc, ms_str, conn_str = format_uid(uid)
-        mark = "  ← 客户端登录态（面板按它过滤）" if uid == client_uid else ""
+        mark = "  ← client sign-in state (the panel filters by it)" if uid == client_uid else ""
         print(f"  {i:<4} {uid:<40} {sc:>8} {gc:>7} {ms_str:>10} {conn_str:>12}{mark}")
 
     if client_uid:
         nick = get_client_login_nickname()
-        print(f"\n  ℹ️  客户端登录态 = {client_uid}{('  「' + nick + '」') if nick else ''}")
-        print("     左侧会话列表按它过滤，**目标账号通常就选带这个标记的那个**；")
-        print("     选成别的 uid，迁完重启后面板依旧看不到数据。\n")
+        print(f"\n  ℹ️  Client sign-in state = {client_uid}{('  [' + nick + ']') if nick else ''}")
+        print("      The left session list filters by it; **the target account is normally the one carrying this marker**;")
+        print("     pick another uid and the panel still shows nothing after a restart.\n")
     else:
-        print("\n  ⚠️  读不到客户端登录态（account-snapshot.json 不存在），请按实际登录状态选择。\n")
+        print("\n  ⚠️  Client sign-in state unavailable (account-snapshot.json is missing); choose according to the actual sign-in state.\n")
 
     # 选目标账号
     while True:
         try:
-            choice = input("请选择【目标账号】（接收数据的账号，输入序号）: ").strip()
+            choice = input("Choose the [target account] (the account that receives data; enter a number): ").strip()
             if choice.lower() == "q":
-                print("已取消")
+                print("cancelled")
                 return
             idx = int(choice) - 1
             if 0 <= idx < len(all_uids):
                 target_uid = all_uids[idx]
-                print(f"  ✅ 目标账号: {target_uid[:20]}... ({session_counts.get(target_uid, 0)} sessions, "
+                print(f"    ✅ Target account: {target_uid[:20]}... ({session_counts.get(target_uid, 0)} sessions, "
                       f"{space_counts.get(target_uid, 0)} groups)")
                 break
             else:
-                print(f"⚠️  无效序号，请输入 1-{len(all_uids)} 之间的数字")
+                print(f"⚠️  Invalid number; enter a value between 1 and {len(all_uids)} inclusive")
         except ValueError:
-            print("⚠️  请输入数字或 q")
+            print("⚠️  Enter a number or q")
         except (EOFError, KeyboardInterrupt):
-            print("\n已取消")
+            print("\ncancelled")
             return
 
-    # 选源账号（排除目标）
+    # 选源账号 (排除目标)
     other_uids = [u for u in all_uids if u != target_uid]
     print()
-    print(f"  可迁移到 {target_uid[:20]}... 的源账号：\n")
-    print(f"  {'序号':<4} {'user_id':<40} {'Sessions':>8} {'Groups':>7} {'Memory':>10} {'Connectors':>12}")
+    print(f"   Source accounts that can migrate to {target_uid[:20]}...:\n")
+    print(f"  {'#':<4} {'user_id':<40} {'Sessions':>8} {'Groups':>7} {'Memory':>10} {'Connectors':>12}")
     print("  " + "-" * 81)
     for i, uid in enumerate(other_uids, 1):
         sc, gc, ms_str, conn_str = format_uid(uid)
-        mark = "  ← 客户端登录态" if uid == client_uid else ""
+        mark = "  ← client sign-in state" if uid == client_uid else ""
         print(f"  {i:<4} {uid:<40} {sc:>8} {gc:>7} {ms_str:>10} {conn_str:>12}{mark}")
 
     while True:
         try:
-            choice = input("\n请选择【源账号】（要迁移出的账号，输入序号）: ").strip()
+            choice = input("\nChoose the [source account] (the account to migrate out of; enter a number): ").strip()
             if choice.lower() == "q":
-                print("已取消")
+                print("cancelled")
                 return
             idx = int(choice) - 1
             if 0 <= idx < len(other_uids):
                 source_uid = other_uids[idx]
                 break
             else:
-                print(f"⚠️  无效序号，请输入 1-{len(other_uids)} 之间的数字")
+                print(f"⚠️  Invalid number; enter a value between 1 and {len(other_uids)} inclusive")
         except ValueError:
-            print("⚠️  请输入数字或 q")
+            print("⚠️  Enter a number or q")
         except (EOFError, KeyboardInterrupt):
-            print("\n已取消")
+            print("\ncancelled")
             return
 
-    print(f"\n  源账号:   {source_uid[:20]}... ({session_counts.get(source_uid, 0)} sessions)")
-    print(f"  目标账号: {target_uid[:20]}... ({session_counts.get(target_uid, 0)} sessions)")
+    print(f"\n   Source account:   {source_uid[:20]}... ({session_counts.get(source_uid, 0)} sessions)")
+    print(f"   Target account: {target_uid[:20]}... ({session_counts.get(target_uid, 0)} sessions)")
     print()
     migrate(source_uid, target_uid=target_uid, target_is_manual=True,
             reset_mapping=not keep_cloud_mapping)
@@ -1416,16 +1416,16 @@ def get_session_title(session_id):
 
 
 def list_tasks():
-    """列出所有历史任务概览"""
+    """List an overview of all historical tasks"""
     stats = get_task_stats()
 
     if not stats:
-        print("❌ 没有发现任何历史任务数据")
-        print(f"   检查路径: {TASKS_DIR}")
+        print("❌ No historical task data found")
+        print(f"    Checked path: {TASKS_DIR}")
         return
 
     print("=" * 70)
-    print("WorkBuddy 历史任务概览")
+    print("WorkBuddy historical task overview")
     print("=" * 70)
     print()
 
@@ -1434,7 +1434,7 @@ def list_tasks():
     total_completed = 0
 
     for session_id, tasks in stats.items():
-        title = get_session_title(session_id) or "(未知 session)"
+        title = get_session_title(session_id) or "(unknown session)"
         # 截断过长的标题
         if len(title) > 50:
             title = title[:47] + "..."
@@ -1447,46 +1447,46 @@ def list_tasks():
         total_pending += pending
 
         print(f"  📋 {session_id[:8]}... | {title}")
-        print(f"     {len(tasks)} 个任务: {completed} 完成 / {pending} 待办" + (f" / {other} 其他" if other else ""))
+        print(f"     {len(tasks)} tasks: {completed} done / {pending} todo" + (f" / {other} other" if other else ""))
 
         # 列出待办任务详情
         for t in tasks:
             if t.get("status") == "pending":
-                print(f"     🔲 待办: {t.get('subject', '(无标题)')}")
+                print(f"      🔲 Todo: {t.get('subject', '(untitled)')}")
 
     print()
-    print(f"  📊 总计: {len(stats)} 个 session, {total_tasks} 个任务")
-    print(f"     {total_completed} 完成 / {total_pending} 待办")
+    print(f"    📊 Total: {len(stats)} sessions, {total_tasks} tasks")
+    print(f"     {total_completed} done / {total_pending} todo")
     print()
 
 
 def restore_tasks(target_session_id=None, skip_confirm=False):
     """恢复历史任务数据
 
-    将 ~/.workbuddy/tasks/ 下的历史任务文件重新创建到当前 session 中。
-    新版 WorkBuddy 的 /todos 面板只显示当前 session 的内存任务，
+    将 ~/.workbuddy/tasks/ 下的历史任务文件重新创建到current session 中。
+    新版 WorkBuddy 的 /todos 面板只显示current session 的内存任务，
     此功能通过 TaskCreate 工具将历史任务逐条恢复。
 
     策略:
     1. 如果指定了 --session，只恢复该 session 的任务
-    2. 否则恢复所有 session 中的 pending（待办）任务
+    2. 否则恢复所有 session 中的 pending (待办)任务
     3. 已 completed 的任务默认不恢复，除非加 --include-completed
     """
     stats = get_task_stats()
 
     if not stats:
-        print("❌ 没有发现任何历史任务数据")
-        print(f"   检查路径: {TASKS_DIR}")
+        print("❌ No historical task data found")
+        print(f"    Checked path: {TASKS_DIR}")
         return
 
     # 确定要恢复哪些 session 的任务
     if target_session_id:
         if target_session_id not in stats:
-            print(f"❌ 指定的 session 不存在任务数据: {target_session_id}")
+            print(f"❌ The given session has no task data: {target_session_id}")
             # 模糊匹配
             matches = [s for s in stats if s.startswith(target_session_id)]
             if matches:
-                print(f"   可能的匹配: {matches}")
+                print(f"    Possible matches: {matches}")
             return
         target_stats = {target_session_id: stats[target_session_id]}
     else:
@@ -1510,15 +1510,15 @@ def restore_tasks(target_session_id=None, skip_confirm=False):
                 })
 
     if not tasks_to_restore:
-        print("⚠️  没有找到需要恢复的任务")
+        print("⚠️  No tasks to restore were found")
         if not target_session_id:
-            print("   提示: 默认只恢复 pending（待办）状态的任务")
-            print("   如需恢复指定 session 的全部任务，使用 --session <SESSION_ID>")
+            print("    Hint: by default only pending (todo) tasks are restored")
+            print("    To restore every task of a given session, use --session <SESSION_ID>")
         return
 
     # 展示待恢复任务
     print("=" * 70)
-    print("WorkBuddy 历史任务恢复")
+    print("WorkBuddy historical task restore")
     print("=" * 70)
     print()
 
@@ -1526,27 +1526,27 @@ def restore_tasks(target_session_id=None, skip_confirm=False):
         task = item["task"]
         status_icon = "✅" if task.get("status") == "completed" else "🔲"
         src_session = item["source_session"][:8]
-        print(f"  {i}. {status_icon} [{task.get('status', '?')}] {task.get('subject', '(无标题)')}")
+        print(f"  {i}. {status_icon} [{task.get('status', '?')}] {task.get('subject', '(untitled)')}")
         desc = task.get("description", "")
         if desc:
             desc_short = desc[:80] + "..." if len(desc) > 80 else desc
             print(f"     {desc_short}")
-        print(f"     来源: session {src_session}... | ID: {task.get('id', '?')}")
+        print(f"      from session {src_session}... | ID: {task.get('id', '?')}")
 
     print()
-    print(f"  共 {len(tasks_to_restore)} 个任务待恢复")
+    print(f"  Total {len(tasks_to_restore)} tasks to restore")
 
     if not skip_confirm:
-        answer = input("\n确认恢复？(y/N): ").strip().lower()
+        answer = input("\nRestore now? (y/N): ").strip().lower()
         if answer != "y":
-            print("已取消")
+            print("cancelled")
             return
 
-    # 执行恢复：将任务写入当前 session 的 tasks 目录
-    # 首先获取当前 session ID
+    # 执行恢复: 将任务写入current session 的 tasks 目录
+    # 首先获取current session ID
     current_session_id = None
 
-    # 方法1: 从 sessions.json 获取当前活跃 session
+    # 方法1: 从 sessions.json 获取current活跃 session
     sessions_dir = WORKBUDDY_DIR / "sessions"
     if sessions_dir.exists():
         for session_file in sorted(sessions_dir.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True):
@@ -1574,18 +1574,18 @@ def restore_tasks(target_session_id=None, skip_confirm=False):
             pass
 
     if not current_session_id:
-        print("❌ 无法获取当前 session ID")
-        print("   请在 WorkBuddy 对话中执行此操作")
+        print("❌ Cannot determine the current session ID")
+        print("    Run this from inside a WorkBuddy conversation")
         return
 
-    print(f"\n  当前 session: {current_session_id}")
+    print(f"\n  current session: {current_session_id}")
 
-    # 将任务写入当前 session 的 tasks 目录
+    # 将任务写入current session 的 tasks 目录
     current_tasks_dir = TASKS_DIR / current_session_id
     if not current_tasks_dir.exists():
         current_tasks_dir.mkdir(exist_ok=True)
 
-    # 找出当前 session 已有的最大任务 ID
+    # 找出current session 已有的最大任务 ID
     existing_ids = []
     for f in current_tasks_dir.glob("*.json"):
         try:
@@ -1620,42 +1620,42 @@ def restore_tasks(target_session_id=None, skip_confirm=False):
         next_id += 1
         restored_count += 1
         status_icon = "✅" if new_task["status"] == "completed" else "🔲"
-        print(f"  {status_icon} 恢复: {new_task['subject']} → {task_file.name}")
+        print(f"  {status_icon}   Restore: {new_task['subject']} → {task_file.name}")
 
     print()
     print("=" * 70)
-    print("任务恢复完成！")
+    print("Tasks restored!")
     print("=" * 70)
-    print(f"\n  📊 已恢复 {restored_count} 个任务到 session {current_session_id[:12]}...")
-    print(f"  📁 任务文件: {current_tasks_dir}")
+    print(f"\n  📊 Restored {restored_count} tasks into session {current_session_id[:12]}...")
+    print(f"   📁 Task file: {current_tasks_dir}")
     print()
-    print("  ⚠️  注意：")
-    print("     - 新版 WorkBuddy 的 /todos 面板可能仍不会显示这些任务")
-    print("     - 这是因为 /todos 读取的是当前 session 的内存数据，而非文件系统")
-    print("     - 恢复后的任务文件已写入磁盘，重启编辑器后可能生效")
-    print("     - 如需在当前对话中使用这些任务，请告知 AI 读取这些 JSON 文件")
+    print("   ⚠️  Note:")
+    print("      - The /todos panel in recent WorkBuddy builds may still not show these tasks")
+    print("      - That is because /todos reads in-memory data of the current session, not the file system")
+    print("      - The restored task files are on disk and may take effect after restarting the editor")
+    print("      - To use these tasks in the current conversation, ask the AI to read these JSON files")
     print()
-    print("  💡 替代方案：")
-    print("     在当前对话中让 AI 使用 TaskCreate 工具重新创建这些任务")
-    print("     这样 /todos 面板就能立即显示")
+    print("   💡 Alternative:")
+    print("      Ask the AI in the current conversation to recreate these tasks with the TaskCreate tool")
+    print("      so the /todos panel shows them right away")
 
 
 def generate_task_create_commands(target_session_id=None):
-    """生成 TaskCreate 工具的 JSON 命令，供 AI 在当前对话中执行
+    """生成 TaskCreate 工具的 JSON 命令，供 AI 在current对话中执行
 
-    这是恢复任务最可靠的方式：直接让 AI 在当前 session 中用 TaskCreate 创建任务，
+    这是恢复任务最可靠的方式: 直接让 AI 在current session 中用 TaskCreate 创建任务，
     这样 /todos 面板能立即显示。
     """
     stats = get_task_stats()
 
     if not stats:
-        print("❌ 没有发现任何历史任务数据")
+        print("❌ No historical task data found")
         return
 
     # 确定要恢复哪些任务
     if target_session_id:
         if target_session_id not in stats:
-            print(f"❌ 指定的 session 不存在任务数据: {target_session_id}")
+            print(f"❌ The given session has no task data: {target_session_id}")
             return
         target_stats = {target_session_id: stats[target_session_id]}
     else:
@@ -1669,18 +1669,18 @@ def generate_task_create_commands(target_session_id=None):
                 tasks_to_restore.append(task)
 
     if not tasks_to_restore:
-        print("⚠️  没有找到 pending 状态的任务")
-        print("   如需恢复指定 session 的全部任务，使用 --session <SESSION_ID>")
+        print("⚠️  No pending tasks were found")
+        print("    To restore every task of a given session, use --session <SESSION_ID>")
         return
 
     print("=" * 70)
-    print("TaskCreate 命令生成（供 AI 在当前对话中执行）")
+    print("TaskCreate command output (for the AI to run in the current conversation)")
     print("=" * 70)
     print()
-    print(f"共 {len(tasks_to_restore)} 个待恢复的 pending 任务：\n")
+    print(f"Total {len(tasks_to_restore)} pending tasks to restore:\n")
 
     for i, task in enumerate(tasks_to_restore, 1):
-        print(f"--- 任务 {i} ---")
+        print(f"--- Task {i} ---")
         cmd = {
             "subject": task.get("subject", ""),
             "description": task.get("description", ""),
@@ -1689,31 +1689,31 @@ def generate_task_create_commands(target_session_id=None):
         print(json.dumps(cmd, ensure_ascii=False, indent=2))
         print()
 
-    print("💡 将以上 JSON 逐个传给 TaskCreate 工具即可在当前 session 中创建任务")
+    print("💡 Pass each JSON above to the TaskCreate tool to create the tasks in the current session")
 
 
 def main():
-    # 必须最先执行：剥离 WorkBuddy 沙箱 shim（PYTHONPATH 劫持 mkdir 等 API）后重跑
+    # 必须最先执行: 剥离 WorkBuddy 沙箱 shim (PYTHONPATH 劫持 mkdir 等 API)后重跑
     _strip_sandbox_shim()
 
-    parser = argparse.ArgumentParser(description="WorkBuddy 账号迁移工具")
-    parser.add_argument("--dir", type=str, help="WorkBuddy 数据目录（默认自动探测：~/.workbuddy-ai 或 ~/.workbuddy）")
-    parser.add_argument("--intl", action="store_true", help="强制使用国际版数据目录 ~/.workbuddy-ai（默认自动探测，--dir 优先级更高）")
-    parser.add_argument("--diagnose", "-d", action="store_true", help="诊断模式：查看所有账号数据分布")
-    parser.add_argument("--source", "-s", type=str, help="源账号 user_id（要迁移出的账号）")
-    parser.add_argument("--target", "-t", type=str, help="目标账号 user_id（接收数据的账号，默认从登录态 storage.json / account-snapshot.json 自动推断）")
-    parser.add_argument("--yes", "-y", action="store_true", help="跳过确认直接迁移/回滚")
+    parser = argparse.ArgumentParser(description="WorkBuddy account migration tool")
+    parser.add_argument("--dir", type=str, help="WorkBuddy data directory (default: ~/.workbuddy-ai or ~/.workbuddy, auto-detected)")
+    parser.add_argument("--intl", action="store_true", help="Force the international data directory ~/.workbuddy-ai (auto-detected by default; --dir takes precedence)")
+    parser.add_argument("--diagnose", "-d", action="store_true", help="Diagnostic mode: show the data distribution of every account")
+    parser.add_argument("--source", "-s", type=str, help="Source account user_id (the account to migrate out of)")
+    parser.add_argument("--target", "-t", type=str, help="Target account user_id (the account that receives data; inferred from storage.json / account-snapshot.json by default)")
+    parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation and migrate/roll back directly")
     parser.add_argument("--keep-cloud-mapping", action="store_true",
-                        help="迁移后不重置 edge-sync 云端通道映射（默认重置：让对话按新账号的通道重新上传）")
-    parser.add_argument("--restart", action="store_true", help="完成后自动重启 WorkBuddy 客户端（macOS），让会话列表立即刷新，无需手动重启")
-    parser.add_argument("--rollback", "-r", type=str, help="回滚到指定备份标签")
-    parser.add_argument("--restore-tasks", action="store_true", help="恢复历史任务到当前 session")
-    parser.add_argument("--list-tasks", action="store_true", help="列出所有历史任务概览")
+                        help="Do not reset the edge-sync cloud channel mappings after migrating (default: reset them so conversations are re-uploaded on the new account's channel)")
+    parser.add_argument("--restart", action="store_true", help="Restart WorkBuddy when done (macOS) so the session list refreshes without a manual restart")
+    parser.add_argument("--rollback", "-r", type=str, help="Roll back to the given backup tag")
+    parser.add_argument("--restore-tasks", action="store_true", help="Restore historical tasks into the current session")
+    parser.add_argument("--list-tasks", action="store_true", help="List an overview of all historical tasks")
     parser.add_argument("--repair-groups", action="store_true",
-                        help="修复历史迁移遗留的 Groups（会话已归当前账号，但组仍挂在旧账号下）")
-    parser.add_argument("--session", type=str, help="指定要恢复任务的 session ID")
-    parser.add_argument("--gui", "-g", action="store_true", help="启动图形界面 (GUI)")
-    parser.add_argument("--generate-commands", action="store_true", help="生成 TaskCreate 命令（与 --restore-tasks 配合使用）")
+                        help="Repair Groups left over from earlier migrations (the sessions belong to the current account but the group still belongs to an old one)")
+    parser.add_argument("--session", type=str, help="Session ID whose tasks should be restored")
+    parser.add_argument("--gui", "-g", action="store_true", help="Start the graphical interface (GUI)")
+    parser.add_argument("--generate-commands", action="store_true", help="Print TaskCreate commands (used together with --restore-tasks)")
 
     args = parser.parse_args()
 
@@ -1726,36 +1726,36 @@ def main():
             window.show()
             sys.exit(app.exec())
         except ImportError as e:
-            print(f"❌ 无法启动 GUI: {e}")
-            print("   请确保已安装 PySide6: pip install PySide6")
+            print(f"❌ Cannot start the GUI: {e}")
+            print("    Make sure PySide6 is installed: pip install PySide6")
             sys.exit(1)
 
-    # 目录优先级：--dir > --intl > 自动探测（模块导入时已按 _find_workbuddy_dir() 算好）
+    # 目录优先级: --dir > --intl > 自动探测 (模块导入时已按 _find_workbuddy_dir() 算好)
     if args.dir:
         _set_workbuddy_dir(args.dir)
     elif args.intl:
         _setup_paths("intl")
 
-    # 互斥参数检查：以前 --source 与 --rollback 一起给时 rollback 会静默优先
+    # 互斥参数检查: 以前 --source 与 --rollback 一起给时 rollback 会静默优先
     if args.rollback and (args.source or args.restore_tasks or args.list_tasks or args.repair_groups):
-        print("❌ --rollback 不能与 --source / --restore-tasks / --list-tasks / --repair-groups 同时使用")
-        print("   请单独执行，例如：python3 migrate.py --rollback <TAG> --yes")
+        print("❌ --rollback cannot be combined with --source / --restore-tasks / --list-tasks / --repair-groups")
+        print("    Run it on its own, for example: python3 migrate.py --rollback <TAG> --yes")
         sys.exit(1)
 
     if args.repair_groups and (args.source or args.restore_tasks or args.list_tasks):
-        print("❌ --repair-groups 不能与 --source / --restore-tasks / --list-tasks 同时使用")
+        print("❌ --repair-groups cannot be combined with --source / --restore-tasks / --list-tasks")
         sys.exit(1)
 
     if args.repair_groups:
         target_uid = args.target or get_current_user_id()
         if not target_uid:
-            print("❌ 无法获取目标账号 user_id，请用 --target 指定")
+            print("❌ Cannot determine the target account user_id; pass --target")
             sys.exit(1)
         print("=" * 70)
-        print("WorkBuddy Groups 修复")
+        print("WorkBuddy Groups repair")
         print("=" * 70)
-        print(f"\n  目标账号: {target_uid}")
-        print("  说明: 只收编「组内会话已属于目标账号」的组，不动其他账号的数据\n")
+        print(f"\n   Target account: {target_uid}")
+        print("   Note: only Groups whose sessions already belong to the target account are adopted; data of other accounts is untouched\n")
         repair_groups(target_uid)
         if args.restart:
             restart_client()
