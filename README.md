@@ -707,7 +707,8 @@ python scripts/auto_router.py --once --dry-run
 
 The GUI has a matching **🤖 Auto Account Router** tab (model, fallback interval,
 instant trigger, threshold, handoff / restart / reopen-chat / auto-continue /
-dry-run toggles, live quota table and log).
+dry-run toggles, live quota table and log). The monitor remembers whether it
+was running and resumes automatically when the GUI is reopened.
 
 Detection is event-driven: the client log is tailed once per second and a new
 HTTP 429 quota record for the configured model triggers a check immediately.

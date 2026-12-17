@@ -65,6 +65,9 @@ def router_tests(check, root):
     check("instant log trigger is on by default", default.instant_trigger is True)
     check("chat restore and auto-continue are on by default",
           default.restore_chat is True and default.auto_continue is True)
+    check("monitor auto-resume is opt-in",
+          default.resume_monitor is False
+          and ar.RouterConfig.from_dict({"resume_monitor": True}).resume_monitor is True)
 
     from gui_app.utils import client_control
     import os

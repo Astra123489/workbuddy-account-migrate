@@ -132,6 +132,8 @@ class RouterConfig:
     dry_run: bool = False
     cooldown_sec: int = DEFAULT_COOLDOWN_SEC
     max_switches_per_day: int = DEFAULT_MAX_SWITCHES_PER_DAY
+    # Remember whether the monitor was running so a GUI restart resumes it.
+    resume_monitor: bool = False
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "RouterConfig":

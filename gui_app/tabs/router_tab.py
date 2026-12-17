@@ -40,6 +40,8 @@ class RouterTab(QWidget):
         self._init_ui()
         self.log_signal.connect(self._append_log)
         self.refresh_status()
+        if self.config.resume_monitor:
+            QTimer.singleShot(0, self._resume_monitor)
 
         # Quota lives on disk; a low-frequency poll is enough and avoids IO churn.
         self.status_timer = QTimer(self)
@@ -380,8 +382,22 @@ class RouterTab(QWidget):
                 )
         self.refresh_status()
 
+    def _resume_monitor(self) -> None:
+        """Restart the monitor if it was running when the GUI last closed."""
+        if self.router.is_running():
+            return
+        self._apply_ui_to_config()
+        self.router.config = self.config
+        if self.router.start():
+            self._append_log(
+                f"[{datetime.now().strftime('%H:%M:%S')}] "
+                "Auto-router monitor resumed."
+            )
+        self._sync_monitor_buttons()
+
     def _on_start(self) -> None:
         self._apply_ui_to_config()
+        self.config.resume_monitor = True
         self.config.save()
         self.router.config = self.config
         if self.router.start():
@@ -392,6 +408,8 @@ class RouterTab(QWidget):
 
     def _on_stop(self) -> None:
         self.router.stop()
+        self.config.resume_monitor = False
+        self.config.save()
         self._append_log(
             f"[{datetime.now().strftime('%H:%M:%S')}] Auto-router monitor stopped."
         )
