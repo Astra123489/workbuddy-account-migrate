@@ -38,12 +38,14 @@ honoured directly, enabling proactive switching via ``safety_margin``.
 
 Resuming the task
 -----------------
-The router restarts the client with a ``workbuddy://chat/<id>`` deep link so
-the exact conversation that hit the quota error is reopened.  When
-``auto_continue`` is enabled the client is also started with a local debugging
-port; after the window is ready the router fills the composer and submits a
-"continue from where you left off" message.  Both steps are visible in the
-router log and can be disabled in the GUI.
+The router restarts the client with the edition's ``chat/<id>`` deep link
+(``workbuddy-ai://`` for the international client, ``workbuddy://`` for the
+domestic one) so the exact conversation that hit the quota error is reopened.
+When ``auto_continue`` is enabled the client is also started with a local
+debugging port; after the window is ready the router verifies that chat is
+open, fills the composer and submits a "continue from where you left off"
+message.  Both steps are visible in the router log and can be disabled in the
+GUI.
 
 The module is GUI-agnostic and can be driven from the CLI:
 ``python scripts/auto_router.py --once``.
@@ -278,7 +280,7 @@ def build_launch_plan(
     args: List[str] = []
     env: Dict[str, str] = {}
     if session_id and config.restore_chat:
-        args.append(client_control.chat_deep_link(session_id))
+        args.append(client_control.chat_deep_link(session_id, config.edition))
     same_conversation = (
         not interrupted_session_id or interrupted_session_id == session_id
     )
@@ -814,7 +816,12 @@ class AccountRouter:
             self.log("⚠️ The client debug endpoint did not appear; auto-continue skipped.")
             return
         ok, message = client_control.send_continue_prompt(
-            prompt, session_id, port, timeout=150, log=self.log
+            prompt,
+            session_id,
+            port,
+            timeout=150,
+            log=self.log,
+            edition=self.config.edition,
         )
         self.log(("✅ " if ok else "⚠️ ") + message)
         self.state.history.append({

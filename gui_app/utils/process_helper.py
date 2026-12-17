@@ -196,7 +196,7 @@ def launch_workbuddy(
     """Launch WorkBuddy process detached from GUI.
 
     ``args`` are extra command line arguments (for example a
-    ``workbuddy://chat/<id>`` deep link) and ``env`` holds extra environment
+    ``workbuddy-ai://chat/<id>`` deep link) and ``env`` holds extra environment
     variables for the child process, such as the debugging port.
     """
     target = exe_path or find_workbuddy_executable()

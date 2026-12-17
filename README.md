@@ -715,13 +715,18 @@ The fallback interval is only a safety net for state changes that do not write
 a new log line. Each record also carries the `conversation_id`, so the router
 hands over (and later reopens) the exact chat that hit the limit.
 
-After the restart the client is started with a `workbuddy://chat/<id>` deep
-link, which reopens that conversation. With **Auto-continue task** enabled the
-client is also started with a local debugging port
-(`WORKBUDDY_REMOTE_DEBUGGING_PORT`); the router waits for the composer, writes
-the continue message through the app's own prefill channel and submits it. If
-the conversation was not active recently, or the 429 came from another chat,
-the message is not sent.
+After the restart the client is started with the edition's chat deep link
+(`workbuddy-ai://chat/<id>` for the international client, `workbuddy://chat/<id>`
+for the domestic one; the scheme is picked from the installed protocol handler
+because the wrong scheme is silently ignored). The router then waits until the
+window reports that exact conversation is open, so it never sends into a
+different chat. With **Auto-continue task** enabled the client is also started
+with a local debugging port (`WORKBUDDY_REMOTE_DEBUGGING_PORT`); the router
+writes the continue message through the app's own prefill channel and submits
+it with a real Enter key press through the DevTools protocol (send-button
+fallback). The Slate placeholder is not mistaken for a draft. If the
+conversation was not active recently, or the 429 came from another chat, the
+message is not sent.
 
 Quota detection: the router trusts a real HTTP 429 quota error written to the
 client log (`logs/<date>/*.log`, `"error_category":"quota"` for the configured

@@ -135,7 +135,7 @@ class RouterTab(QWidget):
         self.chk_restore_chat.setChecked(self.config.restore_chat)
         self.chk_restore_chat.setToolTip(
             "After the restart, open the same conversation that hit the quota\n"
-            "error through the client's own workbuddy://chat/<id> deep link."
+            "error through the client's own chat/<id> deep link."
         )
         row2.addWidget(self.chk_restore_chat)
 

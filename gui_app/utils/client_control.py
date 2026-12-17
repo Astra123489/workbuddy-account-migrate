@@ -7,10 +7,12 @@ Two capabilities are needed after the router restarts the client:
 
 Both use mechanisms the client itself supports:
 
-* ``workbuddy://chat/<sessionId>`` is the deep link the tray and task
-  notifications use to open a conversation.  Passing it as a command line
-  argument works both for a cold start and, via the single-instance hand-off,
-  for a running client.
+* ``<scheme>://chat/<sessionId>`` is the deep link the tray and task
+  notifications use to open a conversation.  The international edition
+  registers ``workbuddy-ai`` while the domestic edition registers
+  ``workbuddy``; the scheme must match the installed client or the link is
+  silently ignored.  Passing it as a command line argument works both for a
+  cold start and, via the single-instance hand-off, for a running client.
 * ``WORKBUDDY_REMOTE_DEBUGGING_PORT`` makes Electron expose the Chrome
   DevTools Protocol on localhost.  The renderer publishes a small prefill
   channel (``globalThis.__taskDeeplinkPrefillIntent$``) that the app itself
@@ -20,8 +22,10 @@ Both use mechanisms the client itself supports:
 from __future__ import annotations
 
 import json
+import os
+import platform
 import time
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from gui_app.utils import cdp
@@ -35,10 +39,73 @@ CONTINUE_PROMPT = (
     "do not repeat work that was already completed."
 )
 
+# Deep link schemes used by the two editions.  The international (WorkBuddyAI)
+# client registers ``workbuddy-ai``; the domestic client registers
+# ``workbuddy``.  Sending the wrong scheme is silently ignored on Windows.
+_EDITION_SCHEMES = {
+    "intl": "workbuddy-ai",
+    "international": "workbuddy-ai",
+    "workbuddy-ai": "workbuddy-ai",
+    "domestic": "workbuddy",
+    "cn": "workbuddy",
+    "workbuddy": "workbuddy",
+}
 
-def chat_deep_link(session_id: str) -> str:
+
+def _windows_scheme_registered(scheme: str) -> bool:
+    """True when Windows has a URL protocol handler for ``scheme``."""
+    try:
+        import winreg  # type: ignore
+    except Exception:
+        return False
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(root, rf"Software\Classes\{scheme}") as key:
+                try:
+                    winreg.QueryValue(key, "URL Protocol")
+                    return True
+                except OSError:
+                    pass
+            with winreg.OpenKey(root, rf"Software\Classes\{scheme}\shell\open\command") as key:
+                winreg.QueryValue(key, "")
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def deep_link_scheme(edition: str = "") -> str:
+    """Return the deep link scheme accepted by the installed client.
+
+    ``edition`` ("intl" / "domestic") is an optional hint.  On Windows the
+    registered protocol handler is authoritative; this matters most for the
+    international client, which ignores ``workbuddy://`` links entirely and
+    only reacts to ``workbuddy-ai://``.
+    """
+    override = (os.environ.get("WORKBUDDY_DEEPLINK_SCHEME") or "").strip()
+    if override:
+        return override.strip(":/").lower()
+
+    preferred = _EDITION_SCHEMES.get((edition or "").strip().lower(), "")
+    candidates: List[str] = []
+    for scheme in (preferred, "workbuddy-ai", "workbuddy"):
+        if scheme and scheme not in candidates:
+            candidates.append(scheme)
+
+    if platform.system() == "Windows":
+        for scheme in candidates:
+            if _windows_scheme_registered(scheme):
+                return scheme
+    elif platform.system() == "Darwin" and os.path.isdir("/Applications/WorkBuddyAI.app"):
+        return "workbuddy-ai"
+
+    return preferred or "workbuddy"
+
+
+def chat_deep_link(session_id: str, edition: str = "") -> str:
     """Return the client deep link that opens one conversation."""
-    return f"workbuddy://chat/{quote(session_id, safe='')}"
+    scheme = deep_link_scheme(edition)
+    return f"{scheme}://chat/{quote(session_id, safe='')}"
 
 
 def debug_env(port: int = DEFAULT_DEBUG_PORT) -> Dict[str, str]:
@@ -50,10 +117,10 @@ def debug_env(port: int = DEFAULT_DEBUG_PORT) -> Dict[str, str]:
 # JavaScript fragments evaluated inside the renderer
 # --------------------------------------------------------------------------
 
-# Report what the main window currently shows.  ``composer`` is the visible
-# Slate editor of the chat input, ignoring editors inside dialogs.
-_PROBE_JS = r"""
-(() => {
+# Shared helpers: find the visible Slate composer of the chat input, and read
+# its real text (Slate renders the placeholder as a child span with
+# data-slate-placeholder="true", which innerText would otherwise include).
+_JS_HELPERS = r"""
   const visible = (el) => {
     if (!el) return false;
     const rect = el.getBoundingClientRect();
@@ -62,25 +129,76 @@ _PROBE_JS = r"""
       style.visibility !== 'hidden' && style.display !== 'none' &&
       Number(style.opacity || '1') > 0.05;
   };
-  const editors = Array.from(document.querySelectorAll('[data-slate-editor="true"]'))
+  const findComposer = () => {
+    const editors = Array.from(document.querySelectorAll('[data-slate-editor="true"]'))
+      .filter(visible)
+      .filter((el) => !el.closest('[role="dialog"], [class*="modal" i]'));
+    if (!editors.length) return null;
+    const inInput = editors.filter((el) => el.closest('[data-conversation-input-id]'));
+    const pool = inInput.length ? inInput : editors;
+    pool.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
+    return pool[0];
+  };
+  const composerText = (editor) => {
+    if (!editor) return '';
+    let out = '';
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const parent = node.parentElement;
+      if (parent && parent.closest('[data-slate-placeholder="true"]')) continue;
+      out += node.nodeValue || '';
+    }
+    return out.replace(/\uFEFF/g, '').trim();
+  };
+"""
+
+# Report what the main window currently shows.
+_PROBE_JS = (
+    "(() => {\n"
+    + _JS_HELPERS
+    + r"""
+  const composer = findComposer();
+  const holder = composer ? composer.closest('[data-conversation-input-id]') : null;
+  const root = composer ? composer.closest('[data-root-id]') : null;
+  const inputs = Array.from(document.querySelectorAll('[data-conversation-input-id]'));
+  const ids = inputs
     .filter(visible)
-    .filter((el) => !el.closest('[role="dialog"], [class*="modal" i]'));
-  let composer = null;
-  if (editors.length) {
-    editors.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
-    composer = editors[0];
-  }
+    .map((el) => el.getAttribute('data-conversation-input-id') || '')
+    .filter(Boolean);
   return {
     href: location.href,
     title: document.title,
     hasComposer: !!composer,
-    composerText: composer ? (composer.innerText || '') : '',
+    composerText: composerText(composer),
+    conversationId: holder ? (holder.getAttribute('data-conversation-input-id') || '') : '',
+    rootId: root ? (root.getAttribute('data-root-id') || '') : '',
+    conversationIds: ids,
     streaming: !!Array.from(document.querySelectorAll('button'))
       .find((b) => visible(b) && /stop|cancel/i.test(
         (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || ''))),
   };
 })()
 """
+)
+
+_FOCUS_JS = (
+    "(() => {\n"
+    + _JS_HELPERS
+    + r"""
+  const composer = findComposer();
+  if (!composer) return 'no-editor';
+  composer.focus();
+  const selection = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(composer);
+  range.collapse(false);
+  selection.removeAllRanges();
+  selection.addRange(range);
+  return 'focused';
+})()
+"""
+)
 
 _PREFILL_JS = r"""
 (() => {
@@ -94,49 +212,36 @@ _PREFILL_JS = r"""
 })()
 """
 
-_INSERT_JS = r"""
-(() => {
+_INSERT_JS = (
+    "(() => {\n"
+    + _JS_HELPERS
+    + r"""
   const prompt = %s;
-  const visible = (el) => {
-    const rect = el.getBoundingClientRect();
-    const style = window.getComputedStyle(el);
-    return rect.width > 40 && rect.height > 8 &&
-      style.visibility !== 'hidden' && style.display !== 'none';
-  };
-  const editors = Array.from(document.querySelectorAll('[data-slate-editor="true"]'))
-    .filter(visible)
-    .filter((el) => !el.closest('[role="dialog"], [class*="modal" i]'));
-  if (!editors.length) return 'no-editor';
-  editors.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
-  const editor = editors[0];
-  editor.focus();
+  const composer = findComposer();
+  if (!composer) return 'no-editor';
+  composer.focus();
   document.execCommand('insertText', false, prompt);
-  return editor.innerText || '';
+  return composerText(composer);
 })()
 """
+)
 
-_SEND_JS = r"""
-(() => {
-  const visible = (el) => {
-    const rect = el.getBoundingClientRect();
-    const style = window.getComputedStyle(el);
-    return rect.width > 4 && rect.height > 4 &&
-      style.visibility !== 'hidden' && style.display !== 'none';
-  };
-  const editors = Array.from(document.querySelectorAll('[data-slate-editor="true"]'))
-    .filter(visible);
-  if (!editors.length) return 'no-editor';
-  editors.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
-  const editor = editors[0];
-  editor.focus();
+_SEND_JS = (
+    "(() => {\n"
+    + _JS_HELPERS
+    + r"""
+  const composer = findComposer();
+  if (!composer) return 'no-editor';
+  composer.focus();
   const event = new KeyboardEvent('keydown', {
     key: 'Enter', code: 'Enter', keyCode: 13, which: 13,
     bubbles: true, cancelable: true,
   });
-  editor.dispatchEvent(event);
+  composer.dispatchEvent(event);
   return 'enter';
 })()
 """
+)
 
 _CLICK_SEND_JS = r"""
 (() => {
@@ -146,12 +251,15 @@ _CLICK_SEND_JS = r"""
     return rect.width > 4 && rect.height > 4 &&
       style.visibility !== 'hidden' && style.display !== 'none';
   };
-  const buttons = Array.from(document.querySelectorAll('button'))
+  const holder = document.querySelector('[data-testid="conversation-input"]');
+  const scope = holder && visible(holder) ? holder : document;
+  const buttons = Array.from(scope.querySelectorAll('button'))
     .filter((b) => visible(b) && !b.disabled);
   const score = (b) => {
     const text = [
       b.getAttribute('aria-label') || '', b.getAttribute('title') || '',
-      b.getAttribute('data-testid') || '', b.className || '',
+      b.getAttribute('data-testid') || '', b.getAttribute('data-track-id') || '',
+      b.className || '',
     ].join(' ').toLowerCase();
     if (/send|submit|\u53d1\u9001/i.test(text)) return 2;
     return 0;
@@ -182,8 +290,12 @@ def wait_for_client(port: int = DEFAULT_DEBUG_PORT, timeout: float = 120.0) -> b
     return cdp.wait_for_page(port, timeout=timeout) is not None
 
 
-def open_conversation(session_id: str, port: int = DEFAULT_DEBUG_PORT,
-                      log: Optional[Callable[[str], None]] = None) -> Tuple[bool, str]:
+def open_conversation(
+    session_id: str,
+    port: int = DEFAULT_DEBUG_PORT,
+    log: Optional[Callable[[str], None]] = None,
+    edition: str = "",
+) -> Tuple[bool, str]:
     """Navigate the running client to ``session_id`` through its deep link.
 
     The client runs as a single instance, so a second launch only forwards the
@@ -193,9 +305,26 @@ def open_conversation(session_id: str, port: int = DEFAULT_DEBUG_PORT,
         return False, "No session id to open."
     from gui_app.utils.process_helper import launch_workbuddy
 
-    ok, message = launch_workbuddy(args=[chat_deep_link(session_id)])
-    _log(log, f"Open conversation deep link: {message}")
+    link = chat_deep_link(session_id, edition)
+    ok, message = launch_workbuddy(args=[link])
+    _log(log, f"Open conversation deep link ({link.split('://', 1)[0]}://): {message}")
     return ok, message
+
+
+def _press_enter(session: cdp.CDPSession) -> None:
+    """Send a real (trusted) Enter key press through the DevTools protocol."""
+    common = {
+        "key": "Enter",
+        "code": "Enter",
+        "windowsVirtualKeyCode": 13,
+        "nativeVirtualKeyCode": 13,
+    }
+    session.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", **common})
+    session.call(
+        "Input.dispatchKeyEvent",
+        {**common, "type": "char", "text": "\r", "unmodifiedText": "\r"},
+    )
+    session.call("Input.dispatchKeyEvent", {"type": "keyUp", **common})
 
 
 def send_continue_prompt(
@@ -204,11 +333,14 @@ def send_continue_prompt(
     port: int = DEFAULT_DEBUG_PORT,
     timeout: float = 120.0,
     log: Optional[Callable[[str], None]] = None,
+    edition: str = "",
 ) -> Tuple[bool, str]:
     """Fill the composer of the active conversation and submit ``prompt``.
 
-    Returns ``(sent, detail)``.  The function never touches a composer that
-    already contains text, so a draft the user typed is never overwritten.
+    The target conversation is verified through the DOM
+    (``[data-conversation-input-id]``) before anything is sent, so the message
+    can never land in a different chat.  Returns ``(sent, detail)``.  The
+    function never touches a composer that already contains a user draft.
     """
     prompt = (prompt or "").strip()
     if not prompt:
@@ -223,8 +355,8 @@ def send_continue_prompt(
     try:
         session.call("Runtime.enable", timeout=10)
         probe: Dict[str, Any] = {}
-        deep_link_sent = False
-        deep_link_at = 0.0
+        last_link_at = 0.0
+        link_attempts = 0
         probe_failures = 0
         while time.time() < deadline:
             try:
@@ -251,24 +383,30 @@ def send_continue_prompt(
             if not probe.get("hasComposer"):
                 time.sleep(0.5)
                 continue
-            href = str(probe.get("href") or "")
-            if session_id and session_id not in href:
-                # Not every client route puts the conversation id in the URL.
-                # Send the deep link once and give the window a moment to
-                # navigate; afterwards trust the open composer.
-                if not deep_link_sent:
-                    deep_link_sent = True
-                    deep_link_at = time.time()
-                    _log(log, "Conversation is not open yet; sending the deep link.")
-                    open_conversation(session_id, port, log)
-                elif time.time() - deep_link_at < 30:
-                    time.sleep(0.5)
-                    continue
+            if not session_id:
+                break
+            open_ids = set(probe.get("conversationIds") or [])
+            open_ids.discard("")
+            current = str(probe.get("conversationId") or "")
+            root_id = str(probe.get("rootId") or "")
+            if current == session_id or root_id == session_id or session_id in open_ids:
+                break
+            # The deep link sent at launch should have opened the chat; if the
+            # window is still showing another conversation, send it again.
+            if time.time() - last_link_at >= 8.0 and link_attempts < 5:
+                link_attempts += 1
+                last_link_at = time.time()
+                if link_attempts == 1:
+                    _log(log, "Switched conversation is not open yet; sending the deep link.")
                 else:
-                    _log(log, "Conversation id is not in the URL; using the open chat.")
-            break
+                    _log(log, f"Deep link retry {link_attempts}.")
+                open_conversation(session_id, port, log, edition)
+            time.sleep(0.5)
         else:
-            return False, "The chat composer did not appear in time."
+            return (
+                False,
+                "The switched conversation did not open; not sending into another chat.",
+            )
 
         if probe.get("streaming"):
             # A previous turn is still running; wait for it to stop.
@@ -284,27 +422,39 @@ def send_continue_prompt(
             return False, "The composer already contains text; leaving it untouched."
 
         encoded = json.dumps(prompt)
-        channel = session.evaluate(_PREFILL_JS % encoded)
         filled = ""
-        if channel == "channel":
-            for _ in range(40):
-                probe = session.evaluate(_PROBE_JS) or {}
-                filled = str(probe.get("composerText") or "")
-                if _first_line(prompt, 20) in filled:
-                    break
-                time.sleep(0.25)
-        if _first_line(prompt, 20) not in filled:
-            filled = str(session.evaluate(_INSERT_JS % encoded) or "")
+        if _first_line(prompt, 20) not in existing:
+            channel = session.evaluate(_PREFILL_JS % encoded)
+            if channel == "channel":
+                for _ in range(40):
+                    probe = session.evaluate(_PROBE_JS) or {}
+                    filled = str(probe.get("composerText") or "")
+                    if _first_line(prompt, 20) in filled:
+                        break
+                    time.sleep(0.25)
+            if _first_line(prompt, 20) not in filled:
+                filled = str(session.evaluate(_INSERT_JS % encoded) or "")
+        else:
+            filled = existing
         if _first_line(prompt, 20) not in filled:
             return False, "Could not place the continue prompt in the composer."
 
-        session.evaluate(_SEND_JS)
+        # Send with a trusted key event first, then fall back to a synthetic
+        # Enter and finally the send button.
+        session.evaluate(_FOCUS_JS)
+        _press_enter(session)
         for _ in range(24):
             time.sleep(0.25)
             probe = session.evaluate(_PROBE_JS) or {}
             if not str(probe.get("composerText") or "").strip():
                 return True, "Continue prompt sent."
         _log(log, "Enter did not submit; trying the send button.")
+        session.evaluate(_SEND_JS)
+        for _ in range(12):
+            time.sleep(0.25)
+            probe = session.evaluate(_PROBE_JS) or {}
+            if not str(probe.get("composerText") or "").strip():
+                return True, "Continue prompt sent."
         clicked = session.evaluate(_CLICK_SEND_JS)
         if clicked == "clicked":
             for _ in range(24):

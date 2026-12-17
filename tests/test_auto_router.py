@@ -67,12 +67,32 @@ def router_tests(check, root):
           default.restore_chat is True and default.auto_continue is True)
 
     from gui_app.utils import client_control
-    check("deep link targets the chat route",
-          client_control.chat_deep_link("abc def") == "workbuddy://chat/abc%20def")
+    import os
+    os.environ["WORKBUDDY_DEEPLINK_SCHEME"] = "workbuddy-ai"
+    check("intl deep link targets the chat route",
+          client_control.chat_deep_link("abc def", "intl")
+          == "workbuddy-ai://chat/abc%20def")
+    os.environ["WORKBUDDY_DEEPLINK_SCHEME"] = "workbuddy"
+    check("domestic deep link targets the chat route",
+          client_control.chat_deep_link("abc def", "domestic")
+          == "workbuddy://chat/abc%20def")
+    os.environ.pop("WORKBUDDY_DEEPLINK_SCHEME", None)
 
+    with mock.patch.object(client_control.platform, "system", return_value="Windows"), \
+            mock.patch.object(client_control, "_windows_scheme_registered",
+                              side_effect=lambda s: s == "workbuddy-ai"):
+        check("registered workbuddy-ai handler selects the intl scheme",
+              client_control.deep_link_scheme("") == "workbuddy-ai")
+    with mock.patch.object(client_control.platform, "system", return_value="Windows"), \
+            mock.patch.object(client_control, "_windows_scheme_registered",
+                              side_effect=lambda s: s == "workbuddy"):
+        check("registered workbuddy handler selects the domestic scheme",
+              client_control.deep_link_scheme("") == "workbuddy")
+
+    expected_link = client_control.chat_deep_link("sess-1", "intl")
     args, env, cont = ar.build_launch_plan(default, "sess-1", "sess-1", True)
     check("launch plan reopens the conversation",
-          args == ["workbuddy://chat/sess-1"], str(args))
+          args == [expected_link], str(args))
     check("launch plan enables the debug port",
           env.get("WORKBUDDY_REMOTE_DEBUGGING_PORT") == "9333", str(env))
     check("launch plan resumes the same conversation", cont is True)
