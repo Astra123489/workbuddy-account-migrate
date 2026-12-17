@@ -92,6 +92,146 @@ def router_tests(check, root):
         check("registered workbuddy handler selects the domestic scheme",
               client_control.deep_link_scheme("") == "workbuddy")
 
+    # --- 2c) auto-continue waits for the reopened chat to finish loading ---
+    check("probe readiness requires loaded history and ready input",
+          client_control._probe_ready({
+              "hasComposer": True, "paneReady": True,
+              "inputDisabled": False, "historyReady": True,
+          }) is True
+          and client_control._probe_ready({
+              "hasComposer": True, "paneReady": True,
+              "inputDisabled": False, "historyReady": False,
+          }) is False
+          and client_control._probe_ready({
+              "hasComposer": True, "paneReady": False,
+              "inputDisabled": False, "historyReady": True,
+          }) is False
+          and client_control._probe_ready({
+              "hasComposer": True, "paneReady": True,
+              "inputDisabled": True, "historyReady": True,
+          }) is False)
+    check("target matching requires the composer's own conversation id",
+          client_control._matches_target(
+              {"conversationId": "sess-1", "rootId": "sess-1",
+               "conversationIds": ["sess-1"]}, "sess-1") is True
+          and client_control._matches_target(
+              {"conversationId": "other", "rootId": "sess-1",
+               "conversationIds": ["sess-1", "other"]}, "sess-1") is False)
+
+    from types import SimpleNamespace
+    import gui_app.utils.cdp as cdp_mod
+
+    class FakeClock:
+        def __init__(self):
+            self.now = 1000.0
+
+        def time(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += max(0.0, float(seconds))
+
+    def run_fake_continue(probe_sequence, conversation_id="sess-1", timeout=30.0):
+        clock = FakeClock()
+        events = []
+        prompt = "Continue the interrupted task."
+        state = {"probe_calls": 0, "text": "", "sent": None}
+
+        class FakeSession:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def call(self, method, params=None, timeout=None):
+                if (method == "Input.dispatchKeyEvent" and params
+                        and params.get("type") == "keyUp" and state["text"]):
+                    state["sent"] = state["text"]
+                    state["text"] = ""
+                    events.append(("sent", state["probe_calls"]))
+                return {}
+
+            def evaluate(self, script, timeout=None):
+                if script is client_control._PROBE_JS:
+                    idx = min(state["probe_calls"], len(probe_sequence) - 1)
+                    state["probe_calls"] += 1
+                    ready = bool(probe_sequence[idx])
+                    events.append(("probe", ready))
+                    return {
+                        "hasComposer": True,
+                        "composerText": state["text"],
+                        "conversationId": conversation_id,
+                        "rootId": conversation_id,
+                        "conversationIds": [conversation_id],
+                        "paneReady": ready,
+                        "inputDisabled": not ready,
+                        "historyHydrating": "false" if ready else "true",
+                        "historyBusy": "false" if ready else "true",
+                        "historyReveal": "revealed" if ready else "hydrating",
+                        "historyReady": ready,
+                        "documentTextLength": 120 if ready else 0,
+                        "readyForInput": ready,
+                        "streaming": False,
+                    }
+                if "__taskDeeplinkPrefillIntent$" in script:
+                    events.append(("prefill", state["probe_calls"]))
+                    state["text"] = prompt
+                    return "channel"
+                if "insertText" in script:
+                    state["text"] = prompt
+                    return prompt
+                if "createRange" in script:
+                    return "focused"
+                if "dispatchEvent(event)" in script:
+                    return "enter"
+                if "match.click()" in script:
+                    return "clicked"
+                return ""
+
+            def close(self):
+                pass
+
+        fake_page = {"webSocketDebuggerUrl": "ws://fake"}
+        with mock.patch.object(client_control, "time",
+                               SimpleNamespace(time=clock.time, sleep=clock.sleep)), \
+                mock.patch.object(client_control, "open_conversation",
+                                  return_value=(True, "mocked")), \
+                mock.patch.object(cdp_mod, "wait_for_page", return_value=fake_page), \
+                mock.patch.object(cdp_mod, "CDPSession", FakeSession):
+            result = client_control.send_continue_prompt(
+                prompt, session_id="sess-1", port=1, timeout=timeout
+            )
+        return result, events, state, prompt
+
+    (ok, detail), events, state, prompt = run_fake_continue([False] * 8 + [True])
+    prefill_idx = next((i for i, e in enumerate(events) if e[0] == "prefill"), None)
+    check("auto-continue waits for hydration before filling the composer",
+          ok is True and state["sent"] == prompt
+          and prefill_idx is not None
+          and any(e[0] == "probe" and e[1] for e in events[:prefill_idx]),
+          f"{ok} {detail} {events[:14]}")
+    first_ready_idx = next(
+        (i for i, e in enumerate(events) if e[0] == "probe" and e[1]), len(events)
+    )
+    check("no composer changes happen during the loading phase",
+          first_ready_idx > 0
+          and all(e[0] == "probe" and e[1] is False
+                  for e in events[:first_ready_idx])
+          and (prefill_idx or 0) > first_ready_idx,
+          f"ready={first_ready_idx} prefill={prefill_idx} {events[:14]}")
+
+    (ok, detail), events, state, _prompt = run_fake_continue([False] * 1000, timeout=10.0)
+    check("auto-continue refuses to send when loading never finishes",
+          ok is False and "did not finish loading" in detail
+          and not any(e[0] in ("prefill", "sent") for e in events),
+          f"{ok} {detail}")
+
+    (ok, detail), events, state, _prompt = run_fake_continue(
+        [True], conversation_id="other-chat", timeout=10.0
+    )
+    check("auto-continue never sends into a different conversation",
+          ok is False and "did not open" in detail
+          and not any(e[0] in ("prefill", "sent") for e in events),
+          f"{ok} {detail}")
+
     expected_link = client_control.chat_deep_link("sess-1", "intl")
     args, env, cont = ar.build_launch_plan(default, "sess-1", "sess-1", True)
     check("launch plan reopens the conversation",

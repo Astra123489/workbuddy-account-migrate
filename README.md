@@ -721,7 +721,11 @@ After the restart the client is started with the edition's chat deep link
 for the domestic one; the scheme is picked from the installed protocol handler
 because the wrong scheme is silently ignored). The router then waits until the
 window reports that exact conversation is open, so it never sends into a
-different chat. With **Auto-continue task** enabled the client is also started
+different chat. It also waits for the composer's ready marker and for the chat
+history to finish loading (the message list is no longer busy or hydrating and
+its content is revealed, held stable for a short settle window) before typing
+and submitting, because the client rejects messages sent to a conversation that
+is still loading. With **Auto-continue task** enabled the client is also started
 with a local debugging port (`WORKBUDDY_REMOTE_DEBUGGING_PORT`); the router
 writes the continue message through the app's own prefill channel and submits
 it with a real Enter key press through the DevTools protocol (send-button

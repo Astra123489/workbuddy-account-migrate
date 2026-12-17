@@ -139,6 +139,10 @@ _JS_HELPERS = r"""
     pool.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
     return pool[0];
   };
+  const findShell = (composer) => {
+    if (!composer) return null;
+    return composer.closest('.conversation-shell, .conversation-page-chrome');
+  };
   const composerText = (editor) => {
     if (!editor) return '';
     let out = '';
@@ -160,23 +164,56 @@ _PROBE_JS = (
     + r"""
   const composer = findComposer();
   const holder = composer ? composer.closest('[data-conversation-input-id]') : null;
-  const root = composer ? composer.closest('[data-root-id]') : null;
+  const holderId = holder ? (holder.getAttribute('data-conversation-input-id') || '') : '';
+  const shell = findShell(composer);
+  const scope = shell || document;
+  const docs = Array.from(scope.querySelectorAll('.cr-document[data-root-id]'));
+  const doc = docs.find((el) => (el.getAttribute('data-root-id') || '') === holderId)
+    || docs.find(visible)
+    || (composer ? composer.closest('[data-root-id]') : null);
+  const rootId = doc ? (doc.getAttribute('data-root-id') || '') : '';
+  const viewport = (doc && doc.closest('.cr-message-list-viewport'))
+    || scope.querySelector('.cr-message-list-viewport')
+    || null;
+  const content = viewport ? viewport.querySelector('.cr-message-list__content') : null;
+  const hydrating = viewport ? viewport.getAttribute('data-hydrating') : null;
+  const busy = viewport ? viewport.getAttribute('aria-busy') : null;
+  const reveal = content ? content.getAttribute('data-cr-reveal') : null;
+  const isRealChat = !!holderId && !holderId.startsWith('__');
+  const historyReady = !viewport
+    ? !isRealChat
+    : (hydrating === 'false' && busy === 'false' &&
+       (!content || reveal === 'revealed'));
+  const paneReady = !!(holder && holder.hasAttribute('data-pane-input-ready'));
+  const inputDisabled = !composer ||
+    composer.getAttribute('aria-disabled') === 'true' ||
+    composer.getAttribute('contenteditable') === 'false' ||
+    composer.hasAttribute('disabled');
   const inputs = Array.from(document.querySelectorAll('[data-conversation-input-id]'));
   const ids = inputs
     .filter(visible)
     .map((el) => el.getAttribute('data-conversation-input-id') || '')
     .filter(Boolean);
+  const streaming = !!Array.from(document.querySelectorAll('button'))
+    .find((b) => visible(b) && /stop|cancel/i.test(
+      (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')));
   return {
     href: location.href,
     title: document.title,
     hasComposer: !!composer,
     composerText: composerText(composer),
-    conversationId: holder ? (holder.getAttribute('data-conversation-input-id') || '') : '',
-    rootId: root ? (root.getAttribute('data-root-id') || '') : '',
+    conversationId: holderId,
+    rootId: rootId,
     conversationIds: ids,
-    streaming: !!Array.from(document.querySelectorAll('button'))
-      .find((b) => visible(b) && /stop|cancel/i.test(
-        (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || ''))),
+    paneReady: paneReady,
+    inputDisabled: inputDisabled,
+    historyHydrating: hydrating,
+    historyBusy: busy,
+    historyReveal: reveal,
+    historyReady: historyReady,
+    documentTextLength: doc ? ((doc.innerText || '').trim().length) : 0,
+    readyForInput: !!(composer && paneReady && !inputDisabled && historyReady && !streaming),
+    streaming: streaming,
   };
 })()
 """
@@ -243,16 +280,15 @@ _SEND_JS = (
 """
 )
 
-_CLICK_SEND_JS = r"""
-(() => {
-  const visible = (el) => {
-    const rect = el.getBoundingClientRect();
-    const style = window.getComputedStyle(el);
-    return rect.width > 4 && rect.height > 4 &&
-      style.visibility !== 'hidden' && style.display !== 'none';
-  };
-  const holder = document.querySelector('[data-testid="conversation-input"]');
-  const scope = holder && visible(holder) ? holder : document;
+_CLICK_SEND_JS = (
+    "(() => {\n"
+    + _JS_HELPERS
+    + r"""
+  const composer = findComposer();
+  const holder = composer
+    ? composer.closest('[data-conversation-input-id]')
+    : null;
+  const scope = holder || document;
   const buttons = Array.from(scope.querySelectorAll('button'))
     .filter((b) => visible(b) && !b.disabled);
   const score = (b) => {
@@ -270,6 +306,7 @@ _CLICK_SEND_JS = r"""
   return 'clicked';
 })()
 """
+)
 
 
 def _log(log: Optional[Callable[[str], None]], message: str) -> None:
@@ -327,6 +364,67 @@ def _press_enter(session: cdp.CDPSession) -> None:
     session.call("Input.dispatchKeyEvent", {"type": "keyUp", **common})
 
 
+# How long the conversation DOM must stay in its loaded/ready state before
+# we type into it.  History frames arrive asynchronously right after the
+# reveal, so a short settle window avoids sending into a half-filled chat.
+READY_SETTLE_SEC = 0.8
+
+
+def _matches_target(probe: Dict[str, Any], session_id: str) -> bool:
+    """True when the visible composer belongs to ``session_id``."""
+    if not session_id:
+        return True
+    current = str(probe.get("conversationId") or "")
+    root_id = str(probe.get("rootId") or "")
+    if current != session_id:
+        return False
+    return not root_id or root_id == session_id
+
+
+def _probe_ready(probe: Dict[str, Any]) -> bool:
+    """True when the conversation input and its history have finished loading."""
+    if not probe or not probe.get("hasComposer"):
+        return False
+    if not probe.get("paneReady"):
+        return False
+    if probe.get("inputDisabled"):
+        return False
+    if not probe.get("historyReady"):
+        return False
+    return True
+
+
+def _await_ready(
+    session: "cdp.CDPSession",
+    session_id: str,
+    timeout: float = 30.0,
+) -> Tuple[bool, Dict[str, Any]]:
+    """Wait until the target conversation is loaded and stable for a moment."""
+    deadline = time.time() + max(1.0, timeout)
+    ready_since: Optional[float] = None
+    signature: Optional[Tuple[Any, ...]] = None
+    probe: Dict[str, Any] = {}
+    while time.time() < deadline:
+        probe = session.evaluate(_PROBE_JS) or {}
+        if _matches_target(probe, session_id) and _probe_ready(probe):
+            current_sig = (
+                probe.get("conversationId"),
+                probe.get("rootId"),
+                probe.get("documentTextLength"),
+            )
+            now = time.time()
+            if current_sig != signature:
+                signature = current_sig
+                ready_since = now
+            elif ready_since is not None and now - ready_since >= READY_SETTLE_SEC:
+                return True, probe
+        else:
+            signature = None
+            ready_since = None
+        time.sleep(0.35)
+    return False, probe
+
+
 def send_continue_prompt(
     prompt: str,
     session_id: str = "",
@@ -339,8 +437,11 @@ def send_continue_prompt(
 
     The target conversation is verified through the DOM
     (``[data-conversation-input-id]``) before anything is sent, so the message
-    can never land in a different chat.  Returns ``(sent, detail)``.  The
-    function never touches a composer that already contains a user draft.
+    can never land in a different chat.  The composer is only filled after the
+    conversation history has finished hydrating and the send-ready marker is
+    present; sending into a chat that is still loading is rejected by the
+    client.  Returns ``(sent, detail)``.  The function never touches a composer
+    that already contains a user draft.
     """
     prompt = (prompt or "").strip()
     if not prompt:
@@ -358,6 +459,10 @@ def send_continue_prompt(
         last_link_at = 0.0
         link_attempts = 0
         probe_failures = 0
+        matched_target = False
+        load_logged = False
+        ready_signature: Optional[Tuple[Any, ...]] = None
+        ready_since: Optional[float] = None
         while time.time() < deadline:
             try:
                 probe = session.evaluate(_PROBE_JS) or {}
@@ -381,28 +486,56 @@ def send_continue_prompt(
                 time.sleep(0.5)
                 continue
             if not probe.get("hasComposer"):
+                ready_signature = None
+                ready_since = None
+                time.sleep(0.35)
+                continue
+            if not _matches_target(probe, session_id):
+                matched_target = False
+                ready_signature = None
+                ready_since = None
+                load_logged = False
+                # The deep link sent at launch should have opened the chat; if
+                # the window is still showing another conversation, send it again.
+                if session_id and time.time() - last_link_at >= 8.0 and link_attempts < 5:
+                    link_attempts += 1
+                    last_link_at = time.time()
+                    if link_attempts == 1:
+                        _log(log, "Switched conversation is not open yet; sending the deep link.")
+                    else:
+                        _log(log, f"Deep link retry {link_attempts}.")
+                    open_conversation(session_id, port, log, edition)
                 time.sleep(0.5)
                 continue
-            if not session_id:
+            matched_target = True
+            if not _probe_ready(probe):
+                ready_signature = None
+                ready_since = None
+                if not load_logged:
+                    _log(log, "Waiting for the reopened conversation to finish loading...")
+                    load_logged = True
+                time.sleep(0.35)
+                continue
+            # The target chat is open and reports ready; require the state to
+            # stay stable briefly so trailing history frames settle too.
+            current_sig = (
+                probe.get("conversationId"),
+                probe.get("rootId"),
+                probe.get("documentTextLength"),
+            )
+            now = time.time()
+            if current_sig != ready_signature:
+                ready_signature = current_sig
+                ready_since = now
+            elif ready_since is not None and now - ready_since >= READY_SETTLE_SEC:
                 break
-            open_ids = set(probe.get("conversationIds") or [])
-            open_ids.discard("")
-            current = str(probe.get("conversationId") or "")
-            root_id = str(probe.get("rootId") or "")
-            if current == session_id or root_id == session_id or session_id in open_ids:
-                break
-            # The deep link sent at launch should have opened the chat; if the
-            # window is still showing another conversation, send it again.
-            if time.time() - last_link_at >= 8.0 and link_attempts < 5:
-                link_attempts += 1
-                last_link_at = time.time()
-                if link_attempts == 1:
-                    _log(log, "Switched conversation is not open yet; sending the deep link.")
-                else:
-                    _log(log, f"Deep link retry {link_attempts}.")
-                open_conversation(session_id, port, log, edition)
-            time.sleep(0.5)
+            time.sleep(0.35)
         else:
+            if matched_target:
+                return (
+                    False,
+                    "The switched conversation did not finish loading; not sending yet.",
+                )
             return (
                 False,
                 "The switched conversation did not open; not sending into another chat.",
@@ -416,6 +549,12 @@ def send_continue_prompt(
                 if not probe.get("streaming"):
                     break
                 time.sleep(1.0)
+            ready, probe = _await_ready(session, session_id, timeout=30.0)
+            if not ready:
+                return (
+                    False,
+                    "The switched conversation is still loading; not sending yet.",
+                )
 
         existing = str(probe.get("composerText") or "").strip()
         if existing and _first_line(prompt, 20) not in existing:
@@ -439,6 +578,21 @@ def send_continue_prompt(
         if _first_line(prompt, 20) not in filled:
             return False, "Could not place the continue prompt in the composer."
 
+        # The composer may have been re-rendered while filling; make sure the
+        # chat is still loaded, still the right one, and still has the prompt.
+        ready, probe = _await_ready(session, session_id, timeout=30.0)
+        if not ready:
+            return False, "The conversation is still loading; not sending yet."
+        if _first_line(prompt, 20) not in str(probe.get("composerText") or ""):
+            if str(probe.get("composerText") or "").strip():
+                return False, "The composer changed while loading; leaving it untouched."
+            filled = str(session.evaluate(_INSERT_JS % encoded) or "")
+            if _first_line(prompt, 20) not in filled:
+                return False, "Could not place the continue prompt in the composer."
+            ready, probe = _await_ready(session, session_id, timeout=30.0)
+            if not ready:
+                return False, "The conversation is still loading; not sending yet."
+
         # Send with a trusted key event first, then fall back to a synthetic
         # Enter and finally the send button.
         session.evaluate(_FOCUS_JS)
@@ -448,6 +602,11 @@ def send_continue_prompt(
             probe = session.evaluate(_PROBE_JS) or {}
             if not str(probe.get("composerText") or "").strip():
                 return True, "Continue prompt sent."
+        ready, probe = _await_ready(session, session_id, timeout=30.0)
+        if not ready:
+            return False, "The conversation is still loading; not sending yet."
+        if not str(probe.get("composerText") or "").strip():
+            return True, "Continue prompt sent."
         _log(log, "Enter did not submit; trying the send button.")
         session.evaluate(_SEND_JS)
         for _ in range(12):
@@ -455,6 +614,11 @@ def send_continue_prompt(
             probe = session.evaluate(_PROBE_JS) or {}
             if not str(probe.get("composerText") or "").strip():
                 return True, "Continue prompt sent."
+        ready, probe = _await_ready(session, session_id, timeout=30.0)
+        if not ready:
+            return False, "The conversation is still loading; not sending yet."
+        if not str(probe.get("composerText") or "").strip():
+            return True, "Continue prompt sent."
         clicked = session.evaluate(_CLICK_SEND_JS)
         if clicked == "clicked":
             for _ in range(24):
