@@ -22,10 +22,13 @@ client's own log (``logs/<date>/*.log``: ``"error_category": "quota"`` with a
 the reset instant and is matched against the account's
 ``storage/user-<uid>-*/scoped/*/model-rate-limit-cap`` file.
 
-The monitor reacts to those records as soon as they are written: the log tail
-is polled once per second and a new matching record triggers an immediate
-check.  The configured interval is only a safety net for changes that do not
-produce a new log line (for example a cap file rewritten after a restart).
+The monitor reacts to those records as soon as they are written: the log
+files are polled every 100 ms with an incremental parser (only new bytes are
+read) and a new matching record triggers an immediate check.  The configured
+interval is only a safety net for changes that do not produce a new log line
+(for example a cap file rewritten after a restart).  Evidence that arrives
+while a check is already running is kept for the next tick instead of being
+swallowed.
 
 The cap file on its own is *not* used as evidence: the client also rewrites it
 from the conversation state when a conversation is opened, so a freshly
@@ -86,11 +89,15 @@ FREE_MODEL_CHOICES: Dict[str, str] = dict(Bridge.TRACKED_FREE_MODELS)
 
 # A switch is useful, not free: it restarts the client and interrupts the
 # current AI turn.  The interval below is only a fallback; real 429 errors are
-# picked up within about a second by the log watcher.
+# picked up within ~0.1 s by the log watcher.
 DEFAULT_POLL_SEC = 60
 DEFAULT_COOLDOWN_SEC = 300
 DEFAULT_MAX_SWITCHES_PER_DAY = 20
-WATCH_TICK_SEC = 1.0
+# The watcher polls this often.  Event detection must beat the client's
+# leftover-prompt queue: after a terminal 429 the renderer dispatches the next
+# queued prompt about 10 ms after its own error handling, so the monitor has
+# only a few hundred milliseconds to notice the 429 and close the client.
+WATCH_TICK_SEC = 0.1
 CONTINUE_WINDOW_MIN = 20
 
 
@@ -629,8 +636,14 @@ class AccountRouter:
         self._last_activation_ms = activation_ms
 
         result: List[Dict[str, Any]] = []
+        model_events = {self.config.model: events}
         for uid, info in saved.items():
-            quota = Bridge.get_account_quota(uid, self.config.edition, self.config.custom_dir or None)
+            quota = Bridge.get_account_quota(
+                uid,
+                self.config.edition,
+                self.config.custom_dir or None,
+                model_events=model_events,
+            )
             if uid == current_uid:
                 self._apply_live_quota_error(quota, events, now_ms, activation_ms)
             result.append({
@@ -1074,11 +1087,24 @@ class AccountRouter:
                     self.log("New quota evidence detected; checking now.")
                 first = False
                 last_run = now
+                decision: Dict[str, Any] = {}
                 try:
-                    self.run_once()
+                    decision = self.run_once() or {}
                 except Exception as e:  # noqa: BLE001 - keep the monitor alive
                     self.log(f"Router error: {e!r}")
-                if self.config.instant_trigger:
+                # Do not absorb evidence that arrived while run_once was
+                # running.  Refreshing the fingerprint unconditionally after
+                # every check silently swallowed a fresh 429 (the check had
+                # started just before it was logged), so the queued follow-up
+                # prompts burned through their own 429s before the router
+                # reacted.  Only a real switch changes the state on purpose,
+                # and its own side effects must not re-trigger the monitor.
+                if (
+                    self.config.instant_trigger
+                    and decision.get("action") == "switch"
+                    and decision.get("switch_ok", True)
+                    and not self.config.dry_run
+                ):
                     try:
                         last_key = self.watch_key()
                     except Exception:

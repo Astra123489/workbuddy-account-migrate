@@ -586,3 +586,227 @@ def router_tests(check, root):
         check("回滚把独占 Group 归还给原账号", owner == src_uid, owner)
     finally:
         shutil.rmtree(str(tmp), ignore_errors=True)
+
+    # --- 7) fast detection: ms timestamps, same-second events, rewrites ---
+    tmp2 = Path(tempfile.mkdtemp(prefix="wb-router-fast-"))
+    try:
+        from gui_app.utils import process_helper as ph
+
+        fast_log_dir = tmp2 / "logs" / datetime.now().strftime("%Y-%m-%d")
+        fast_log_dir.mkdir(parents=True)
+        stamp_fmt = "%m/%d/%Y, %I:%M:%S %p"
+        base_sec = int(time.time()) - 120
+
+        def qline(stamp, ms, conv):
+            return (
+                '[%s.%03d] [Error] [pid=1] {"model":"deepseek-v4.1-flash",'
+                '"error_category":"quota","http_status_code":429,'
+                '"conversation_id":"%s"}\n' % (stamp, ms, conv)
+            )
+
+        def events_for(suffix):
+            return [
+                e for e in Bridge.get_quota_events("deepseek-v4.1-flash", custom_dir=str(tmp2))
+                if e["file"].endswith(suffix)
+            ]
+
+        base_stamp = datetime.fromtimestamp(base_sec).strftime(stamp_fmt)
+        same = fast_log_dir / "workspace__same_second.log"
+        same.write_text(
+            qline(base_stamp, 100, "conv-a") + qline(base_stamp, 450, "conv-b"),
+            encoding="utf-8",
+        )
+        same_events = events_for("workspace__same_second.log")
+        check("same-second 429s from different chats are kept apart",
+              [e["conversation_id"] for e in same_events] == ["conv-a", "conv-b"]
+              and int(same_events[0]["ts_ms"] % 1000) == 100
+              and int(same_events[1]["ts_ms"] % 1000) == 450,
+              str(same_events))
+        check("millisecond timestamps are parsed",
+              abs(same_events[0]["ts_ms"] - (base_sec * 1000 + 100)) < 1,
+              str(same_events[0]["ts_ms"]) if same_events else "none")
+
+        # In-place rewrite with the exact same byte length (old code missed it
+        # when the mtime-only guess was removed; fingerprints catch it).
+        rew = fast_log_dir / "workspace__rewrite.log"
+        rew.write_text(qline(base_stamp, 700, "conv-old"), encoding="utf-8")
+        e1 = events_for("workspace__rewrite.log")
+        rew.write_text(qline(base_stamp, 700, "conv-new"), encoding="utf-8")
+        st_rew = rew.stat()
+        os.utime(rew, ns=(st_rew.st_atime_ns, st_rew.st_mtime_ns + 5_000_000))
+        e2 = events_for("workspace__rewrite.log")
+        check("in-place rewrite of a log is re-parsed",
+              [e["conversation_id"] for e in e1] == ["conv-old"]
+              and [e["conversation_id"] for e in e2] == ["conv-new"],
+              f"{[e['conversation_id'] for e in e1]} -> {[e['conversation_id'] for e in e2]}")
+
+        # A growing log that was read ahead must not duplicate or reset.
+        grow = fast_log_dir / "workspace__grow.log"
+        grow.write_text(qline(base_stamp, 800, "conv-g1"), encoding="utf-8")
+        g1 = events_for("workspace__grow.log")
+        with open(grow, "a", encoding="utf-8") as fh:
+            fh.write(qline(base_stamp, 850, "conv-g2"))
+        g2 = events_for("workspace__grow.log")
+        check("appending a new 429 to a cached log picks it up",
+              [e["conversation_id"] for e in g1] == ["conv-g1"]
+              and [e["conversation_id"] for e in g2] == ["conv-g1", "conv-g2"],
+              str([e["conversation_id"] for e in g2]))
+
+        # Rotation by replacement: the new file is larger than the old one.
+        rot = fast_log_dir / "workspace__rotated.log"
+        rot.write_text(qline(base_stamp, 900, "conv-r1"), encoding="utf-8")
+        r1 = events_for("workspace__rotated.log")
+        rot_new = fast_log_dir / "workspace__rotated.new"
+        rot_new.write_text(
+            "[pad] " + "x" * 400 + "\n" + qline(base_stamp, 950, "conv-r2"),
+            encoding="utf-8",
+        )
+        os.replace(rot_new, rot)
+        r2 = events_for("workspace__rotated.log")
+        check("replaced log file is re-parsed by identity",
+              [e["conversation_id"] for e in r1] == ["conv-r1"]
+              and [e["conversation_id"] for e in r2] == ["conv-r2"],
+              f"{[e['conversation_id'] for e in r1]} -> {[e['conversation_id'] for e in r2]}")
+
+        # --- 8) monitor loop: evidence during a check is not swallowed ---
+        cfg_loop = ar.RouterConfig(
+            model="deepseek-v4.1-flash", custom_dir=str(tmp2), instant_trigger=True
+        )
+        loop_router = ar.AccountRouter(cfg_loop)
+        loop_router.log = lambda message: None  # type: ignore[assignment]
+        state = {"key": ("k0",), "runs": [], "polls": 0}
+
+        def fake_watch():
+            state["polls"] += 1
+            if state["polls"] > 25:
+                loop_router._stop_event.set()
+            return state["key"]
+
+        def fake_run_stay():
+            n = len(state["runs"]) + 1
+            state["runs"].append(state["key"])
+            if n == 1:
+                state["key"] = ("k1",)  # new 429 logged while checking
+            elif n == 2:
+                state["key"] = ("k2",)  # queued follow-up 429 while checking
+            return {"action": "stay"}
+
+        loop_router.watch_key = fake_watch  # type: ignore[assignment]
+        loop_router.run_once = fake_run_stay  # type: ignore[assignment]
+        with mock.patch.object(ar, "WATCH_TICK_SEC", 0.0005):
+            loop_router._loop()
+        check("evidence arriving during a check is not swallowed",
+              state["runs"] == [("k0",), ("k1",), ("k2",)],
+              str(state["runs"]))
+
+        state2 = {"key": ("s0",), "runs": [], "polls": 0}
+        switch_router = ar.AccountRouter(cfg_loop)
+        switch_router.log = lambda message: None  # type: ignore[assignment]
+
+        def fake_watch2():
+            state2["polls"] += 1
+            if state2["polls"] > 25:
+                switch_router._stop_event.set()
+            return state2["key"]
+
+        def fake_run_switch():
+            state2["runs"].append(state2["key"])
+            state2["key"] = ("s-after-switch",)  # the switch's own side effect
+            return {"action": "switch", "switch_ok": True}
+
+        switch_router.watch_key = fake_watch2  # type: ignore[assignment]
+        switch_router.run_once = fake_run_switch  # type: ignore[assignment]
+        with mock.patch.object(ar, "WATCH_TICK_SEC", 0.0005):
+            switch_router._loop()
+        check("a completed switch refreshes the watcher fingerprint",
+              state2["runs"] == [("s0",)], str(state2["runs"]))
+
+        # --- 9) Win32 process termination (unit + isolated dummy PID) ---
+        if __import__("platform").system() == "Windows":
+            import subprocess as _subprocess
+
+            fake_procs = [
+                {"name": "WorkBuddyAI-app.exe", "pid": "111"},
+                {"name": "WorkBuddyAI-app.exe", "pid": "222"},
+            ]
+            calls = {"win": None, "sub": []}
+
+            def fake_win_ok(pids):
+                calls["win"] = list(pids)
+                return []
+
+            def fake_sub_ok(args, **kwargs):
+                calls["sub"].append(list(args))
+                return SimpleNamespace(returncode=0)
+
+            with mock.patch.object(ph, "find_running_workbuddy_processes",
+                                   return_value=(fake_procs, True)), \
+                    mock.patch.object(ph, "_win_terminate_pids", side_effect=fake_win_ok), \
+                    mock.patch.object(ph, "subprocess", SimpleNamespace(run=fake_sub_ok)), \
+                    mock.patch.object(ph.platform, "system", return_value="Windows"):
+                killed_fast, msg_fast = ph.kill_workbuddy_processes()
+            check("Win32 termination is tried before taskkill",
+                  killed_fast == 2 and calls["win"] == [111, 222] and calls["sub"] == []
+                  and "Successfully terminated 2" in msg_fast,
+                  f"{killed_fast} {msg_fast} {calls}")
+
+            calls2 = {"win": None, "sub": []}
+
+            def fake_win_partial(pids):
+                calls2["win"] = list(pids)
+                return [222]
+
+            def fake_sub_ok2(args, **kwargs):
+                calls2["sub"].append(list(args))
+                return SimpleNamespace(returncode=0)
+
+            with mock.patch.object(ph, "find_running_workbuddy_processes",
+                                   return_value=(fake_procs, True)), \
+                    mock.patch.object(ph, "_win_terminate_pids", side_effect=fake_win_partial), \
+                    mock.patch.object(ph, "subprocess", SimpleNamespace(run=fake_sub_ok2)), \
+                    mock.patch.object(ph.platform, "system", return_value="Windows"):
+                killed_fb, msg_fb = ph.kill_workbuddy_processes()
+            check("failed Win32 PID falls back to taskkill /F /T",
+                  killed_fb == 2 and len(calls2["sub"]) == 1
+                  and calls2["sub"][0][:3] == ["taskkill", "/F", "/T"]
+                  and "222" in calls2["sub"][0],
+                  f"{killed_fb} {msg_fb} {calls2}")
+
+            ping = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "ping.exe"
+            if ping.exists():
+                dummy_dir = tmp2 / "dummy"
+                dummy_dir.mkdir()
+                dummy_exe = dummy_dir / "workbuddy-dummy-probe.exe"
+                shutil.copy2(ping, dummy_exe)
+                proc = None
+                try:
+                    proc = _subprocess.Popen(
+                        [str(dummy_exe), "-n", "60", "127.0.0.1"],
+                        stdout=_subprocess.DEVNULL,
+                        stderr=_subprocess.DEVNULL,
+                        creationflags=getattr(_subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    deadline = time.time() + 3
+                    seen = []
+                    while time.time() < deadline:
+                        seen = [p for p in ph._win_process_snapshot() if p[1] == proc.pid]
+                        if seen:
+                            break
+                        time.sleep(0.02)
+                    check("process snapshot lists a matching probe process",
+                          any(name.lower() == "workbuddy-dummy-probe.exe"
+                              for name, _pid in seen),
+                          str(seen))
+                    failures = ph._win_terminate_pids([proc.pid])
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                    check("Win32 terminate_pids terminates only the requested PID",
+                          failures == [] and proc.poll() is not None,
+                          f"{failures} {proc.poll()}")
+                finally:
+                    if proc is not None and proc.poll() is None:
+                        proc.kill()
+    finally:
+        shutil.rmtree(str(tmp2), ignore_errors=True)

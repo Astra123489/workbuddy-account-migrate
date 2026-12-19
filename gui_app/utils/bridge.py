@@ -25,7 +25,9 @@ from typing import Dict, List, Optional, Any, Callable, Tuple
 # real 429 quota response from the model endpoint is trusted, and it is matched
 # against the cap file by both time and reset instant.
 # ---------------------------------------------------------------------------
-_QUOTA_LOG_TS_RE = re.compile(r"^\[(\d{1,2}/\d{1,2}/\d{4}, \d{1,2}:\d{2}:\d{2} [AP]M)")
+_QUOTA_LOG_TS_RE = re.compile(
+    r"^\[(\d{1,2}/\d{1,2}/\d{4}, \d{1,2}:\d{2}:\d{2}) ([AP]M)(?:\.(\d{1,3}))?"
+)
 _QUOTA_ISO_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?Z?")
 _QUOTA_429_RE = re.compile(r'"error_category"\s*:\s*"quota"')
 _QUOTA_MODEL_RE = re.compile(r'"model"\s*:\s*"([^"]+)"')
@@ -39,6 +41,16 @@ RESET_MATCH_WINDOW_MS = 60_000
 _QUOTA_FILE_CACHE: Dict[str, Dict[str, Any]] = {}
 # The GUI thread and the router monitor both read the cache.
 _QUOTA_CACHE_LOCK = threading.Lock()
+
+# Account labels are rediscovered from recent client logs; the monitor and the
+# GUI refresh timer call this often, so keep a short-lived per-profile cache.
+_LABELS_CACHE: Dict[str, Tuple[float, int, Dict[str, str]]] = {}
+_LABELS_CACHE_LOCK = threading.Lock()
+_LABELS_CACHE_TTL = 15.0
+_LABELS_TAIL_BYTES = 256 * 1024
+# Bytes of a log file's head/tail fingerprinted to tell an in-place rewrite
+# from a busy file that merely grew while it was being read.
+_LOG_FINGERPRINT_BYTES = 2048
 
 # Ensure scripts directory is in sys.path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -286,11 +298,20 @@ class Bridge:
         match = _QUOTA_LOG_TS_RE.match(line)
         if match:
             try:
-                return datetime.strptime(
-                    match.group(1), "%m/%d/%Y, %I:%M:%S %p"
-                ).timestamp() * 1000
+                base = datetime.strptime(
+                    f"{match.group(1)} {match.group(2)}", "%m/%d/%Y, %I:%M:%S %p"
+                ).timestamp()
             except ValueError:
                 return None
+            # Client log lines carry milliseconds *after* the AM/PM marker:
+            # ``[12/19/2026, 10:17:14 PM.019]``.
+            ms = 0
+            if match.group(3):
+                try:
+                    ms = int(match.group(3).ljust(3, "0")[:3])
+                except ValueError:
+                    ms = 0
+            return base * 1000 + ms
         match = _QUOTA_ISO_TS_RE.match(line)
         if match:
             try:
@@ -327,13 +348,21 @@ class Bridge:
     ) -> Tuple[List[Dict[str, Any]], List[Tuple[float, float]]]:
         """Parse one client log file into quota events and reset markers.
 
-        The scan is incremental: the byte offset already parsed is cached per
-        file, so a growing log is only re-read from where it stopped.  Reading
-        only the tail would silently miss errors in large logs (some are
-        multi-megabyte), which is why the whole file is consumed on first run.
+        The scan is incremental: the number of bytes already consumed is
+        cached per file, so a growing log is only read from where it stopped.
+        Reading only the tail would silently miss errors in large logs (some
+        are multi-megabyte), which is why the whole file is consumed on first
+        run.
+
+        The cache tracks the logical read position separately from the last
+        observed ``stat`` size.  A busy log can grow between ``stat`` and
+        ``read``; guessing "rewritten in place" from a size/mtime mismatch
+        then re-parsed the whole multi-megabyte file on the next tick, which
+        delayed noticing the 429 that mattered.  Rotation/replacement is
+        detected by the file identity (inode) or by truncation instead.
 
         Returns ``(events, markers)`` where an event is
-        ``{"ts_ms", "model_id", "file"}`` and a marker is
+        ``{"ts_ms", "model_id", "conversation_id", "file"}`` and a marker is
         ``(ts_ms, reset_ms)`` extracted from ``usage will reset at ...``.
         """
         key = str(path)
@@ -342,48 +371,93 @@ class Bridge:
             stat = path.stat()
             size = stat.st_size
             mtime_ns = stat.st_mtime_ns
+            ino = getattr(stat, "st_ino", 0) or 0
         except OSError:
             return [], []
 
-        if entry is not None and entry["size"] == size and entry["mtime_ns"] == mtime_ns:
+        if entry is not None and (
+            size < entry["pos"]
+            or (ino and entry.get("ino") and ino != entry["ino"])
+        ):
+            # Rotated, replaced or truncated: parse the new content from 0.
+            entry = None
+        elif (
+            entry is not None
+            and size == entry["pos"]
+            and size > 0
+            and mtime_ns != entry["mtime_ns"]
+        ):
+            # Same size but a new mtime: either the log grew while it was
+            # being read (already consumed; normal for busy logs) or it was
+            # rewritten in place.  Only a content change means a rewrite.
+            try:
+                with open(path, "rb") as fh:
+                    head_now = fh.read(min(size, _LOG_FINGERPRINT_BYTES))
+                    tail_start = max(0, size - _LOG_FINGERPRINT_BYTES)
+                    fh.seek(tail_start)
+                    tail_now = fh.read(size - tail_start)
+                changed = (
+                    head_now != entry.get("head", b"")
+                    or tail_now != entry.get("tail", b"")
+                )
+            except OSError:
+                changed = False
+            if changed:
+                entry = None
+
+        if (
+            entry is not None
+            and entry["pos"] >= size
+            and size == entry["stat_size"]
+            and mtime_ns == entry["mtime_ns"]
+        ):
             return entry["events"], entry["markers"]
 
-        # ``offset`` counts fully consumed bytes; ``pending`` holds the tail
-        # after the last newline (a line still being written).  No growth with a
-        # new mtime means the file was rewritten in place, which an offset-based
-        # cache cannot detect; re-parse from the start in that case.
-        old_size = entry["size"] if entry else 0
-        rewritten = (
-            entry is not None
-            and size == entry["offset"] + len(entry["pending"])
-            and entry["mtime_ns"] != mtime_ns
-        )
-        if entry is None or size < old_size or rewritten:
-            entry = {"offset": 0, "pending": b"", "events": [], "markers": [],
-                     "size": 0, "mtime_ns": mtime_ns}
+        if entry is None:
+            entry = {
+                "pos": 0,
+                "pending": b"",
+                "events": [],
+                "markers": [],
+                "stat_size": size,
+                "mtime_ns": mtime_ns,
+                "ino": ino,
+                "head": b"",
+                "tail": b"",
+            }
 
         try:
             with open(path, "rb") as fh:
-                fh.seek(entry["size"])
+                fh.seek(entry["pos"])
                 raw = fh.read()
         except OSError:
             return entry["events"], entry["markers"]
 
-        data = entry["pending"] + raw
-        if not data:
-            entry["size"], entry["mtime_ns"] = size, mtime_ns
-            _QUOTA_FILE_CACHE[key] = entry
+        entry["stat_size"], entry["mtime_ns"] = size, mtime_ns
+        entry["ino"] = ino or entry.get("ino") or 0
+        _QUOTA_FILE_CACHE[key] = entry
+        if not raw:
             return entry["events"], entry["markers"]
+        old_pos = entry["pos"]
+        entry["pos"] += len(raw)
+        if old_pos < _LOG_FINGERPRINT_BYTES:
+            entry["head"] = (entry.get("head", b"") + raw)[:_LOG_FINGERPRINT_BYTES]
+        entry["tail"] = (entry.get("tail", b"") + raw)[-_LOG_FINGERPRINT_BYTES:]
 
+        data = entry["pending"] + raw
         parts = data.split(b"\n")
         # ``parts[-1]`` is whatever follows the last newline: either b"" (the
         # file ends on a line boundary) or a line still being written.
-        entry["offset"] += len(data) - len(parts[-1])
         entry["pending"] = parts[-1]
 
         for chunk in parts[:-1]:
             line = chunk.decode("utf-8", errors="ignore")
-            if "429" in line and _QUOTA_429_RE.search(line):
+            if (
+                "429" in line
+                and '"error_category"' in line
+                and "quota" in line
+                and _QUOTA_429_RE.search(line)
+            ):
                 model_match = _QUOTA_MODEL_RE.search(line)
                 ts_ms = cls._quota_log_ts_ms(line)
                 if model_match and ts_ms is not None:
@@ -397,14 +471,14 @@ class Bridge:
                         "file": key,
                     })
                 continue
+            if "usage will reset at" not in line:
+                continue
             reset_ms = cls._quota_log_reset_ms(line)
             if reset_ms is not None:
                 ts_ms = cls._quota_log_ts_ms(line)
                 if ts_ms is not None:
                     entry["markers"].append((ts_ms, reset_ms))
 
-        entry["size"], entry["mtime_ns"] = size, mtime_ns
-        _QUOTA_FILE_CACHE[key] = entry
         return entry["events"], entry["markers"]
 
     @classmethod
@@ -468,8 +542,14 @@ class Bridge:
             if cls._free_model_key(raw_event["model_id"]) != model:
                 continue
             ts_ms = raw_event["ts_ms"]
-            # Log lines may be duplicated across files; keep one per second.
-            dedupe_key = (round(ts_ms / 1000), model)
+            # Log lines may be duplicated across files; keep one per event.
+            # Two different conversations can hit 429 within the same second,
+            # so the conversation id is part of the identity.
+            dedupe_key = (
+                round(ts_ms),
+                model,
+                raw_event.get("conversation_id") or "",
+            )
             if dedupe_key in seen:
                 continue
             seen.add(dedupe_key)
@@ -525,8 +605,19 @@ class Bridge:
         return best
 
     @classmethod
-    def get_account_quota(cls, uid: str, edition: str = "intl", custom_dir: Optional[str] = None) -> Dict[str, Any]:
-        """Inspect and parse free model daily quota and rate limit status for an account."""
+    def get_account_quota(
+        cls,
+        uid: str,
+        edition: str = "intl",
+        custom_dir: Optional[str] = None,
+        model_events: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    ) -> Dict[str, Any]:
+        """Inspect and parse free model daily quota and rate limit status for an account.
+
+        ``model_events`` may carry already-scanned ``get_quota_events`` results
+        keyed by canonical model id (the router evaluates many accounts at
+        once and must not rescan the logs for each of them).
+        """
         workbuddy_dir = cls.resolve_workbuddy_dir(edition, custom_dir)
         storage_dir = workbuddy_dir / "storage"
         now_ms = time.time() * 1000
@@ -534,13 +625,31 @@ class Bridge:
         # The renderer stores the cap under the scoped storage key
         # ``model-rate-limit-cap``; older builds may append ``.json``.
         cap_files: List[Path] = []
-        for pattern in (
-            f"user-{uid}-*/scoped/*/model-rate-limit-cap.json",
-            f"user-{uid}-*/scoped/*/model-rate-limit-cap",
-            f"user-{uid}-*/model-rate-limit-cap.json",
-            f"user-{uid}-*/model-rate-limit-cap",
-        ):
-            cap_files.extend(storage_dir.glob(pattern))
+        if storage_dir.is_dir():
+            cap_names = ("model-rate-limit-cap.json", "model-rate-limit-cap")
+            try:
+                user_dirs = [
+                    d for d in os.scandir(storage_dir)
+                    if d.is_dir() and d.name.startswith(f"user-{uid}-")
+                ]
+            except OSError:
+                user_dirs = []
+            for user_dir in user_dirs:
+                scoped_dir = Path(user_dir.path) / "scoped"
+                if scoped_dir.is_dir():
+                    try:
+                        scopes = [s for s in os.scandir(scoped_dir) if s.is_dir()]
+                    except OSError:
+                        scopes = []
+                    for scope in scopes:
+                        for name in cap_names:
+                            candidate = Path(scope.path) / name
+                            if candidate.is_file():
+                                cap_files.append(candidate)
+                for name in cap_names:
+                    candidate = Path(user_dir.path) / name
+                    if candidate.is_file():
+                        cap_files.append(candidate)
         cap_files = list(dict.fromkeys(cap_files))
 
         tracked_models: Dict[str, Dict[str, Any]] = {
@@ -601,7 +710,10 @@ class Bridge:
                         # when a real 429 was logged at the same moment.  Caps
                         # inherited from a handed-off conversation have no such
                         # event and must be ignored.
-                        events = cls.get_quota_events(canonical_key, edition, custom_dir)
+                        if model_events is not None and canonical_key in model_events:
+                            events = model_events[canonical_key]
+                        else:
+                            events = cls.get_quota_events(canonical_key, edition, custom_dir)
                         match = cls.match_cap_event(
                             events, cap_mtime_ms, reset_at if has_reset else None
                         )
@@ -794,15 +906,32 @@ class Bridge:
     @classmethod
     def get_account_labels(cls, edition: str = "intl", custom_dir: Optional[str] = None) -> Dict[str, str]:
         """Load and auto-discover account labels (Gmails / nicknames) for each user_id."""
+        labels_path = cls.LABELS_FILE
+        try:
+            labels_mtime = labels_path.stat().st_mtime_ns
+        except OSError:
+            labels_mtime = 0
+        workbuddy_dir = cls.resolve_workbuddy_dir(edition, custom_dir)
+        cache_key = str(workbuddy_dir)
+        now = time.monotonic()
+        with _LABELS_CACHE_LOCK:
+            cached = _LABELS_CACHE.get(cache_key)
+        if (
+            cached is not None
+            and cached[0] == labels_mtime
+            and (now - cached[1]) < _LABELS_CACHE_TTL
+        ):
+            return dict(cached[2])
+
         labels: Dict[str, str] = {}
-        if cls.LABELS_FILE.exists():
+        if labels_mtime:
             try:
-                with open(cls.LABELS_FILE, "r", encoding="utf-8") as f:
+                with open(labels_path, "r", encoding="utf-8") as f:
                     labels = json.load(f)
             except Exception:
                 labels = {}
+        original = dict(labels)
 
-        workbuddy_dir = cls.resolve_workbuddy_dir(edition, custom_dir)
         # 1. Check account-snapshot.json
         snap = workbuddy_dir / "storage" / "skeleton" / "account-snapshot.json"
         if snap.exists():
@@ -813,40 +942,81 @@ class Bridge:
             except Exception:
                 pass
 
-        # 2. Fast scan of targeted log files
+        # 2. Fast scan of the recent tail of targeted log files.  Scanning
+        # whole multi-megabyte logs on every status refresh made the router's
+        # hot path needlessly slow; the tail still carries the latest login.
         log_dir = workbuddy_dir / "logs"
-        if log_dir.exists():
+        if log_dir.is_dir():
             u_re = re.compile(r'\\?\"?userId\\?\"?\s*:\s*\\?\"?([0-9a-fA-F-]{36})\\?\"?')
             m_re = re.compile(r'\\?\"?user(?:name|Nickname)\\?\"?\s*:\s*\\?\"?([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)\\?\"?')
-            targets = (
-                list(log_dir.glob("main*.log")) +
-                list(log_dir.glob("*/*macrowheel*.log")) +
-                list(log_dir.glob("*/*unknown-workspace*.log")) +
-                list(log_dir.glob("*/*workbuddyMainThread*.log")) +
-                list(log_dir.glob("*/WorkBuddyAI*.log"))
-            )
+            targets: List[Path] = []
+            try:
+                root_entries = list(os.scandir(log_dir))
+            except OSError:
+                root_entries = []
+            for entry in root_entries:
+                low = entry.name.lower()
+                try:
+                    if entry.is_file():
+                        if low.startswith("main") and low.endswith(".log"):
+                            targets.append(Path(entry.path))
+                        continue
+                    if not entry.is_dir():
+                        continue
+                    try:
+                        children = list(os.scandir(entry.path))
+                    except OSError:
+                        children = []
+                    for child in children:
+                        clow = child.name.lower()
+                        try:
+                            if not child.is_file() or not clow.endswith(".log"):
+                                continue
+                        except OSError:
+                            continue
+                        if (
+                            "macrowheel" in clow
+                            or "unknown-workspace" in clow
+                            or "workbuddyMainThread".lower() in clow
+                            or clow.startswith("workbuddyai")
+                        ):
+                            targets.append(Path(child.path))
+                except OSError:
+                    continue
             for f in targets:
                 try:
-                    with open(f, "r", encoding="utf-8", errors="ignore") as fp:
-                        for line in fp:
-                            if "userId" in line and "@" in line:
-                                u = u_re.search(line)
-                                m = m_re.search(line)
-                                if u and m:
-                                    uid = u.group(1)
-                                    mail = m.group(1)
-                                    if uid not in labels:
-                                        labels[uid] = mail
+                    size = f.stat().st_size
+                    with open(f, "rb") as fp:
+                        if size > _LABELS_TAIL_BYTES:
+                            fp.seek(size - _LABELS_TAIL_BYTES)
+                        chunk = fp.read()
+                    text = chunk.decode("utf-8", errors="ignore")
                 except Exception:
-                    pass
+                    continue
+                for line in text.splitlines():
+                    if "userId" in line and "@" in line:
+                        u = u_re.search(line)
+                        m = m_re.search(line)
+                        if u and m:
+                            uid = u.group(1)
+                            mail = m.group(1)
+                            if uid not in labels:
+                                labels[uid] = mail
 
-        # Save merged cache
+        # Save merged cache only when it actually changed (keeps the cache
+        # valid and avoids touching the file on every status poll).
+        if labels != original:
+            try:
+                with open(labels_path, "w", encoding="utf-8") as f:
+                    json.dump(labels, f, indent=2, ensure_ascii=False)
+            except Exception:
+                pass
         try:
-            with open(cls.LABELS_FILE, "w", encoding="utf-8") as f:
-                json.dump(labels, f, indent=2, ensure_ascii=False)
-        except Exception:
+            labels_mtime = labels_path.stat().st_mtime_ns
+        except OSError:
             pass
-
+        with _LABELS_CACHE_LOCK:
+            _LABELS_CACHE[cache_key] = (labels_mtime, time.monotonic(), dict(labels))
         return labels
 
     @classmethod
@@ -865,6 +1035,8 @@ class Bridge:
                 json.dump(labels, f, indent=2, ensure_ascii=False)
         except Exception:
             pass
+        with _LABELS_CACHE_LOCK:
+            _LABELS_CACHE.clear()
 
     @staticmethod
     def get_home() -> Path:

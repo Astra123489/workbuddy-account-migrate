@@ -2,14 +2,110 @@
 Prevent database locking and WAL write-backs during migration.
 """
 
+import ctypes
 import os
 import platform
 import subprocess
 import csv
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 PROC_KEYWORDS = ("workbuddy", "codebuddy")
+
+_TH32CS_SNAPPROCESS = 0x00000002
+_PROCESS_TERMINATE = 0x0001
+_SYNCHRONIZE = 0x00100000
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+
+def _win_process_snapshot() -> List[Tuple[str, int]]:
+    """List ``(image_name, pid)`` with the Win32 Toolhelp snapshot.
+
+    Faster and lighter than spawning ``tasklist`` every time the GUI or the
+    account router needs the process list.
+    """
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    snap = kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == _INVALID_HANDLE_VALUE:
+        raise OSError("CreateToolhelp32Snapshot failed")
+    found: List[Tuple[str, int]] = []
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            found.append((entry.szExeFile, int(entry.th32ProcessID)))
+            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snap)
+    return found
+
+
+def _win_terminate_pids(pids: List[int], wait_total_sec: float = 1.5) -> List[int]:
+    """Force-terminate ``pids`` via TerminateProcess.
+
+    All processes are signalled first, then the handles are waited on within
+    one shared time budget so a slow exit cannot multiply the delay.  Returns
+    the PIDs that could not be opened or signalled (caller falls back to
+    ``taskkill`` for those).
+    """
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    failures: List[int] = []
+    handles: List[Tuple[int, int]] = []
+    for pid in pids:
+        handle = kernel32.OpenProcess(_PROCESS_TERMINATE | _SYNCHRONIZE, False, int(pid))
+        if not handle:
+            failures.append(pid)
+            continue
+        if not kernel32.TerminateProcess(handle, 1):
+            failures.append(pid)
+            kernel32.CloseHandle(handle)
+            continue
+        handles.append((pid, handle))
+
+    deadline = time.monotonic() + max(0.0, wait_total_sec)
+    for _pid, handle in handles:
+        remaining = max(0.0, deadline - time.monotonic())
+        kernel32.WaitForSingleObject(handle, int(remaining * 1000))
+        kernel32.CloseHandle(handle)
+    return failures
 
 
 def find_running_workbuddy_processes() -> Tuple[List[Dict[str, str]], bool]:
@@ -20,23 +116,31 @@ def find_running_workbuddy_processes() -> Tuple[List[Dict[str, str]], bool]:
     system = platform.system()
     try:
         if system == "Windows":
-            res = subprocess.run(
-                ["tasklist", "/FO", "CSV", "/NH"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-            )
-            for line in res.stdout.splitlines():
-                if not line.strip():
-                    continue
-                row = next(csv.reader([line]), [])
-                if row and len(row) >= 2:
-                    pname = row[0]
-                    pid = row[1]
-                    if any(k in pname.lower() for k in PROC_KEYWORDS):
-                        found.append({"name": pname, "pid": pid})
+            try:
+                for name, pid in _win_process_snapshot():
+                    if any(k in name.lower() for k in PROC_KEYWORDS):
+                        found.append({"name": name, "pid": str(pid)})
+                return found, True
+            except Exception:
+                # Fall back to tasklist on unusual Windows setups.
+                res = subprocess.run(
+                    ["tasklist", "/FO", "CSV", "/NH"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                )
+                for line in res.stdout.splitlines():
+                    if not line.strip():
+                        continue
+                    row = next(csv.reader([line]), [])
+                    if row and len(row) >= 2:
+                        pname = row[0]
+                        pid = row[1]
+                        if any(k in pname.lower() for k in PROC_KEYWORDS):
+                            found.append({"name": pname, "pid": pid})
+                return found, True
         else:
             res = subprocess.run(
                 ["ps", "-eo", "pid,comm,args"],
@@ -68,6 +172,12 @@ def is_workbuddy_running() -> bool:
 def kill_workbuddy_processes() -> Tuple[int, str]:
     """Terminate running WorkBuddy processes safely.
     Returns (number_killed, message)
+
+    On Windows the processes are force-terminated directly through the Win32
+    API.  The old per-process ``taskkill`` loop took ~1.2 s, which let the
+    client's in-memory prompt queue fire more requests that also hit 429
+    before the router could restart it.  ``taskkill /F /T`` remains the
+    fallback for any PID the API could not terminate.
     """
     procs, ok = find_running_workbuddy_processes()
     if not procs:
@@ -76,6 +186,44 @@ def kill_workbuddy_processes() -> Tuple[int, str]:
     system = platform.system()
     killed = 0
     errors = []
+
+    if system == "Windows":
+        pids = []
+        for p in procs:
+            try:
+                pids.append(int(p["pid"]))
+            except (TypeError, ValueError):
+                pass
+        if pids:
+            try:
+                failures = _win_terminate_pids(pids)
+            except Exception as e:  # noqa: BLE001 - fall through to taskkill
+                failures = list(pids)
+                errors.append(f"Win32 terminate failed: {e}")
+            killed = len(pids) - len(failures)
+            for pid in failures:
+                try:
+                    res = subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        capture_output=True,
+                        timeout=5,
+                        check=False,
+                    )
+                    if res.returncode == 0:
+                        killed += 1
+                    else:
+                        errors.append(f"PID {pid}: taskkill exited {res.returncode}")
+                except Exception as e:  # noqa: BLE001
+                    errors.append(f"PID {pid}: {e}")
+        if pids:
+            if killed or not errors:
+                msg = f"Successfully terminated {killed} WorkBuddy process(es)."
+                if errors:
+                    msg = (
+                        f"Terminated {killed} process(es), with some errors: "
+                        f"{'; '.join(errors)}"
+                    )
+                return killed, msg
 
     for p in procs:
         pid = p["pid"]

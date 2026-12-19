@@ -710,11 +710,14 @@ instant trigger, threshold, handoff / restart / reopen-chat / auto-continue /
 dry-run toggles, live quota table and log). The monitor remembers whether it
 was running and resumes automatically when the GUI is reopened.
 
-Detection is event-driven: the client log is tailed once per second and a new
-HTTP 429 quota record for the configured model triggers a check immediately.
-The fallback interval is only a safety net for state changes that do not write
-a new log line. Each record also carries the `conversation_id`, so the router
-hands over (and later reopens) the exact chat that hit the limit.
+Detection is event-driven: the client log is tailed every 100 ms with an
+incremental parser (only newly appended bytes are read) and a new HTTP 429
+quota record for the configured model triggers a check immediately; evidence
+that arrives while a check is already running is kept for the next tick
+instead of being swallowed. The fallback interval is only a safety net for
+state changes that do not write a new log line. Each record also carries the
+`conversation_id`, so the router hands over (and later reopens) the exact chat
+that hit the limit.
 
 After the restart the client is started with the edition's chat deep link
 (`workbuddy-ai://chat/<id>` for the international client, `workbuddy://chat/<id>`
@@ -748,6 +751,20 @@ cap (20).
 > A switch restarts WorkBuddy and interrupts the in-flight AI turn. The router
 > moves the conversation to the new account, reopens it and (optionally) sends a
 > continue message; it does not replay the interrupted answer itself.
+
+Queued prompts and the restart: WorkBuddy keeps queued follow-up messages in
+renderer memory, not in the database or the conversation transcript. After a
+terminal 429 the client immediately drains the rest of that queue as separate
+turns, each of which hits the same exhausted account and leaves another error
+bubble. The router reacts to the 429 in a fraction of a second (100 ms
+watcher, warm account cache) and force-closes the client through the Win32
+API instead of a slow per-process `taskkill` loop, so the next queued prompt
+is not dispatched. Any prompt that was already sent is aborted with the
+client; prompts that were still queued are not replayed after the switch —
+the reopened conversation is resumed by the auto-continue message, and the
+restarted client starts with a fresh, empty queue. Log files are tracked
+incrementally by byte position and file identity, so a busy multi-megabyte
+log is never re-parsed from the start while new 429 lines are arriving.
 
 ### Changelog
 
