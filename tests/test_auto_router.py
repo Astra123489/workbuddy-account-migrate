@@ -296,6 +296,9 @@ def router_tests(check, root):
         state = Bridge.get_account_quota(uid, "intl", str(tmp))["models"]["deepseek-v4.1-flash"]
         check("同一时刻的真实 429 才判为用尽", state["is_capped"] is True, str(state))
         check("429 提供重置时间", bool(state["reset_friendly"]), str(state))
+        check("matched 429 carries its event timestamp",
+              isinstance(state.get("evidence_ts_ms"), (int, float))
+              and state.get("evidence_ts_ms", 0) > 0, str(state))
 
         # 移交会话后客户端会把旧 cap 写给新账号；此时 429 已经很早，必须忽略。
         write_quota_log(-600)
@@ -384,11 +387,13 @@ def router_tests(check, root):
         # cap 与 429 的匹配规则
         events = [{"ts_ms": 1_000_000, "reset_at": 5_000_000}]
         check("时间接近且重置时间一致才算匹配",
-              Bridge.match_cap_event(events, 1_030_000, 5_000_000) is not None)
+              Bridge.match_cap_event(events, 1_008_000, 5_000_000) is not None)
         check("时间相隔太远的 429 不匹配",
-              Bridge.match_cap_event(events, 1_200_000, 5_000_000) is None)
+              Bridge.match_cap_event(events, 1_011_000, 5_000_000) is None)
         check("重置时间不一致的 429 不匹配",
-              Bridge.match_cap_event(events, 1_030_000, 9_000_000) is None)
+              Bridge.match_cap_event(events, 1_008_000, 9_000_000) is None)
+        check("handoff copy rewritten ~21s later no longer matches",
+              Bridge.match_cap_event(events, 1_021_500, 5_000_000) is None)
 
         # --- 3b) 事件驱动：日志出现新的 429 时监控指纹必须变化 ---
         watch_cfg = ar.RouterConfig(
@@ -490,26 +495,98 @@ def router_tests(check, root):
         check("重置时间已过的 429 不再触发切换",
               quota["models"]["deepseek-v4.1-flash"]["is_capped"] is False)
 
-        # --- 4c) 继承来的 cap（同一重置时刻）不算用尽，最早写入的才算 ---
-        def capped_acc(mtime, reset):
-            return {"quota": {"models": {"deepseek-v4.1-flash": {
-                "is_capped": True, "evidence": "quota-error",
-                "reset_at": reset, "cap_mtime_ms": mtime,
+        # --- 4c) inherited caps: shared reset instants are normal; use the
+        # activation ordering around the matched 429 instead of reset ownership.
+        model = "deepseek-v4.1-flash"
+        shared_reset = 1_800_000_000_000
+        base_s = 1_700_000_000
+        base_ms = base_s * 1000
+
+        def capped_acc(uid, mtime_ms, reset, event_ms, evidence="quota-error"):
+            return {"uid": uid, "email": uid + "@x", "quota": {"models": {model: {
+                "is_capped": True, "evidence": evidence,
+                "reset_at": reset, "cap_mtime_ms": mtime_ms,
+                "evidence_ts_ms": event_ms,
+                "status": "exhausted", "status_str": "🔴 Exhausted",
+                "reset_friendly": "tomorrow", "reset_dt_str": "x",
             }}}}
 
-        real, copy = capped_acc(1_000_000, 9_000_000), capped_acc(1_030_000, 9_000_000)
-        router._drop_inherited_caps([real, copy], "deepseek-v4.1-flash")
-        check("最早的 cap 仍判为用尽",
-              router._model_state(real)["is_capped"] is True)
-        check("移交时复制的 cap 被判为可用",
-              router._model_state(copy)["is_capped"] is False
-              and router._model_state(copy)["evidence"] == "inherited-cap")
+        # Two accounts genuinely exhausted in the same rate-limit window have
+        # the same reset instant and must both stay exhausted.
+        router.state.last_switch = {"acc-a": base_s - 20, "acc-b": base_s + 100}
+        gen_a = capped_acc("acc-a", base_ms + 900, shared_reset, base_ms)
+        gen_b = capped_acc("acc-b", base_ms + 101_000 + 850, shared_reset,
+                           base_ms + 101_000)
+        router._drop_inherited_caps([gen_a, gen_b], model)
+        check("two accounts exhausted in the same window share a reset and both stay capped",
+              router._model_state(gen_a)["is_capped"] is True
+              and router._model_state(gen_b)["is_capped"] is True,
+              f"{router._model_state(gen_a)} {router._model_state(gen_b)}")
 
-        first, second = capped_acc(1_000_000, 9_000_000), capped_acc(1_000_500, 9_400_000)
-        router._drop_inherited_caps([first, second], "deepseek-v4.1-flash")
-        check("不同重置时刻的两个账号都保持用尽",
-              router._model_state(first)["is_capped"] is True
-              and router._model_state(second)["is_capped"] is True)
+        # A cap rewritten after activation that points at a 429 from before
+        # the activation is the handoff copy and is ignored.
+        owner = capped_acc("owner", base_ms + 850, shared_reset, base_ms)
+        copy = capped_acc("copy", base_ms + 21_500, shared_reset, base_ms)
+        router.state.last_switch = {"owner": base_s - 60, "copy": base_s + 5}
+        router._drop_inherited_caps([owner, copy], model)
+        check("genuine cap keeps its shared reset instant",
+              router._model_state(owner)["is_capped"] is True)
+        check("cap rewritten after activation from an older 429 is inherited",
+              router._model_state(copy)["is_capped"] is False
+              and router._model_state(copy)["evidence"] == "inherited-cap",
+              str(router._model_state(copy)))
+
+        # A genuine cap that was already on disk before a later activation is
+        # still that account's own exhaustion.
+        old_genuine = capped_acc("old", base_ms - 20_000, shared_reset,
+                                 base_ms - 21_000)
+        router.state.last_switch = {"old": base_s - 10}
+        router._drop_inherited_caps([old_genuine], model)
+        check("older genuine cap written before a later activation stays capped",
+              router._model_state(old_genuine)["is_capped"] is True,
+              str(router._model_state(old_genuine)))
+
+        # A fresh 429 logged after activation turns the active account
+        # exhausted even when a stale inherited-looking cap was present.
+        router.state.last_switch = {"cur": base_s + 10}
+        quota = {"models": {model: {
+            "is_capped": True, "evidence": "quota-error",
+            "reset_at": shared_reset, "cap_mtime_ms": base_ms - 86_400_000,
+            "evidence_ts_ms": base_ms - 86_400_000,
+        }}}
+        now_ms = base_ms + 50_000
+        router._apply_live_quota_error(
+            quota,
+            [{"ts_ms": base_ms + 49_000, "reset_at": now_ms + 3_600_000,
+              "conversation_id": "conv-live"}],
+            now_ms, (base_s + 10) * 1000,
+        )
+        live_acc = {"uid": "cur", "quota": quota}
+        router._drop_inherited_caps([live_acc], model)
+        live_state = router._model_state(live_acc)
+        check("fresh live 429 overrides inherited cap evidence",
+              live_state["is_capped"] is True
+              and live_state["evidence"] == "live-quota-error"
+              and live_state["evidence_ts_ms"] == base_ms + 49_000,
+              str(live_state))
+
+        # The current account genuinely exhausted in a shared window triggers a
+        # switch to the remaining available account.
+        cur = capped_acc("cur", base_ms + 900, shared_reset, base_ms)
+        dead = capped_acc("dead", base_ms + 5_000 + 900, shared_reset,
+                          base_ms + 5_000)
+        free = {"uid": "free", "email": "free@x", "quota": {"models": {model: {
+            "is_capped": False, "remaining": None,
+        }}}}
+        router.state.last_switch = {"cur": base_s - 10, "dead": base_s + 4}
+        router.state.history = []
+        router.current_account = lambda: ("cur", "cur@x")  # type: ignore[assignment]
+        router.accounts = lambda: [cur, dead, free]  # type: ignore[assignment]
+        decision = router.evaluate()
+        check("shared-reset exhausted current account still switches away",
+              decision["action"] == "switch"
+              and decision.get("target_uid") == "free",
+              str({k: decision.get(k) for k in ("action", "reason", "target_uid")}))
 
         # --- 5) handoff：独占组随会话迁移，共享组则解绑 ---
         db = tmp / "workbuddy.db"

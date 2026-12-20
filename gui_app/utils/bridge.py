@@ -35,7 +35,12 @@ _QUOTA_CONVERSATION_RE = re.compile(r'"conversation_id"\s*:\s*"([^"]+)"')
 _QUOTA_RESET_RE = re.compile(
     r"usage will reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC([+-]\d{1,2})"
 )
-CAP_EVENT_WINDOW_MS = 45_000
+# A genuine cap file is written by the client immediately (about one second)
+# after the 429 is logged.  The 45 s allowance used to let a cap rewritten
+# when the next account opened a handed-off conversation match the previous
+# account's 429, so keep the window tight; activation-time attribution in the
+# router guards the remaining case.
+CAP_EVENT_WINDOW_MS = 10_000
 RESET_MATCH_WINDOW_MS = 60_000
 # path -> parsed state; see Bridge._scan_log_file
 _QUOTA_FILE_CACHE: Dict[str, Dict[str, Any]] = {}
@@ -665,6 +670,7 @@ class Bridge:
                 "cap_present": False,
                 "cap_mtime_ms": None,
                 "evidence": "none",
+                "evidence_ts_ms": None,
             }
             for key, name in cls.TRACKED_FREE_MODELS.items()
         }
@@ -701,6 +707,7 @@ class Bridge:
                         continue
 
                     evidence = "none"
+                    evidence_ts_ms = None
                     is_capped = False
                     if remaining is not None:
                         evidence = "remaining"
@@ -719,6 +726,7 @@ class Bridge:
                         )
                         if match is not None:
                             evidence = "quota-error"
+                            evidence_ts_ms = match.get("ts_ms")
                             if match.get("reset_at"):
                                 reset_at = match["reset_at"]
                                 has_reset = True
@@ -756,6 +764,7 @@ class Bridge:
                         "cap_present": True,
                         "cap_mtime_ms": cap_mtime_ms or None,
                         "evidence": evidence,
+                        "evidence_ts_ms": evidence_ts_ms,
                     }
 
         hy = tracked_models.get("hy4-flash", {})

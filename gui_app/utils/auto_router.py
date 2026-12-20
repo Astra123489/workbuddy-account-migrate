@@ -545,7 +545,7 @@ class AccountRouter:
     ) -> None:
         """Mark the active account exhausted if it hit a 429 after activation."""
         state = (quota.get("models") or {}).get(self.config.model) or {}
-        if not state or state.get("is_capped"):
+        if not state:
             return
         event = self._latest_live_event(events, now_ms, activation_ms)
         if not event:
@@ -553,9 +553,12 @@ class AccountRouter:
         reset_at = event.get("reset_at")
         if reset_at is not None and reset_at <= now_ms:
             return  # the quota window already rolled over
+        # A fresh 429 overrides any earlier evidence (including a stale cap
+        # inherited from a handed-off conversation) so it cannot be demoted.
         state["is_capped"] = True
         state["status"] = "exhausted"
         state["evidence"] = "live-quota-error"
+        state["evidence_ts_ms"] = event.get("ts_ms")
         state["reset_at"] = reset_at
         state["reset_friendly"] = Bridge.friendly_reset(reset_at)
         state["reset_dt_str"] = (
@@ -583,44 +586,33 @@ class AccountRouter:
 
         When an account opens a conversation that was handed over, the client
         rewrites that account's cap file with the *previous* account's reset
-        instant.  Such a copy is indistinguishable from a genuine cap by
-        content alone, so the reset instant is used as the window identity:
-        the earliest cap for a given reset instant is the one a real 429
-        produced, every later cap with the same instant is inherited.
+        instant.  Reset instants are shared by every account in the same
+        rate-limit window, so the reset instant does not identify an account
+        and two genuinely exhausted accounts can have the same one.
 
-        Reset instants are per-account rolling windows, so two accounts that
-        genuinely exhaust at different times never share one to the
-        millisecond.
+        The reliable distinction is the ordering around activation: an
+        inherited cap is written after the account became active and points at
+        its matched 429 from before that activation.  A genuine cap was
+        written for a 429 that happened after the account became active (or
+        was already on disk before a later activation and is left untouched).
         """
-        owners: Dict[Any, Tuple[Dict[str, Any], float]] = {}
         for acc in accounts:
             state = self._model_state(acc, model)
             if state.get("evidence") != "quota-error":
                 continue
-            cap_ms = state.get("cap_mtime_ms")
-            if not cap_ms:
+            event_ts = state.get("evidence_ts_ms")
+            cap_ms = state.get("cap_mtime_ms") or 0
+            last_switch = self.state.last_switch.get(acc.get("uid", ""), 0)
+            if not event_ts or not cap_ms or not last_switch:
                 continue
-            reset = state.get("reset_at")
-            key: Any = int(reset) if reset else ("cap", int(cap_ms))
-            best = owners.get(key)
-            if best is None or cap_ms < best[1]:
-                owners[key] = (acc, cap_ms)
-
-        for acc in accounts:
-            state = self._model_state(acc, model)
-            if state.get("evidence") != "quota-error":
-                continue
-            reset = state.get("reset_at")
-            key = int(reset) if reset else ("cap", int(state.get("cap_mtime_ms") or 0))
-            owner = owners.get(key)
-            if owner is None or owner[0] is acc:
-                continue
-            state["is_capped"] = False
-            state["status"] = "available"
-            state["status_str"] = "🟢 Available"
-            state["evidence"] = "inherited-cap"
-            state["reset_friendly"] = None
-            state["reset_dt_str"] = None
+            activation_ms = float(last_switch) * 1000
+            if event_ts < activation_ms <= cap_ms:
+                state["is_capped"] = False
+                state["status"] = "available"
+                state["status_str"] = "🟢 Available"
+                state["evidence"] = "inherited-cap"
+                state["reset_friendly"] = None
+                state["reset_dt_str"] = None
 
     def accounts(self) -> List[Dict[str, Any]]:
         """Saved accounts with their current quota snapshot."""

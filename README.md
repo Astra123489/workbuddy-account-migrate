@@ -288,12 +288,14 @@ python scripts/auto_router.py --once --dry-run
 
 **额度判定**：路由只认真实的 HTTP 429 额度错误（客户端日志
 `logs/<日期>/*.log` 中该模型的 `"error_category":"quota"`），并与账号的
-`storage/user-<uid>-*/scoped/*/model-rate-limit-cap` 按时间与重置时刻匹配。
+`storage/user-<uid>-*/scoped/*/model-rate-limit-cap` 按时间（真实 cap 在 429 后约 1 秒内写入，窗口 10 秒）与重置时刻匹配。
 **单独存在 cap 文件不算用尽**：客户端在打开对话时也会重写该文件，因此刚切换的
-账号会从移交过来的对话继承上一个账号的「已用尽」时间。当前账号还会直接检查
-激活之后是否出现过 429。若客户端以后写入 `remaining` 字段，会优先按其数值判断，
-并支持 `--margin N` 提前切换。切换会有冷却时间（默认 300 秒）与每日上限
-（默认 20 次），避免抖动。
+账号会从移交过来的对话继承上一个账号的「已用尽」时间。不同账号在同一个限流窗口内
+确实会共享相同的 `resetAt`，所以不再按重置时刻判归属；只有「在账号激活之后改写、
+却匹配到激活之前的 429」的 cap 才判为继承并忽略。当前账号还会直接检查激活之后
+是否出现过真实 429，新的 429 会覆盖旧的继承证据。若客户端以后写入 `remaining`
+字段，会优先按其数值判断，并支持 `--margin N` 提前切换。切换会有冷却时间
+（默认 300 秒）与每日上限（默认 20 次），避免抖动。
 
 **配置**：GUI 的“保存设置”或 CLI `--save` 会写入 `auto_router_config.json`
 （已在 `.gitignore` 中，避免把个人偏好带进仓库）；运行状态见 `auto_router_state.json`，
@@ -740,13 +742,18 @@ Quota detection: the router trusts a real HTTP 429 quota error written to the
 client log (`logs/<date>/*.log`, `"error_category":"quota"` for the configured
 model) and matches it against the account's
 `storage/user-<uid>-*/scoped/*/model-rate-limit-cap` by time and reset instant.
-The cap file alone is **not** treated as exhaustion: the client also rewrites it
-when a conversation is opened, so a freshly activated account inherits the
-previous account's "used up" timestamp from a handed-off conversation. The
-active account is also checked directly for a 429 logged after it was activated.
-If a numeric `remaining` field appears it is used first, enabling `--margin N`
-proactive switching. Switches are rate-limited by a cooldown (300 s) and a daily
-cap (20).
+A genuine cap is written about a second after the 429, so the write must fall
+within 10 seconds of the matched record. The cap file alone is **not** treated
+as exhaustion: the client also rewrites it when a conversation is opened, so a
+freshly activated account inherits the previous account's "used up" timestamp
+from a handed-off conversation. Accounts genuinely exhausted in the same
+rate-limit window share the same `resetAt`, so reset instants do not identify
+an owner; only a cap rewritten after activation that matches a 429 from before
+that activation is dropped as inherited. The active account is also checked
+directly for a 429 logged after it was activated, and a fresh live 429 overrides
+any older inherited evidence. If a numeric `remaining` field appears it is used
+first, enabling `--margin N` proactive switching. Switches are rate-limited by
+a cooldown (300 s) and a daily cap (20).
 
 > A switch restarts WorkBuddy and interrupts the in-flight AI turn. The router
 > moves the conversation to the new account, reopens it and (optionally) sends a
