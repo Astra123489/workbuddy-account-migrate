@@ -433,6 +433,10 @@ def main():
     from test_auto_router import router_tests
     router_tests(check, ROOT)
 
+    # ---------- 19. Daily credit check-in and balances ----------
+    from test_credits import credits_tests
+    credits_tests(check, ROOT)
+
     # ---------- 汇总 ----------
     print("\n" + "=" * 70)
     print(f"结果: 通过 {len(PASS)} / 失败 {len(FAIL)}")

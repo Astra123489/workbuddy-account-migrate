@@ -712,6 +712,20 @@ instant trigger, threshold, handoff / restart / reopen-chat / auto-continue /
 dry-run toggles, live quota table and log). The monitor remembers whether it
 was running and resumes automatically when the GUI is reopened.
 
+**Daily credit check-in and balances.** The same tab shows a **Credits** column
+with every saved account's current credit balance and a **Check-in** column
+with its daily check-in result. **Refresh Credits** reloads balances from the
+billing resource summary; **Daily Check-in** checks each saved account's
+status, claims today's check-in only when the activity is active and the
+account has not checked in yet, then refreshes all balances. Already checked
+in, inactive/not eligible, delayed-credit and failed states are reported per
+account without blocking the others. Saved `*.info` access tokens are decrypted
+in memory only, using the client's at-rest key payload read read-only from the
+running WorkBuddy process (Windows; the client must be running). Tokens and
+keys are never logged or written to disk, and Chinese server messages are never
+shown (they are replaced with English text). This feature only calls the
+billing API and does not touch conversations or restart the client.
+
 Detection is event-driven: the client log is tailed every 100 ms with an
 incremental parser (only newly appended bytes are read) and a new HTTP 429
 quota record for the configured model triggers a check immediately; evidence

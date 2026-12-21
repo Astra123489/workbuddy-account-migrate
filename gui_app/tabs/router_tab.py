@@ -24,6 +24,8 @@ from PySide6.QtWidgets import (
 )
 
 from gui_app.utils.auto_router import AccountRouter, FREE_MODEL_CHOICES, RouterConfig
+from gui_app.utils.bridge import Bridge
+from gui_app.utils.credits import CreditsClient
 from gui_app.worker import run_async
 
 
@@ -37,11 +39,20 @@ class RouterTab(QWidget):
         self.config = RouterConfig.load()
         self.router = AccountRouter(self.config, log_cb=self.log_signal.emit)
         self._busy = False
+        self._credit_busy = False
+        self._checkin_busy = False
+        self._credits_error = ""
+        self._credit_results: Dict[str, Dict[str, Any]] = {}
+        self._accounts: List[Dict[str, Any]] = []
+        self._current_uid = ""
+        self._status_model = self.config.model
         self._init_ui()
         self.log_signal.connect(self._append_log)
+        self._sync_credit_buttons()
         self.refresh_status()
         if self.config.resume_monitor:
             QTimer.singleShot(0, self._resume_monitor)
+        QTimer.singleShot(0, self.refresh_credits)
 
         # Quota lives on disk; a low-frequency poll is enough and avoids IO churn.
         self.status_timer = QTimer(self)
@@ -177,6 +188,21 @@ class RouterTab(QWidget):
         act_layout.addWidget(self.lbl_state)
         act_layout.addStretch()
 
+        self.btn_refresh_credits = QPushButton("🔄 Refresh Credits")
+        self.btn_refresh_credits.setToolTip(
+            "Reload the current credit balance for every saved account."
+        )
+        self.btn_refresh_credits.clicked.connect(self.refresh_credits)
+        act_layout.addWidget(self.btn_refresh_credits)
+
+        self.btn_checkin = QPushButton("🎁 Daily Check-in")
+        self.btn_checkin.setToolTip(
+            "Claim today's daily check-in credit for every saved account "
+            "that has not checked in yet, then refresh all balances."
+        )
+        self.btn_checkin.clicked.connect(self._on_checkin_all)
+        act_layout.addWidget(self.btn_checkin)
+
         self.btn_check = QPushButton("⚡ Check Now")
         self.btn_check.setToolTip("Check once with the current settings and switch if needed.")
         self.btn_check.clicked.connect(self._on_check_once)
@@ -203,12 +229,16 @@ class RouterTab(QWidget):
 
         # 4. Account quota table + log
         self.tbl = QTableWidget()
-        self.tbl.setColumnCount(4)
-        self.tbl.setHorizontalHeaderLabels(["Account", "Active", "Quota", "Resets"])
+        self.tbl.setColumnCount(6)
+        self.tbl.setHorizontalHeaderLabels(
+            ["Account", "Active", "Quota", "Resets", "Credits", "Check-in"]
+        )
         self.tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.tbl.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.tbl.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        self.tbl.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
         self.tbl.setAlternatingRowColors(True)
         self.tbl.setEditTriggers(QTableWidget.NoEditTriggers)
         layout.addWidget(self.tbl, 3)
@@ -251,6 +281,21 @@ class RouterTab(QWidget):
             )
         )
 
+    def _sync_credit_buttons(self) -> None:
+        busy = self._credit_busy or self._checkin_busy
+        self.btn_refresh_credits.setEnabled(not busy)
+        self.btn_checkin.setEnabled(not busy)
+        self.btn_refresh_credits.setText(
+            "⏳ Refreshing Credits..." if self._credit_busy else "🔄 Refresh Credits"
+        )
+        self.btn_checkin.setText(
+            "⏳ Checking In..." if self._checkin_busy else "🎁 Daily Check-in"
+        )
+
+    @staticmethod
+    def _log_ts() -> str:
+        return datetime.now().strftime("%H:%M:%S")
+
     # --------------------------------------------------------------- actions
     def _on_save(self) -> None:
         self._apply_ui_to_config()
@@ -284,11 +329,38 @@ class RouterTab(QWidget):
 
     def _on_status_loaded(self, data: Dict[str, Any]) -> None:
         self._busy = False
-        model = data.get("model", self.config.model)
+        self._status_model = data.get("model", self.config.model)
         decision = data.get("decision") or {}
-        accounts: List[Dict[str, Any]] = data.get("accounts") or []
-        current_uid = decision.get("current_uid", "")
+        self._accounts = data.get("accounts") or []
+        self._current_uid = decision.get("current_uid", "")
+        self._render_table()
 
+        action = decision.get("action", "stay")
+        reason = decision.get("reason", "")
+        if action == "switch":
+            text = (
+                f"<b style='color:#b45309;'>Recommended switch → "
+                f"{decision.get('target_email', '-')}</b><br/>{reason}"
+            )
+            if decision.get("session"):
+                sess = decision["session"]
+                text += (f"<br/>Conversation to hand over: "
+                         f"{sess.get('title') or sess.get('id', '')[:8]}")
+                if decision.get("interrupted_session_id"):
+                    text += " (the chat that hit the quota error)"
+                if self.chk_restore_chat.isChecked():
+                    text += " · it will be reopened after the restart"
+                if self.chk_continue.isChecked():
+                    text += " · the task will be resumed automatically"
+        else:
+            text = f"<b>Decision:</b> {reason}"
+        self.lbl_decision.setText(text)
+        self._sync_monitor_buttons()
+
+    def _render_table(self) -> None:
+        model = self._status_model
+        current_uid = self._current_uid
+        accounts = self._accounts
         self.tbl.setRowCount(len(accounts))
         for row, acc in enumerate(accounts):
             state = (acc.get("quota", {}).get("models") or {}).get(model, {})
@@ -326,28 +398,216 @@ class RouterTab(QWidget):
             self.tbl.setItem(row, 1, curr_item)
             self.tbl.setItem(row, 2, quota_item)
             self.tbl.setItem(row, 3, reset_item)
+            self.tbl.setItem(row, 4, self._make_credit_item(acc.get("uid", "")))
+            self.tbl.setItem(row, 5, self._make_checkin_item(acc.get("uid", "")))
 
-        action = decision.get("action", "stay")
-        reason = decision.get("reason", "")
-        if action == "switch":
-            text = (
-                f"<b style='color:#b45309;'>Recommended switch → "
-                f"{decision.get('target_email', '-')}</b><br/>{reason}"
-            )
-            if decision.get("session"):
-                sess = decision["session"]
-                text += (f"<br/>Conversation to hand over: "
-                         f"{sess.get('title') or sess.get('id', '')[:8]}")
-                if decision.get("interrupted_session_id"):
-                    text += " (the chat that hit the quota error)"
-                if self.chk_restore_chat.isChecked():
-                    text += " · it will be reopened after the restart"
-                if self.chk_continue.isChecked():
-                    text += " · the task will be resumed automatically"
+    def _make_credit_item(self, uid: str) -> QTableWidgetItem:
+        result = self._credit_results.get(uid)
+        if result and result.get("balance_ok"):
+            item = QTableWidgetItem(f"{result.get('balance', '')} credits")
+            item.setForeground(QColor("#16a34a"))
+            tip = "Current credit balance from WorkBuddy billing."
+            subscription = result.get("subscription") or ""
+            if subscription:
+                tip += f" Plan: {subscription}."
+            if result.get("is_paid"):
+                tip += " Paid account."
+            item.setToolTip(tip)
+        elif result and result.get("balance_error"):
+            item = QTableWidgetItem("Unavailable")
+            item.setForeground(QColor("#b45309"))
+            item.setToolTip(result.get("balance_error") or "Credit balance unavailable.")
+        elif self._credits_error:
+            item = QTableWidgetItem("Unavailable")
+            item.setForeground(QColor("#b45309"))
+            item.setToolTip(self._credits_error)
+        elif self._credit_busy:
+            item = QTableWidgetItem("Loading...")
+            item.setForeground(QColor("#64748b"))
+            item.setToolTip("Fetching current credit balance...")
         else:
-            text = f"<b>Decision:</b> {reason}"
-        self.lbl_decision.setText(text)
-        self._sync_monitor_buttons()
+            item = QTableWidgetItem("-")
+            item.setForeground(QColor("#64748b"))
+            item.setToolTip("Click Refresh Credits to load balances.")
+        item.setTextAlignment(Qt.AlignCenter)
+        return item
+
+    def _make_checkin_item(self, uid: str) -> QTableWidgetItem:
+        result = self._credit_results.get(uid) or {}
+        state = result.get("checkin_state") or "not_run"
+        credit = result.get("checkin_credit") or ""
+        labels = {
+            "not_run": ("-", "#64748b",
+                        "Click Daily Check-in to claim today's credit for every saved account."),
+            "claimed": (f"Claimed +{credit}" if credit else "Claimed", "#16a34a", ""),
+            "claimed_delayed": ("Claimed (delayed)", "#b45309", ""),
+            "already_checked_in": ("Already checked in", "#2563eb", ""),
+            "inactive": ("Inactive", "#64748b", ""),
+            "not_eligible": ("Not eligible", "#b45309", ""),
+            "event_ended": ("Event ended", "#64748b", ""),
+            "failed": ("Failed", "#dc2626", ""),
+        }
+        text, color, default_tip = labels.get(
+            state, (state.replace("_", " ").title(), "#64748b", "")
+        )
+        item = QTableWidgetItem(text)
+        item.setForeground(QColor(color))
+        item.setTextAlignment(Qt.AlignCenter)
+        tip = result.get("checkin_message") or default_tip
+        streak = result.get("streak_days")
+        if streak:
+            tip += f" Streak: {streak} day(s)."
+        item.setToolTip(tip)
+        return item
+
+    def _merge_balance_results(self, results: List[Dict[str, Any]]) -> None:
+        for result in results:
+            uid = result.get("uid") or ""
+            if not uid:
+                continue
+            merged = dict(self._credit_results.get(uid) or {})
+            for key in (
+                "email", "balance", "balance_ok", "balance_error",
+                "is_paid", "subscription",
+            ):
+                if key in result:
+                    merged[key] = result[key]
+            merged["uid"] = uid
+            self._credit_results[uid] = merged
+
+    def refresh_credits(self) -> None:
+        """Fetch the current credit balance for every saved account."""
+        if self._credit_busy or self._checkin_busy:
+            return
+        self._credit_busy = True
+        self._credits_error = ""
+        self._sync_credit_buttons()
+        self._render_table()
+        edition = self.config.edition
+        custom_dir = self.config.custom_dir or None
+
+        def work() -> List[Dict[str, Any]]:
+            saved = Bridge.get_saved_accounts(edition, custom_dir)
+            return CreditsClient(edition=edition, custom_dir=custom_dir).fetch_balances(saved)
+
+        run_async(
+            work,
+            on_success=self._on_credits_loaded,
+            on_error=self._on_credits_error,
+        )
+
+    def _on_credits_loaded(self, results: List[Dict[str, Any]]) -> None:
+        self._credit_busy = False
+        self._credits_error = ""
+        self._merge_balance_results(results)
+        self._render_table()
+        self._sync_credit_buttons()
+        ok = sum(1 for r in results if r.get("balance_ok"))
+        failed = len(results) - ok
+        if not results:
+            self._append_log(f"[{self._log_ts()}] No saved accounts found for credit lookup.")
+        elif failed:
+            self._append_log(
+                f"[{self._log_ts()}] Credit balances loaded for {ok}/{len(results)} "
+                f"accounts ({failed} failed)."
+            )
+        else:
+            self._append_log(
+                f"[{self._log_ts()}] Credit balances loaded for {len(results)} accounts."
+            )
+
+    def _on_credits_error(self, msg: str) -> None:
+        self._credit_busy = False
+        self._credits_error = msg
+        self._render_table()
+        self._sync_credit_buttons()
+        self._append_log(f"[{self._log_ts()}] Could not load credit balances: {msg}")
+
+    def _on_checkin_all(self) -> None:
+        if self._credit_busy or self._checkin_busy:
+            return
+        self._checkin_busy = True
+        self._credits_error = ""
+        self._sync_credit_buttons()
+        edition = self.config.edition
+        custom_dir = self.config.custom_dir or None
+        self._append_log(f"[{self._log_ts()}] Daily check-in started for all saved accounts...")
+
+        def work() -> List[Dict[str, Any]]:
+            saved = Bridge.get_saved_accounts(edition, custom_dir)
+            return CreditsClient(edition=edition, custom_dir=custom_dir).checkin_all(saved)
+
+        run_async(
+            work,
+            on_success=self._on_checkin_done,
+            on_error=self._on_checkin_error,
+        )
+
+    def _on_checkin_error(self, msg: str) -> None:
+        self._checkin_busy = False
+        self._credits_error = msg
+        self._render_table()
+        self._sync_credit_buttons()
+        self._append_log(f"[{self._log_ts()}] Daily check-in failed: {msg}")
+        QMessageBox.warning(self, "Daily Check-in", f"Daily check-in failed: {msg}")
+
+    def _on_checkin_done(self, results: List[Dict[str, Any]]) -> None:
+        self._checkin_busy = False
+        self._credits_error = ""
+        for result in results:
+            uid = result.get("uid") or ""
+            if uid:
+                self._credit_results[uid] = dict(result)
+        self._render_table()
+        self._sync_credit_buttons()
+
+        claimed = 0
+        already = 0
+        unavailable = 0
+        failed = 0
+        for result in results:
+            state = result.get("checkin_state") or "failed"
+            email = result.get("email") or result.get("uid") or "(account)"
+            balance = (
+                f" Balance: {result.get('balance')} credits."
+                if result.get("balance_ok") else
+                f" Balance unavailable: {result.get('balance_error') or 'error'}"
+            )
+            if state in ("claimed", "claimed_delayed"):
+                claimed += 1
+                msg = result.get("checkin_message") or "Checked in."
+            elif state == "already_checked_in":
+                already += 1
+                msg = result.get("checkin_message") or "Already checked in today."
+            elif state in ("inactive", "not_eligible", "event_ended"):
+                unavailable += 1
+                msg = result.get("checkin_message") or state.replace("_", " ").title()
+            else:
+                failed += 1
+                msg = result.get("checkin_message") or "Check-in failed."
+            self._append_log(f"[{self._log_ts()}] {email}: {msg}{balance}")
+
+        lines = [
+            f"Daily check-in finished for {len(results)} saved account(s).",
+            f"Claimed: {claimed}",
+            f"Already checked in: {already}",
+            f"Unavailable: {unavailable}",
+            f"Failed: {failed}",
+        ]
+        if failed:
+            failed_lines = [
+                f"- {r.get('email') or r.get('uid')}: {r.get('checkin_message') or 'Failed'}"
+                for r in results if (r.get("checkin_state") or "") == "failed"
+            ]
+            lines.append("")
+            lines.extend(failed_lines[:5])
+            if len(failed_lines) > 5:
+                lines.append(f"...and {len(failed_lines) - 5} more (see the log).")
+            QMessageBox.warning(self, "Daily Check-in", "\n".join(lines))
+        elif results:
+            QMessageBox.information(self, "Daily Check-in", "\n".join(lines))
+        else:
+            QMessageBox.information(self, "Daily Check-in", "No saved accounts found.")
 
     def _on_status_error(self, msg: str) -> None:
         self._busy = False
