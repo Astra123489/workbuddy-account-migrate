@@ -54,7 +54,27 @@ def router_tests(check, root):
     check("过小的轮询间隔被抬高", cfg.poll_interval_sec >= 10)
     check("负阈值/冷却时间归零",
           cfg.safety_margin == 0 and cfg.cooldown_sec == 0)
-    check("每日切换上限至少为 1", cfg.max_switches_per_day == 1)
+    check("0 switches/day means unlimited", cfg.max_switches_per_day == 0)
+    check("negative switches/day is clamped to unlimited",
+          ar.RouterConfig.from_dict({"max_switches_per_day": -5})
+          .max_switches_per_day == 0)
+
+    # The optional cap is a calendar-day count, not a rolling 24-hour window.
+    now = time.time()
+    midnight = datetime.fromtimestamp(now).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    ).timestamp()
+    day_state = ar.RouterState(history=[
+        {"ts": midnight - 60, "to": "yesterday"},
+        {"ts": midnight + 60, "to": "today-a"},
+        {"ts": now - 30, "to": "today-b"},
+        {"ts": now - 10, "event": "auto_continue"},
+    ])
+    check("daily switch count starts at local midnight",
+          day_state.switch_count_today(now) == 2,
+          str(day_state.switch_count_today(now)))
+    check("daily count alias uses the same calendar day",
+          day_state.switch_count_last_day(now) == 2)
 
     # --- 2b) resume/instant settings and launch plan ---
     cfg2 = ar.RouterConfig.from_dict({"debug_port": 1, "continue_prompt": 5})
@@ -445,6 +465,15 @@ def router_tests(check, root):
         check("用尽账号不会成为候选",
               [c["uid"] for c in decision.get("candidates") or []] == ["best", "near"],
               str(decision.get("candidates")))
+
+        # The cap is off by default; many earlier switches today must not block.
+        router.state.history = [
+            {"ts": time.time() - 60, "to": "earlier"} for _ in range(40)
+        ]
+        decision = router.evaluate()
+        check("disabled daily switch cap never blocks a needed switch",
+              decision["action"] == "switch", str(decision))
+        router.state.history = []
 
         # 冷却中的账号应被跳过
         router.state.last_switch["best"] = time.time()

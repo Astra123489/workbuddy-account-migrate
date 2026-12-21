@@ -92,7 +92,10 @@ FREE_MODEL_CHOICES: Dict[str, str] = dict(Bridge.TRACKED_FREE_MODELS)
 # picked up within ~0.1 s by the log watcher.
 DEFAULT_POLL_SEC = 60
 DEFAULT_COOLDOWN_SEC = 300
-DEFAULT_MAX_SWITCHES_PER_DAY = 20
+# 0 disables the optional calendar-day switch cap.  Real 429s plus the
+# cooldown already prevent thrashing, and a fixed cap can strand a long task
+# even though saved accounts still have quota.
+DEFAULT_MAX_SWITCHES_PER_DAY = 0
 # The watcher polls this often.  Event detection must beat the client's
 # leftover-prompt queue: after a terminal 429 the renderer dispatches the next
 # queued prompt about 10 ms after its own error handling, so the monitor has
@@ -138,6 +141,7 @@ class RouterConfig:
     debug_port: int = 9333
     dry_run: bool = False
     cooldown_sec: int = DEFAULT_COOLDOWN_SEC
+    # Optional safety cap for switches per local calendar day; 0 = unlimited.
     max_switches_per_day: int = DEFAULT_MAX_SWITCHES_PER_DAY
     # Remember whether the monitor was running so a GUI restart resumes it.
     resume_monitor: bool = False
@@ -154,7 +158,7 @@ class RouterConfig:
         cfg.poll_interval_sec = max(10, int(cfg.poll_interval_sec or DEFAULT_POLL_SEC))
         cfg.cooldown_sec = max(0, int(cfg.cooldown_sec or 0))
         cfg.safety_margin = max(0, int(cfg.safety_margin or 0))
-        cfg.max_switches_per_day = max(1, int(cfg.max_switches_per_day or 1))
+        cfg.max_switches_per_day = max(0, int(cfg.max_switches_per_day or 0))
         cfg.debug_port = min(65535, max(1024, int(cfg.debug_port or 9333)))
         if not isinstance(cfg.continue_prompt, str):
             cfg.continue_prompt = ""
@@ -458,12 +462,20 @@ class RouterState:
         except Exception:
             pass
 
-    def switch_count_last_day(self, now: Optional[float] = None) -> int:
+    def switch_count_today(self, now: Optional[float] = None) -> int:
+        """Number of switches since local midnight (a real daily count)."""
         now = now or time.time()
+        midnight = datetime.fromtimestamp(now).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        ).timestamp()
         return sum(
             1 for item in self.history
-            if item.get("to") and now - float(item.get("ts", 0)) < 86400
+            if item.get("to") and float(item.get("ts", 0)) >= midnight
         )
+
+    def switch_count_last_day(self, now: Optional[float] = None) -> int:
+        """Backward-compatible alias for :meth:`switch_count_today`."""
+        return self.switch_count_today(now)
 
 
 class AccountRouter:
@@ -694,11 +706,12 @@ class AccountRouter:
                 )
             return {**base, "action": "stay", "reason": reason}
 
-        if self.state.switch_count_last_day() >= self.config.max_switches_per_day:
+        limit = self.config.max_switches_per_day
+        if limit > 0 and self.state.switch_count_today() >= limit:
             return {
                 **base,
                 "action": "none",
-                "reason": f"Daily switch limit ({self.config.max_switches_per_day}) reached.",
+                "reason": f"Daily switch limit ({limit}) reached.",
             }
 
         candidates: List[Dict[str, Any]] = []

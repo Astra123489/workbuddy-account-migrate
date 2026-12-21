@@ -294,8 +294,8 @@ python scripts/auto_router.py --once --dry-run
 确实会共享相同的 `resetAt`，所以不再按重置时刻判归属；只有「在账号激活之后改写、
 却匹配到激活之前的 429」的 cap 才判为继承并忽略。当前账号还会直接检查激活之后
 是否出现过真实 429，新的 429 会覆盖旧的继承证据。若客户端以后写入 `remaining`
-字段，会优先按其数值判断，并支持 `--margin N` 提前切换。切换会有冷却时间
-（默认 300 秒）与每日上限（默认 20 次），避免抖动。
+字段，会优先按其数值判断，并支持 `--margin N` 提前切换。切换默认只有 300 秒冷却，
+没有每日次数上限（可选配置 `max_switches_per_day`；0 表示不限，启用时按本地自然日计数）。
 
 **配置**：GUI 的“保存设置”或 CLI `--save` 会写入 `auto_router_config.json`
 （已在 `.gitignore` 中，避免把个人偏好带进仓库）；运行状态见 `auto_router_state.json`，
@@ -753,7 +753,9 @@ that activation is dropped as inherited. The active account is also checked
 directly for a 429 logged after it was activated, and a fresh live 429 overrides
 any older inherited evidence. If a numeric `remaining` field appears it is used
 first, enabling `--margin N` proactive switching. Switches are rate-limited by
-a cooldown (300 s) and a daily cap (20).
+a 300 s cooldown. The optional `max_switches_per_day` cap is disabled by
+default (0); when set, it counts switches since local midnight rather than a
+rolling 24-hour window.
 
 > A switch restarts WorkBuddy and interrupts the in-flight AI turn. The router
 > moves the conversation to the new account, reopens it and (optionally) sends a
