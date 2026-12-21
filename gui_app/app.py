@@ -14,6 +14,7 @@ from gui_app.tabs.session_tab import SessionTab
 from gui_app.tabs.tasks_tab import TasksTab
 from gui_app.tabs.backup_tab import BackupTab
 from gui_app.tabs.router_tab import RouterTab
+from gui_app.tabs.dashboard_tab import DashboardTab
 from gui_app.utils.bridge import Bridge
 from gui_app.utils.process_helper import (
     find_running_workbuddy_processes,
@@ -152,12 +153,14 @@ class MainWindow(QMainWindow):
         self.tab_tasks = TasksTab(self)
         self.tab_backup = BackupTab(self)
         self.tab_router = RouterTab(self)
+        self.tab_dashboard = DashboardTab(self)
 
         self.tabs.addTab(self.tab_account, "🔀 Full Account Merge")
         self.tabs.addTab(self.tab_session, "💬 Single Session Migration")
         self.tabs.addTab(self.tab_tasks, "📋 Tasks & Todos Recovery")
         self.tabs.addTab(self.tab_backup, "📦 Backup History & Rollback")
         self.tabs.addTab(self.tab_router, "🤖 Auto Account Router")
+        self.tabs.addTab(self.tab_dashboard, "📊 Usage Dashboard")
 
         main_layout.addWidget(self.tabs)
 
@@ -317,6 +320,7 @@ class MainWindow(QMainWindow):
         self.tab_tasks.refresh_tasks()
         self.tab_backup.refresh_backups()
         self.tab_router.refresh_status()
+        self.tab_dashboard.refresh_usage()
         self._check_processes()
 
     def _show_guide(self):
@@ -369,6 +373,10 @@ class MainWindow(QMainWindow):
         self.proc_timer.stop()
         try:
             self.tab_router.on_app_close()
+        except Exception:
+            pass
+        try:
+            self.tab_dashboard.on_app_close()
         except Exception:
             pass
         super().closeEvent(event)

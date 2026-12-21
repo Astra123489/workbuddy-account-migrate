@@ -59,6 +59,7 @@ WorkBuddy 切换账号 / 重新登录 / 换了腾讯云身份后，**之前的�
 | ✅ 云端通道映射重置 | v1.6.3：清掉旧账号的 `edge-sync` 映射行，对话按新账号通道重新上传（回滚自动还原）；`--keep-cloud-mapping` 可关闭 |
 | 🧰 强制重登辅助脚本 | `scripts/force-relogin.sh`：客户端反复自动登录到错账号时逼它弹登录界面（附带实测局限说明） |
 | ✅ 零依赖 | 仅需 Python 3.8+，无第三方包 |
+| 📊 用量仪表盘 | 新增 **📊 Usage Dashboard** 标签页：按今日 / 近 7 天 / 近 30 天 / 累计估算 Credits 消耗、Token 用量与节省金额，附年度热力图与按模型 / 按天明细；只读扫描本地对话记录，全部英文界面 |
 
 ### 快速开始
 
@@ -307,6 +308,24 @@ python scripts/auto_router.py --once --dry-run
 
 > 说明：换号会重启客户端，正在进行中的 AI 回合会被中断；路由保证的是
 > **对话本身随账号切换并可在新账号继续**，不会自动重放被打断的那一次回答。
+
+### 用量仪表盘
+
+主窗口新增 **📊 Usage Dashboard** 标签页（界面文字全部为英文），只读扫描本地
+`projects/**/*.jsonl` 对话记录（国际版 `~/.workbuddy-ai/projects` 与国内版
+`~/.workbuddy/projects`），按 `messageId` 去重，展示：
+
+- **今日 / 近 7 天 / 近 30 天 / 累计** 的近似 Credits 消耗、Token 用量、免费调用估值与节省金额；
+- **GitHub 风格年度热力图**（可按 Credits 估值或 Token 切换，悬停查看当天明细）；
+- **按模型** 与 **最近 14 天** 的明细表。
+
+已计费的调用直接使用记录中的 `credit`；免费调用（`credit = 0`）按同一批记录中
+付费 DeepSeek Flash 调用的实测单价估算（未缓存输入 17.6617、缓存输入 0.375、
+输出 69.8309 Credits / 1M Tokens），金额按 `117 Credits ~= $1` 折算。以上均为
+**估算值**，仅供了解用量与节省幅度，不代表官方账单。重复/复制的对话只计一次；
+点击 **Refresh Usage**（或 F5）重新扫描，结果缓存在本地应用数据目录
+（`%LOCALAPPDATA%\WorkBuddyAccountRotate\usage_dashboard_cache.json`，按文件大小/修改时间、
+单价与本地时区自动失效），不会修改任何对话或数据库，也不会上传。
 
 ### 工作原理
 
@@ -667,6 +686,7 @@ Skills, Automations, Settings are global (no user_id) — no migration needed.
 - 🔒 Safe: append-only memory, deep-merge connectors, WAL checkpoint before & after
 - 🔍 Authoritative login detection: storage.json first, DB session-count as cross-check (v1.4)
 - ✅ Post-migration verification (source user_id must be zero)
+- 📊 Usage dashboard: approximate credits, tokens and savings for today / 7 days / 30 days / lifetime, with an activity heatmap
 - 🪶 Zero dependencies (Python 3.8+ only)
 
 ### Compatibility
@@ -788,6 +808,30 @@ the reopened conversation is resumed by the auto-continue message, and the
 restarted client starts with a fresh, empty queue. Log files are tracked
 incrementally by byte position and file identity, so a busy multi-megabyte
 log is never re-parsed from the start while new 429 lines are arriving.
+
+### Usage dashboard
+
+The **📊 Usage Dashboard** GUI tab reads the local conversation transcripts
+read-only (`projects/**/*.jsonl` under both `~/.workbuddy-ai` and
+`~/.workbuddy`) and rolls them up by local day and by model. For **today**,
+the **last 7 days**, the **last 30 days** and **lifetime** it shows:
+
+- approximate credit usage (recorded paid credits plus the estimated value of free calls)
+- token usage (new input, cached input and output)
+- approximate savings in dollars
+
+It also includes a GitHub-style 12-month activity heatmap (switchable between
+credit value and tokens, with per-day tooltips), a per-model breakdown table and
+a recent-days table. Paid calls use the `credit` recorded in each transcript;
+free calls (`credit = 0`) are valued with DeepSeek Flash rates fitted from paid
+calls (`17.6617` credits / 1M uncached input, `0.375` / 1M cached input,
+`69.8309` / 1M output), and dollars use `117 credits ~= $1`. All values are
+approximate, not an official bill. Transcripts are de-duplicated by message id
+so copied sessions count once. `Refresh Usage` (or F5) rescans; results are
+cached under
+`%LOCALAPPDATA%\WorkBuddyAccountRotate\usage_dashboard_cache.json` (invalidated
+when transcript sizes/mtimes, rates or the local timezone change). Scans run in
+the background and never modify conversations or the database.
 
 ### Changelog
 

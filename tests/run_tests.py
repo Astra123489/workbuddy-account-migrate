@@ -437,6 +437,10 @@ def main():
     from test_credits import credits_tests
     credits_tests(check, ROOT)
 
+    # ---------- 20. Usage dashboard statistics ----------
+    from test_dashboard import dashboard_tests
+    dashboard_tests(check, ROOT)
+
     # ---------- 汇总 ----------
     print("\n" + "=" * 70)
     print(f"结果: 通过 {len(PASS)} / 失败 {len(FAIL)}")
