@@ -1121,6 +1121,20 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.0.5 (2026-12-24)
+
+- **Reliable WorkBuddy restart**: clicking **Restart WorkBuddy** (after merge,
+  repair, session migration or rollback) now starts a detached relaunch helper
+  *before* closing the client. The helper waits a few seconds for the old
+  processes to release their locks, starts WorkBuddy from its own directory and
+  removes itself. This fixes the case where the restart closed both WorkBuddy
+  and WorkBuddy Quest and neither came back: if Quest was launched from inside
+  WorkBuddy's kill-on-close job object, closing WorkBuddy also terminated Quest
+  mid-restart, before it could launch the client again. The client is also
+  never closed when its executable cannot be resolved, and launching falls back
+  to the desktop shell (`explorer.exe`) when breaking out of the job object is
+  not possible. The Python GUI restart path uses the same helper.
+
 #### WorkBuddy Quest 1.0.4 (2026-12-24)
 
 - **Merge same-name Groups during account merge**: when merging accounts, Groups

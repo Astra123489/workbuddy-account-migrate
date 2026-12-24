@@ -515,6 +515,15 @@ pub fn launch_workbuddy(
         };
         let base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
         let mut ok = build(base | CREATE_BREAKAWAY_FROM_JOB).is_ok();
+        if !ok && args.is_empty() {
+            // The calling process may live in a kill-on-close job object (for
+            // example when started from a terminal or WorkBuddy's own job).
+            // Ask the desktop shell to start the client so it lands outside
+            // that job instead of being killed together with the caller.
+            let mut cmd = Command::new("explorer.exe");
+            cmd.arg(&target);
+            ok = cmd.spawn().is_ok();
+        }
         if !ok {
             ok = build(base).is_ok();
         }
@@ -549,6 +558,74 @@ pub fn launch_workbuddy(
     }
 }
 
+/// Build the detached relaunch script used by `restart_workbuddy`.
+///
+/// The script waits a few seconds for the old client processes to release
+/// their single-instance lock and SQLite WAL handles, then starts the client
+/// and deletes itself.
+#[cfg(windows)]
+fn restart_script(target: &str, delay_secs: u32) -> String {
+    let safe = target.replace('"', "");
+    let parent = Path::new(&safe)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let cd_line = if parent.is_empty() {
+        String::new()
+    } else {
+        format!("cd /d \"{parent}\"\r\n")
+    };
+    let pings = delay_secs.max(1) + 1; // `ping -n N` waits N-1 seconds
+    format!(
+        "@echo off\r\nsetlocal\r\nping -n {pings} 127.0.0.1 >nul\r\n{cd_line}if exist \"{safe}\" start \"\" \"{safe}\"\r\n(goto) 2>nul & del \"%~f0\"\r\n"
+    )
+}
+
+/// Start the relaunch helper detached from this process (and its job object).
+///
+/// Spawning the helper *before* killing the client guarantees the client is
+/// relaunched even if this process is terminated as a side effect of closing
+/// WorkBuddy (for example when Quest itself was launched inside WorkBuddy's
+/// kill-on-close job object).
+#[cfg(windows)]
+fn spawn_restart_helper(target: &str, delay_secs: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let script_path = std::env::temp_dir().join(format!(
+        "workbuddy-quest-restart-{}.cmd",
+        std::process::id()
+    ));
+    if fs::write(&script_path, restart_script(target, delay_secs)).is_err() {
+        return false;
+    }
+    let spawn_with = |flags: u32| -> bool {
+        Command::new("cmd")
+            .arg("/C")
+            .arg(&script_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(flags)
+            .spawn()
+            .is_ok()
+    };
+    if spawn_with(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB) {
+        return true;
+    }
+    if spawn_with(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP) {
+        return true;
+    }
+    // Last resort: let the desktop shell start the script outside our job.
+    Command::new("explorer.exe")
+        .arg(&script_path)
+        .spawn()
+        .is_ok()
+}
+
 /// Terminate running WorkBuddy processes and start a fresh instance.
 pub fn restart_workbuddy(exe_path: &str) -> (bool, String) {
     let mut target = exe_path.to_string();
@@ -563,19 +640,29 @@ pub fn restart_workbuddy(exe_path: &str) -> (bool, String) {
     if target.is_empty() {
         target = find_workbuddy_executable();
     }
-    let (_killed, kill_msg) = kill_workbuddy_processes();
-    std::thread::sleep(Duration::from_millis(1200));
-    if target.is_empty() {
-        target = find_workbuddy_executable();
-    }
     if target.is_empty() || !Path::new(&target).exists() {
+        // Never close the client when we cannot start it again.
         return (
             false,
-            format!(
-                "{kill_msg}\nHowever, the WorkBuddy executable could not be found to start automatically. Please launch WorkBuddy manually."
-            ),
+            "Could not find the WorkBuddy executable to restart automatically. Please launch WorkBuddy manually.".to_string(),
         );
     }
+    #[cfg(windows)]
+    {
+        if spawn_restart_helper(&target, 3) {
+            let (_killed, kill_msg) = kill_workbuddy_processes();
+            let name = Path::new(&target)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| target.clone());
+            return (
+                true,
+                format!("{kill_msg}\nRestarting WorkBuddy ({name}) in a moment..."),
+            );
+        }
+    }
+    let (_killed, kill_msg) = kill_workbuddy_processes();
+    std::thread::sleep(Duration::from_millis(1200));
     let (ok, launch_msg) = launch_workbuddy(&target, &[], &[]);
     if ok {
         (true, format!("{kill_msg}\n{launch_msg}"))
@@ -739,5 +826,21 @@ mod tests {
             "python3",
             "python3 gui.py --project /home/user/workbuddy account rotate"
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restart_script_waits_then_starts_the_client_and_cleans_up() {
+        let script = restart_script(r#"C:\Program Files\WorkBuddy\WorkBuddy AI.exe"#, 3);
+        assert!(script.contains("ping -n 4 127.0.0.1 >nul"), "{script}");
+        assert!(
+            script.contains(r#"if exist "C:\Program Files\WorkBuddy\WorkBuddy AI.exe" start "" "C:\Program Files\WorkBuddy\WorkBuddy AI.exe""#),
+            "{script}"
+        );
+        assert!(script.contains(r#"del "%~f0""#), "{script}");
+        // Embedded quotes cannot break out of the generated script.
+        let sanitized = restart_script(r#"C:\bad"path\x.exe"#, 2);
+        assert!(!sanitized.contains(r#""C:\bad"path\x.exe""#), "{sanitized}");
+        assert!(sanitized.contains(r#"C:\badpath\x.exe"#), "{sanitized}");
     }
 }

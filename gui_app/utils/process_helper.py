@@ -585,6 +585,57 @@ def _launch_windows_detached(
         return False
 
 
+def _spawn_restart_helper(target: str, delay_secs: int = 3) -> bool:
+    """Start a detached script that relaunches WorkBuddy after a short delay.
+
+    The helper is spawned *before* the client is terminated, so the relaunch
+    still happens even if the current process is closed as a side effect of
+    killing WorkBuddy (for example when running inside WorkBuddy's own
+    kill-on-close job object).
+    """
+    if platform.system() != "Windows":
+        return False
+    import tempfile
+
+    try:
+        script = Path(tempfile.gettempdir()) / f"workbuddy-restart-{os.getpid()}.cmd"
+        safe = target.replace('"', "")
+        parent = str(Path(safe).parent)
+        cd_line = f'cd /d "{parent}"\r\n' if parent and parent != "." else ""
+        pings = max(1, delay_secs) + 1  # ping -n N waits N-1 seconds
+        script.write_text(
+            "@echo off\r\nsetlocal\r\n"
+            f"ping -n {pings} 127.0.0.1 >nul\r\n"
+            f"{cd_line}"
+            f'if exist "{safe}" start "" "{safe}"\r\n'
+            '(goto) 2>nul & del "%~f0"\r\n',
+            encoding="ascii",
+        )
+        stdio = dict(
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        base_flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        try:
+            subprocess.Popen(
+                ["cmd", "/C", str(script)],
+                creationflags=base_flags | subprocess.CREATE_BREAKAWAY_FROM_JOB,
+                **stdio,
+            )
+            return True
+        except OSError:
+            pass
+        try:
+            subprocess.Popen(["cmd", "/C", str(script)], creationflags=base_flags, **stdio)
+            return True
+        except OSError:
+            return False
+    except Exception:
+        return False
+
+
 def restart_workbuddy(exe_path: str = "") -> Tuple[bool, str]:
     """Terminate running WorkBuddy processes and start a fresh instance."""
     import time
@@ -592,19 +643,21 @@ def restart_workbuddy(exe_path: str = "") -> Tuple[bool, str]:
     target = exe_path or find_workbuddy_executable()
     if target and (not Path(target).exists() or not is_client_executable_path(target)):
         return False, "Refusing to use WorkBuddy Quest as the WorkBuddy client."
+    if not target or not Path(target).exists():
+        # Never close the client when we cannot start it again.
+        return False, (
+            "Could not find the WorkBuddy executable to restart automatically. "
+            "Please launch WorkBuddy manually."
+        )
+
+    if _spawn_restart_helper(target, 3):
+        killed, kill_msg = kill_workbuddy_processes()
+        return True, f"{kill_msg}\nRestarting WorkBuddy ({Path(target).name}) in a moment..."
+
     killed, kill_msg = kill_workbuddy_processes()
 
     # Wait briefly for Windows file handles and SQLite WAL to flush/release
     time.sleep(1.2)
-
-    if not target:
-        target = find_workbuddy_executable()
-
-    if not target or not Path(target).exists():
-        return False, (
-            f"{kill_msg}\nHowever, the WorkBuddy executable could not be found to start automatically. "
-            "Please launch WorkBuddy manually."
-        )
 
     ok, launch_msg = launch_workbuddy(target)
     if ok:
