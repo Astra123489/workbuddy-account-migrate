@@ -12,6 +12,8 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 PROC_KEYWORDS = ("workbuddy", "codebuddy")
 
 # Executables from this project also contain "workbuddy" in their names.  They
@@ -238,6 +240,7 @@ def find_running_workbuddy_processes() -> Tuple[List[Dict[str, str]], bool]:
                     encoding="utf-8",
                     errors="replace",
                     timeout=10,
+                    creationflags=_NO_WINDOW,
                 )
                 for line in res.stdout.splitlines():
                     if not line.strip():
@@ -329,6 +332,7 @@ def kill_workbuddy_processes() -> Tuple[int, str]:
                         capture_output=True,
                         timeout=5,
                         check=False,
+                        creationflags=_NO_WINDOW,
                     )
                     if res.returncode == 0:
                         killed += 1
@@ -355,6 +359,7 @@ def kill_workbuddy_processes() -> Tuple[int, str]:
                     capture_output=True,
                     timeout=5,
                     check=False,
+                    creationflags=_NO_WINDOW,
                 )
             else:
                 subprocess.run(["kill", "-15", str(pid)], capture_output=True, timeout=5, check=False)
@@ -400,7 +405,7 @@ def find_workbuddy_executable() -> str:
                 "powershell", "-NoProfile", "-Command",
                 "(Get-Process -ErrorAction SilentlyContinue | Where-Object { ($_.ProcessName -like '*workbuddy*' -or $_.ProcessName -like '*codebuddy*') -and $_.Path } | ForEach-Object { $_.Path })"
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=5, creationflags=_NO_WINDOW)
             for line in res.stdout.splitlines():
                 p = line.strip()
                 if p and is_client_executable_path(p):

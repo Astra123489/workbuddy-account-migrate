@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::accounts::{self, SavedAccount};
 use crate::client_control;
 use crate::credits::{self, AccountCredit, CreditsClient};
+use crate::migrate;
 use crate::paths::{self, Edition};
 use crate::process;
 use crate::quota::{self, AccountQuota, ModelQuota, QuotaEvent};
@@ -1857,6 +1858,55 @@ impl AccountRouter {
         (true, summary)
     }
 
+    /// Run a full account merge (sessions, groups, memory, connectors, cloud
+    /// mapping) from the current account into the switch target.  Returns
+    /// `(completed, message)`; `false` lets the caller fall back to the old
+    /// single-conversation handoff.
+    fn full_merge_for_switch(
+        &mut self,
+        ep: &paths::EditionPaths,
+        current_uid: &str,
+        target_uid: &str,
+    ) -> (bool, String) {
+        let mut merge_logs: Vec<String> = Vec::new();
+        match migrate::run_account_migration(
+            ep,
+            current_uid,
+            target_uid,
+            true,
+            &mut |line| merge_logs.push(line.to_string()),
+        ) {
+            Ok(summary) => {
+                for line in &merge_logs {
+                    self.log(line);
+                }
+                let msg = if summary.skipped {
+                    "No account data needed merging.".to_string()
+                } else {
+                    format!(
+                        "Full account merge completed: {} session(s), {} group(s), {} cloud mapping(s) removed. Backup: {}.",
+                        summary.migrated_sessions,
+                        summary.migrated_spaces,
+                        summary.cloud_mappings_deleted,
+                        summary.backup_tag
+                    )
+                };
+                self.log(&msg);
+                (true, msg)
+            }
+            Err(e) => {
+                for line in &merge_logs {
+                    self.log(line);
+                }
+                let msg = format!(
+                    "Full account merge failed: {e}; falling back to single-conversation handoff."
+                );
+                self.log(&msg);
+                (false, msg)
+            }
+        }
+    }
+
     /// Hand off the session, switch credentials and restart WorkBuddy.
     pub fn switch_to(
         &mut self,
@@ -1923,10 +1973,17 @@ impl AccountRouter {
         self.log(&kill_msg);
         thread::sleep(Duration::from_millis(1200));
 
-        // 2. Move the conversation before the new account starts.
+        // 2. Full account merge before the new account starts: move every
+        // session, group (merged by name), memory file and connector of the
+        // old account into the target, like Full Account Merge does.  If the
+        // merge fails, fall back to moving just the active conversation so the
+        // switch is never blocked.
         let mut handoff_msg = String::new();
-        if !session_id.is_empty() {
-            let ep = paths::resolve_edition_with_custom(edition, custom_ref);
+        let ep = paths::resolve_edition_with_custom(edition, custom_ref);
+        let (merge_completed, merge_msg) =
+            self.full_merge_for_switch(&ep, &current_uid, target_uid);
+
+        if !merge_completed && !session_id.is_empty() {
             let mut handoff_logs: Vec<String> = Vec::new();
             let (ok, msg) = session::handoff_session(
                 &ep,
@@ -1958,7 +2015,6 @@ impl AccountRouter {
         // the new account starts (the decision names the paid model for credit
         // targets and the free model otherwise).
         if !session_id.is_empty() {
-            let ep = paths::resolve_edition_with_custom(edition, custom_ref);
             let model_name = quota::display_name_for(&desired_model, edition, custom_ref);
             let (ok, msg) =
                 session::set_session_model(&ep, &session_id, &desired_model, &model_name);
@@ -2024,7 +2080,9 @@ impl AccountRouter {
             "from": current_uid,
             "to": target_uid,
             "session_id": session_id,
-            "handoff": handoff_msg.contains("Handed off"),
+            "handoff": merge_completed || handoff_msg.contains("Handed off"),
+            "full_merge": merge_completed,
+            "merge": merge_msg,
         }));
         self.state.save();
 
@@ -2034,7 +2092,9 @@ impl AccountRouter {
         }
 
         let mut summary = format!("Switched to {target_email}.");
-        if !session_id.is_empty() {
+        if merge_completed {
+            summary.push_str(&format!(" {merge_msg}"));
+        } else if !session_id.is_empty() {
             if handoff_msg.contains("Handed off") {
                 summary.push_str(&format!(
                     " Session {}... handed over.",
@@ -2561,6 +2621,75 @@ mod tests {
         assert!(fetch_session("deleted", "uid1", Edition::Intl, Some(&custom)).is_none());
         assert!(fetch_session("", "uid1", Edition::Intl, Some(&custom)).is_none());
         assert!(fetch_session("nope", "uid1", Edition::Intl, Some(&custom)).is_none());
+    }
+
+    #[test]
+    fn switch_full_merge_moves_everything_to_target() {
+        let tmp = TempDir::new("router_full_merge");
+        let custom = tmp.path().to_string_lossy().into_owned();
+        let ep = paths::resolve_edition_with_custom(Edition::Intl, Some(&custom));
+        std::fs::create_dir_all(ep.root.join("storage")).unwrap();
+        std::fs::create_dir_all(&ep.memory_dir).unwrap();
+        std::fs::write(ep.memory_dir.join("cur_memory.md"), "cur memory").unwrap();
+        let conn = rusqlite::Connection::open(&ep.db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, user_id TEXT, title TEXT, custom_title TEXT,
+                model TEXT, last_activity_at INTEGER, updated_at INTEGER,
+                created_at INTEGER, deleted_at INTEGER, space_id TEXT
+            );
+            CREATE TABLE spaces (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL);
+            CREATE TABLE space_folders (space_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (space_id, path));
+            INSERT INTO sessions VALUES ('s1','cur','Chat A',NULL,'deepseek-v4.1-flash',10,0,0,NULL,'sp1');
+            INSERT INTO sessions VALUES ('s2','cur','Chat B',NULL,'deepseek-v4.1-flash',20,0,0,NULL,'sp2');
+            INSERT INTO sessions VALUES ('t1','target','Existing',NULL,'deepseek-v4.1-flash',30,0,0,NULL,'sp3');
+            INSERT INTO spaces VALUES ('sp1','cur','Macro Wheel');
+            INSERT INTO spaces VALUES ('sp2','cur','Only Cur');
+            INSERT INTO spaces VALUES ('sp3','target','Macro Wheel');
+            INSERT INTO space_folders VALUES ('sp1','G:/mw');
+            INSERT INTO space_folders VALUES ('sp3','G:/mw');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let (mut router, _) = test_router_in(
+            MODE_FREE_QUOTA,
+            vec![
+                test_snapshot("cur", true, false),
+                test_snapshot("target", false, false),
+            ],
+            vec![],
+            &custom,
+            true,
+        );
+        let (ok, msg) = router.full_merge_for_switch(&ep, "cur", "target");
+        assert!(ok, "{msg}");
+        assert!(msg.contains("Full account merge completed"), "{msg}");
+
+        let conn = rusqlite::Connection::open(&ep.db).unwrap();
+        let cur_sessions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions WHERE user_id='cur'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cur_sessions, 0);
+        let target_sessions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions WHERE user_id='target'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(target_sessions, 3);
+        let macro_groups: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM spaces WHERE lower(name)='macro wheel'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(macro_groups, 1);
+        let cur_groups: i64 = conn
+            .query_row("SELECT COUNT(*) FROM spaces WHERE user_id='cur'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cur_groups, 0);
+        assert!(ep.memory_dir.join("target_memory.md").exists());
+        let logs = router.take_logs().join("\n");
+        assert!(logs.contains("Full account merge completed"), "{logs}");
     }
 
     fn test_snapshot(uid: &str, capped: bool, credit_exhausted: bool) -> AccountSnapshot {

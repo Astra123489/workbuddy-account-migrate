@@ -10,17 +10,20 @@ fn total_credits(totals: &usage::UsageTotals) -> f64 {
 }
 
 fn period_card(ui: &mut Ui, width: f32, label: &str, totals: &usage::UsageTotals, accent: Color32) {
+    // Nori Stat card: card surface, 12px radius, hairline border, muted label,
+    // 24px bold value and quiet supporting lines.
     const HEIGHT: f32 = 148.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, HEIGHT), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(20), CARD);
+    let radius = CornerRadius::same(RADIUS_LG);
+    painter.rect_filled(rect, radius, CARD);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(20),
-        Stroke::new(2.0, BORDER),
+        radius,
+        Stroke::new(1.0, BORDER),
         StrokeKind::Inside,
     );
     let left = rect.left() + 16.0;
@@ -28,61 +31,61 @@ fn period_card(ui: &mut Ui, width: f32, label: &str, totals: &usage::UsageTotals
     if hovered {
         painter.rect_stroke(
             rect,
-            CornerRadius::same(20),
-            Stroke::new(2.0, tint_border(accent)),
+            radius,
+            Stroke::new(1.0, mix(CARD, accent, 0.55)),
             StrokeKind::Inside,
         );
     }
     painter.text(
-        Pos2::new(left, rect.top() + 13.0),
+        Pos2::new(left, rect.top() + 14.0),
         egui::Align2::LEFT_TOP,
         label,
-        font_xbold(12.5),
-        accent,
+        font_bold(11.5),
+        MUTED,
     );
     painter.text(
-        Pos2::new(left, rect.top() + 32.0),
+        Pos2::new(left, rect.top() + 34.0),
         egui::Align2::LEFT_TOP,
         format!("~{} cr", usage::format_credits(total_credits(totals))),
-        font_black(22.0),
-        TEXT,
+        font_bold(24.0),
+        NORI_TEXT_STRONG,
     );
     painter.text(
-        Pos2::new(left, rect.top() + 64.0),
+        Pos2::new(left, rect.top() + 68.0),
         egui::Align2::LEFT_TOP,
         format!("approx. {}", usage::format_usd(totals.total_usd())),
-        font_bold(11.2),
+        font_regular(11.5),
         GOLD,
     );
     painter.hline(
         rect.left() + 16.0..=rect.right() - 16.0,
-        rect.top() + 88.0,
-        Stroke::new(1.0, BORDER),
+        rect.top() + 92.0,
+        Stroke::new(1.0, NORI_BORDER_SUBTLE),
     );
     painter.text(
-        Pos2::new(left, rect.top() + 95.0),
+        Pos2::new(left, rect.top() + 99.0),
         egui::Align2::LEFT_TOP,
         format!(
             "Paid {} · Free est. {}",
             usage::format_credits(totals.credits_used),
             usage::format_credits(totals.free_value)
         ),
-        font_regular(10.6),
+        font_regular(10.8),
         MUTED,
     );
     painter.text(
-        Pos2::new(left, rect.top() + 111.0),
+        Pos2::new(left, rect.top() + 115.0),
         egui::Align2::LEFT_TOP,
         format!(
             "{} calls · {} tokens",
             totals.calls,
             usage::format_tokens(totals.total_tokens())
         ),
-        font_regular(10.6),
+        font_regular(10.8),
         TEXT_SOFT,
     );
     painter.text(
-        Pos2::new(left, rect.top() + 127.0),
+        Pos2::new(left, rect.top() + 131.0),
         egui::Align2::LEFT_TOP,
         format!("Saved ~{}", usage::format_usd(totals.saved_usd())),
         font_bold(10.8),
@@ -221,7 +224,7 @@ fn heatmap_widget(ui: &mut Ui, report: &UsageReport, metric: Metric) -> Option<(
                 let key = day.format("%Y-%m-%d").to_string();
                 let is_hover = hovered.as_ref().map(|(k, _)| k == &key).unwrap_or(false);
                 let color = if day > today {
-                    Color32::from_rgba_unmultiplied(20, 29, 18, 90)
+                    Color32::from_rgba_unmultiplied(31, 34, 31, 120)
                 } else {
                     let level = report
                         .days
@@ -262,10 +265,16 @@ fn quest_row(ui: &mut Ui, label: &str, hint: &str, done: bool, progress: f32, ac
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 38.0), Sense::click());
             if ui.is_rect_visible(rect) {
                 let painter = ui.painter();
-                painter.rect_filled(rect, CornerRadius::same(10), INSET);
+                painter.rect_filled(rect, CornerRadius::same(RADIUS_MD), CARD);
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(RADIUS_MD),
+                    Stroke::new(1.0, NORI_BORDER_SUBTLE),
+                    StrokeKind::Inside,
+                );
                 let tile = Rect::from_center_size(
-                    Pos2::new(rect.left() + 19.0, rect.center().y),
-                    Vec2::splat(24.0),
+                    Pos2::new(rect.left() + 18.0, rect.center().y),
+                    Vec2::splat(22.0),
                 );
                 paint_icon_tile(
                     painter,
@@ -274,34 +283,34 @@ fn quest_row(ui: &mut Ui, label: &str, hint: &str, done: bool, progress: f32, ac
                     if done { GREEN } else { accent },
                 );
                 painter.text(
-                    Pos2::new(rect.left() + 38.0, rect.center().y - 6.0),
+                    Pos2::new(rect.left() + 36.0, rect.center().y - 6.0),
                     egui::Align2::LEFT_CENTER,
                     label,
-                    font_bold(12.2),
+                    font_bold(12.0),
                     if done { GREEN_LIGHT } else { TEXT },
                 );
                 painter.text(
-                    Pos2::new(rect.left() + 38.0, rect.center().y + 8.0),
+                    Pos2::new(rect.left() + 36.0, rect.center().y + 8.0),
                     egui::Align2::LEFT_CENTER,
                     hint,
-                    font_regular(10.2),
+                    font_regular(10.6),
                     MUTED,
                 );
                 let bar_w = 86.0;
                 let bar_rect = Rect::from_min_size(
-                    Pos2::new(rect.right() - bar_w - 12.0, rect.center().y - 4.0),
-                    Vec2::new(bar_w, 8.0),
+                    Pos2::new(rect.right() - bar_w - 12.0, rect.center().y - 3.0),
+                    Vec2::new(bar_w, 6.0),
                 );
-                painter.rect_filled(bar_rect, CornerRadius::same(4), CARD_HI);
+                painter.rect_filled(bar_rect, CornerRadius::same(3), NORI_TRACK);
                 let frac = if done { 1.0 } else { progress.clamp(0.0, 1.0) };
                 let fill_rect = Rect::from_min_size(
                     bar_rect.min,
-                    Vec2::new((bar_w * frac).max(0.0), 8.0),
+                    Vec2::new((bar_w * frac).max(0.0), 6.0),
                 );
                 if frac > 0.0 {
                     painter.rect_filled(
                         fill_rect,
-                        CornerRadius::same(4),
+                        CornerRadius::same(3),
                         if done { GREEN } else { accent },
                     );
                 }
@@ -605,8 +614,8 @@ impl QuestApp {
                         ui,
                         "heat_metric",
                         &[
-                            ("CREDITS", self.usage_metric == Metric::Credits),
-                            ("TOKENS", self.usage_metric == Metric::Tokens),
+                            ("Credits", self.usage_metric == Metric::Credits),
+                            ("Tokens", self.usage_metric == Metric::Tokens),
                         ],
                         true,
                     ) {
@@ -682,7 +691,7 @@ impl QuestApp {
                             .spacing([22.0, 7.0])
                             .striped(true)
                             .show(ui, |ui| {
-                                for h in ["MODEL", "CALLS", "TOKENS", "TOK/S", "PAID (CR)", "FREE (EST.)", "SAVED"] {
+                                for h in ["Model", "Calls", "Tokens", "Tok/s", "Paid (cr)", "Free (est.)", "Saved"] {
                                     ui.label(RichText::new(h).font(font_xbold(10.5)).color(MUTED));
                                 }
                                 ui.end_row();
@@ -800,7 +809,7 @@ impl QuestApp {
                             .spacing([26.0, 7.0])
                             .striped(true)
                             .show(ui, |ui| {
-                                for h in ["PROJECT", "CALLS", "TOKENS", "CREDITS", "SAVED"] {
+                                for h in ["Project", "Calls", "Tokens", "Credits", "Saved"] {
                                     ui.label(RichText::new(h).font(font_xbold(10.5)).color(MUTED));
                                 }
                                 ui.end_row();
@@ -902,7 +911,7 @@ impl QuestApp {
                             .spacing([26.0, 7.0])
                             .striped(true)
                             .show(ui, |ui| {
-                                for h in ["DATE", "CALLS", "TOKENS", "CREDITS", "SAVED"] {
+                                for h in ["Date", "Calls", "Tokens", "Credits", "Saved"] {
                                     ui.label(RichText::new(h).font(font_xbold(10.5)).color(MUTED));
                                 }
                                 ui.end_row();

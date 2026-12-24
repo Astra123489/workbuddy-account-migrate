@@ -83,7 +83,7 @@ impl QuestApp {
                     let field = |ui: &mut Ui, label: &str| {
                         ui.label(RichText::new(label).font(font_xbold(10.5)).color(MUTED));
                     };
-                    field(ui, "ROUTING MODE");
+                    field(ui, "Routing mode");
                     egui::ComboBox::from_id_salt("router_mode")
                         .width(250.0)
                         .selected_text(self.router_cfg.mode_label())
@@ -99,7 +99,7 @@ impl QuestApp {
                                 "Auto router on credit",
                             );
                         });
-                    field(ui, "MODE BEHAVIOR");
+                    field(ui, "Mode behavior");
                     ui.label(
                         RichText::new(if self.router_cfg.mode_is_credit() {
                             "Rotate when paid credits are exhausted"
@@ -111,7 +111,7 @@ impl QuestApp {
                     );
                     ui.end_row();
 
-                    field(ui, "TRACKED FREE MODEL");
+                    field(ui, "Tracked free model");
                     let model_edition = self.router_cfg.edition_value();
                     let model_custom = self.router_cfg.custom_dir_opt().map(str::to_string);
                     let model_custom_ref = model_custom.as_deref();
@@ -138,7 +138,7 @@ impl QuestApp {
                         model_edition,
                         model_custom_ref,
                     ) {
-                        field(ui, "PAID CREDIT MODEL");
+                        field(ui, "Paid credit model");
                         ui.label(
                             RichText::new(match &entry.paid_id {
                                 Some(paid_id) => format!("{paid_id} (combined with free quota)"),
@@ -149,7 +149,7 @@ impl QuestApp {
                         );
                     }
                     ui.end_row();
-                    field(ui, "POLL INTERVAL");
+                    field(ui, "Poll interval");
                     ui.horizontal(|ui| {
                         drag_u64(ui, &mut self.router_cfg.poll_interval_sec, 10..=3600);
                         ui.label(
@@ -158,7 +158,7 @@ impl QuestApp {
                                 .color(MUTED),
                         );
                     });
-                    field(ui, "MIN CREDITS FOR PAID");
+                    field(ui, "Min credits for paid");
                     ui.horizontal(|ui| {
                         drag_f64(ui, &mut self.router_cfg.min_credit_balance, 0.0..=100000.0);
                         ui.label(
@@ -169,7 +169,7 @@ impl QuestApp {
                     });
                     ui.end_row();
 
-                    field(ui, "SAFETY MARGIN");
+                    field(ui, "Safety margin");
                     ui.horizontal(|ui| {
                         drag_i64(ui, &mut self.router_cfg.safety_margin, 0..=10000);
                         ui.label(
@@ -178,7 +178,7 @@ impl QuestApp {
                                 .color(MUTED),
                         );
                     });
-                    field(ui, "COOLDOWN PER ACCOUNT");
+                    field(ui, "Cooldown per account");
                     ui.horizontal(|ui| {
                         drag_u64(ui, &mut self.router_cfg.cooldown_sec, 0..=86400);
                         ui.label(
@@ -189,7 +189,7 @@ impl QuestApp {
                     });
                     ui.end_row();
 
-                    field(ui, "MAX SWITCHES / DAY");
+                    field(ui, "Max switches / day");
                     ui.horizontal(|ui| {
                         drag_u64(ui, &mut self.router_cfg.max_switches_per_day, 0..=100);
                         ui.label(
@@ -198,7 +198,7 @@ impl QuestApp {
                                 .color(MUTED),
                         );
                     });
-                    field(ui, "DEBUG PORT");
+                    field(ui, "Debug port");
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::DragValue::new(&mut self.router_cfg.debug_port)
@@ -216,7 +216,7 @@ impl QuestApp {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("CONTINUE PROMPT")
+                    RichText::new("Continue prompt")
                         .font(font_xbold(10.5))
                         .color(MUTED),
                 );
@@ -255,7 +255,7 @@ impl QuestApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("PAID CREDIT FALLBACK")
+                        RichText::new("Paid credit fallback")
                             .font(font_xbold(10.5))
                             .color(MUTED),
                     );
@@ -391,13 +391,13 @@ impl QuestApp {
                     .unwrap_or("stay");
                 let (fg, _bg) = decision_action_style(action);
                 let label = match action {
-                    "switch" => "SWITCH READY",
-                    "use_credit" => "USE CREDITS",
-                    "use_free" => "BACK TO FREE",
-                    "none" => "NO CANDIDATE",
-                    "error" => "ERROR",
-                    "dry_run" => "DRY RUN",
-                    _ => "STAY",
+                    "switch" => "Switch ready",
+                    "use_credit" => "Use credits",
+                    "use_free" => "Back to free",
+                    "none" => "No candidate",
+                    "error" => "Error",
+                    "dry_run" => "Dry run",
+                    _ => "Stay",
                 };
                 let model_name = decision
                     .get("model_name")
@@ -471,7 +471,7 @@ impl QuestApp {
                     .unwrap_or("");
                 let mut lines: Vec<(String, String)> = Vec::new();
                 lines.push((
-                    "CURRENT ACCOUNT".to_string(),
+                    "Current account".to_string(),
                     if current_email.is_empty() && current_uid.is_empty() {
                         "Not detected".to_string()
                     } else {
@@ -492,7 +492,7 @@ impl QuestApp {
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     lines.push((
-                        "TARGET ACCOUNT".to_string(),
+                        "Target account".to_string(),
                         format!("{} ({})", target_email, short_id(target_uid)),
                     ));
                 }
@@ -502,7 +502,7 @@ impl QuestApp {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
-                        lines.push(("TARGET MODEL".to_string(), target_model.to_string()));
+                        lines.push(("Target model".to_string(), target_model.to_string()));
                     }
                 }
                 if let Some(session) = decision.get("session").filter(|s| !s.is_null()) {
@@ -510,7 +510,7 @@ impl QuestApp {
                     let id = session.get("id").and_then(Value::as_str).unwrap_or("");
                     if !id.is_empty() {
                         lines.push((
-                            "RESUME CONVERSATION".to_string(),
+                            "Resume conversation".to_string(),
                             format!(
                                 "{} ({})",
                                 if title.is_empty() { "(untitled)" } else { title },
@@ -524,7 +524,7 @@ impl QuestApp {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 if !interrupted.is_empty() {
-                    lines.push(("INTERRUPTED SESSION".to_string(), short_id(interrupted)));
+                    lines.push(("Interrupted session".to_string(), short_id(interrupted)));
                 }
                 if let Some(ok) = decision.get("switch_ok").and_then(Value::as_bool) {
                     let msg = decision
@@ -532,7 +532,7 @@ impl QuestApp {
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     lines.push((
-                        "LAST SWITCH".to_string(),
+                        "Last switch".to_string(),
                         format!("{} {}", if ok { "OK:" } else { "Failed:" }, msg),
                     ));
                 }
@@ -546,7 +546,7 @@ impl QuestApp {
                                 ui.label(
                                     RichText::new(&label).font(font_xbold(10.5)).color(MUTED),
                                 );
-                                let value_color = if label == "LAST SWITCH"
+                                let value_color = if label == "Last switch"
                                     && value.starts_with("Failed:")
                                 {
                                     DANGER
@@ -575,7 +575,7 @@ impl QuestApp {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new("CANDIDATES")
+                            RichText::new("Candidates")
                                 .font(font_xbold(10.5))
                                 .color(MUTED),
                         );
@@ -662,12 +662,12 @@ impl QuestApp {
                             .striped(true)
                             .show(ui, |ui| {
                                 for h in [
-                                    "ACCOUNT",
-                                    "ACTIVE",
-                                    "STATE",
-                                    "REMAINING",
-                                    "RESETS",
-                                    "EVIDENCE",
+                                    "Account",
+                                    "Active",
+                                    "State",
+                                    "Remaining",
+                                    "Resets",
+                                    "Evidence",
                                 ] {
                                     ui.label(RichText::new(h).font(font_xbold(10.5)).color(MUTED));
                                 }
@@ -860,14 +860,14 @@ impl QuestApp {
                             .striped(true)
                             .show(ui, |ui| {
                                 for h in [
-                                    "ACCOUNT",
-                                    "BALANCE",
-                                    "PLAN",
-                                    "CHECKED IN TODAY",
-                                    "CHECK-IN STATE",
-                                    "STREAK",
-                                    "DAILY CREDIT",
-                                    "DETAIL",
+                                    "Account",
+                                    "Balance",
+                                    "Plan",
+                                    "Checked in today",
+                                    "Check-in state",
+                                    "Streak",
+                                    "Daily credit",
+                                    "Detail",
                                 ] {
                                     ui.label(RichText::new(h).font(font_xbold(10.5)).color(MUTED));
                                 }

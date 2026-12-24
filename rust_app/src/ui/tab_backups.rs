@@ -80,13 +80,13 @@ impl QuestApp {
                             .striped(true)
                             .show(ui, |ui| {
                                 for h in [
-                                    "BACKUP TAG",
-                                    "EDITION",
-                                    "CREATED",
-                                    "KIND",
-                                    "ACCOUNT FLOW",
-                                    "SESSION",
-                                    "CONTENTS",
+                                    "Backup tag",
+                                    "Edition",
+                                    "Created",
+                                    "Kind",
+                                    "Account flow",
+                                    "Session",
+                                    "Contents",
                                 ] {
                                     ui.label(RichText::new(h).font(font_xbold(10.5)).color(MUTED));
                                 }
@@ -119,8 +119,8 @@ impl QuestApp {
                                     let _ = pill(
                                         ui,
                                         match edition {
-                                            Edition::Intl => "INTL",
-                                            Edition::Domestic => "DOMESTIC",
+                                            Edition::Intl => "Intl",
+                                            Edition::Domestic => "Domestic",
                                         },
                                         edition_color,
                                     );
@@ -195,13 +195,13 @@ impl QuestApp {
                                         parts.push("DB");
                                     }
                                     if row.has_mem {
-                                        parts.push("MEM");
+                                        parts.push("Mem");
                                     }
                                     if row.has_conn {
-                                        parts.push("CONN");
+                                        parts.push("Conn");
                                     }
                                     if row.has_edge {
-                                        parts.push("EDGE");
+                                        parts.push("Edge");
                                     }
                                     ui.label(
                                         RichText::new(if parts.is_empty() {
@@ -278,8 +278,8 @@ impl QuestApp {
                 let _ = pill(
                     ui,
                     match edition {
-                        Edition::Intl => "INTL",
-                        Edition::Domestic => "DOMESTIC",
+                        Edition::Intl => "Intl",
+                        Edition::Domestic => "Domestic",
                     },
                     ORANGE,
                 );
@@ -288,7 +288,7 @@ impl QuestApp {
             inset_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("TAG").font(font_xbold(10.5)).color(MUTED));
+                    ui.label(RichText::new("Tag").font(font_xbold(10.5)).color(MUTED));
                     ui.label(
                         RichText::new(&row.tag)
                             .font(font_mono(11.2))
@@ -312,7 +312,7 @@ impl QuestApp {
                         let field = |ui: &mut Ui, label: &str| {
                             ui.label(RichText::new(label).font(font_xbold(10.5)).color(MUTED));
                         };
-                        field(ui, "CREATED");
+                        field(ui, "Created");
                         ui.label(
                             RichText::new(if row.created_at.is_empty() {
                                 "-"
@@ -322,7 +322,7 @@ impl QuestApp {
                             .font(font_regular(12.0))
                             .color(TEXT),
                         );
-                        field(ui, "ACCOUNT FLOW");
+                        field(ui, "Account flow");
                         ui.label(
                             RichText::new(format!(
                                 "{}  ->  {}",
@@ -342,7 +342,7 @@ impl QuestApp {
                         );
                         ui.end_row();
 
-                        field(ui, "SESSION");
+                        field(ui, "Session");
                         ui.label(
                             RichText::new(if row.session_id.is_empty() {
                                 "-".to_string()
@@ -352,7 +352,7 @@ impl QuestApp {
                             .font(font_mono(11.0))
                             .color(TEXT_SOFT),
                         );
-                        field(ui, "CONTENTS");
+                        field(ui, "Contents");
                         let mut parts: Vec<String> = Vec::new();
                         if row.has_db {
                             parts.push("database snapshot".to_string());

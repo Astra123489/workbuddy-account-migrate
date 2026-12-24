@@ -8,6 +8,26 @@ use std::time::{Duration, Instant};
 pub const PROC_KEYWORDS: [&str; 2] = ["workbuddy", "codebuddy"];
 pub const DEFAULT_DEBUG_PORT: u16 = 9333;
 
+/// Build a command that never opens a console window on Windows.
+///
+/// Every helper process (PowerShell, tasklist, taskkill, reg) is spawned with
+/// `CREATE_NO_WINDOW` so background probes and restarts never flash console or
+/// PowerShell windows on screen.
+pub fn hidden_command(program: &str) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new(program);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new(program)
+    }
+}
+
 /// Executables from this project also contain "workbuddy" in their names.
 /// They are not the WorkBuddy client, so detection/kill/discovery must never
 /// match them (otherwise restarting the client closes WorkBuddy Quest itself).
@@ -223,7 +243,7 @@ pub fn find_running_workbuddy_processes() -> (Vec<ProcessInfo>, bool) {
     // Fallback for unusual Windows setups and non-Windows hosts.
     #[cfg(windows)]
     {
-        if let Ok(output) = Command::new("tasklist")
+        if let Ok(output) = hidden_command("tasklist")
             .args(["/FO", "CSV", "/NH"])
             .output()
         {
@@ -299,7 +319,7 @@ pub fn kill_workbuddy_processes() -> (usize, String) {
         let failures = win_terminate_pids(&pids, 1.5);
         let mut killed = pids.len().saturating_sub(failures.len());
         for pid in failures {
-            match Command::new("taskkill")
+            match hidden_command("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
                 .output()
             {
@@ -372,7 +392,7 @@ pub fn find_workbuddy_executable() -> String {
     // 1. Running process path (Windows PowerShell).
     #[cfg(windows)]
     {
-        if let Ok(out) = Command::new("powershell")
+        if let Ok(out) = hidden_command("powershell")
             .args([
                 "-NoProfile",
                 "-Command",
@@ -687,13 +707,13 @@ pub fn scheme_for_edition(edition: &str) -> &'static str {
 fn windows_scheme_registered(scheme: &str) -> bool {
     for root in ["HKCU", "HKLM"] {
         let key = format!(r"Software\Classes\{scheme}");
-        if let Ok(out) = Command::new("reg").args(["query", &key]).output() {
+        if let Ok(out) = hidden_command("reg").args(["query", &key]).output() {
             if out.status.success() {
                 return true;
             }
         }
         let cmd_key = format!(r"Software\Classes\{scheme}\shell\open\command");
-        if let Ok(out) = Command::new("reg").args(["query", &cmd_key]).output() {
+        if let Ok(out) = hidden_command("reg").args(["query", &cmd_key]).output() {
             if out.status.success() {
                 return true;
             }

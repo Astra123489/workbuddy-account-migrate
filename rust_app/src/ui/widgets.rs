@@ -61,7 +61,7 @@ pub enum Icon {
 }
 
 pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
-    let w = (rect.width() * 0.09).clamp(1.3, 2.6);
+    let w = (rect.width() * 0.105).clamp(1.25, 2.1);
     let p = |x: f32, y: f32| {
         egui::pos2(
             rect.left() + rect.width() * x,
@@ -389,11 +389,11 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
 // ---------------------------------------------------------------------------
 
 pub fn brand_logo(ui: &mut Ui, size: f32) -> Response {
-    let lip = 4.0;
+    let lip = 3.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(size, size + lip), Sense::hover());
     if ui.is_rect_visible(rect) {
         let face = Rect::from_min_size(rect.min, Vec2::splat(size));
-        let radius = CornerRadius::same((size * 0.3) as u8);
+        let radius = CornerRadius::same((size * 0.28) as u8);
         let painter = ui.painter();
         painter.rect_filled(
             Rect::from_min_size(face.min + Vec2::new(0.0, lip), Vec2::splat(size)),
@@ -403,28 +403,28 @@ pub fn brand_logo(ui: &mut Ui, size: f32) -> Response {
         painter.rect_filled(face, radius, GREEN);
         draw_icon(
             painter,
-            Rect::from_center_size(face.center(), Vec2::splat(size * 0.56)),
+            Rect::from_center_size(face.center(), Vec2::splat(size * 0.54)),
             Icon::Logo,
-            INK,
+            Color32::WHITE,
         );
     }
     resp
 }
 
 pub fn paint_icon_tile(painter: &egui::Painter, rect: Rect, icon: Icon, accent: Color32) {
-    let radius = CornerRadius::same((rect.width() * 0.30).clamp(6.0, 16.0) as u8);
+    let radius = CornerRadius::same((rect.width() * 0.30).clamp(6.0, 12.0) as u8);
     painter.rect_filled(rect, radius, tint_bg(accent));
     painter.rect_stroke(
         rect,
         radius,
-        Stroke::new(2.0, tint_border(accent)),
+        Stroke::new(1.0, tint_border(accent)),
         StrokeKind::Inside,
     );
     draw_icon(
         painter,
-        Rect::from_center_size(rect.center(), Vec2::splat(rect.width() * 0.54)),
+        Rect::from_center_size(rect.center(), Vec2::splat(rect.width() * 0.52)),
         icon,
-        accent,
+        tone_fg(accent),
     );
 }
 
@@ -468,163 +468,143 @@ fn quest_button(
     min_width: f32,
     fixed_width: Option<f32>,
 ) -> Response {
-    let (height, lip, pad, fsize, icon_size, radius_n, gap): (f32, f32, f32, f32, f32, u8, f32) =
+    // Nori Button sizes: sm 26px / md 32px / lg 38px, radius 10–14, weight 600.
+    let (height, pad, fsize, icon_size, radius_n, gap, ledge): (f32, f32, f32, f32, u8, f32, f32) =
         match size {
-            ButtonSize::Normal => (42.0, 4.0, 18.0, 14.0, 16.0, 14, 8.0),
-            ButtonSize::Small => (34.0, 3.0, 13.0, 12.0, 14.0, 11, 6.0),
-            ButtonSize::Tiny => (28.0, 2.0, 10.0, 10.5, 12.0, 9, 5.0),
+            ButtonSize::Normal => (34.0, 16.0, 12.5, 14.0, RADIUS_LG, 8.0, 3.0),
+            ButtonSize::Small => (29.0, 12.0, 11.5, 13.0, RADIUS_MD, 6.0, 2.0),
+            ButtonSize::Tiny => (26.0, 10.0, 11.0, 12.0, RADIUS_MD, 5.0, 2.0),
         };
-    let flat = kind == ButtonKind::Flat;
-    let text = if flat {
-        label.to_string()
-    } else {
-        label.to_uppercase()
-    };
-    let font = font_xbold(fsize);
+    let ghost = kind == ButtonKind::Flat;
+    let text = label.to_string();
+    let font = font_bold(fsize);
     let probe = ui.ctx().fonts_mut(|f| f.layout_no_wrap(text.clone(), font.clone(), Color32::WHITE));
     let content_w = probe.size().x + if icon.is_some() { icon_size + gap } else { 0.0 };
-    let total_h = if flat { height - lip } else { height + lip };
     let width = fixed_width.unwrap_or_else(|| (content_w + pad * 2.0).max(min_width));
+    let (ring_pad, ledge_h) = if ghost { (0.0, 0.0) } else { (1.5, ledge) };
+    let total_w = width + ring_pad * 2.0;
+    let total_h = height + ring_pad + ledge_h;
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, total_h), sense);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), sense);
     if ui.is_rect_visible(rect) {
         let hover = enabled && resp.hovered();
         let pressed = enabled && resp.is_pointer_button_down_on();
-        let (face, lip_col, text_col, border, icon_col): (
+        let (face_base, hover_bg, press_bg, text_col, ledge_col, ring_col, down_press): (
+            Color32,
             Color32,
             Color32,
             Color32,
             Option<Color32>,
-            Color32,
+            Option<Color32>,
+            f32,
         ) = match kind {
-            ButtonKind::Primary => {
-                if enabled {
-                    (
-                        if hover { GREEN_HOVER } else { GREEN },
-                        GREEN_DARK,
-                        INK,
-                        None,
-                        INK,
-                    )
-                } else {
-                    (
-                        Color32::from_rgb(44, 68, 30),
-                        Color32::from_rgb(27, 44, 18),
-                        Color32::from_rgb(118, 146, 106),
-                        None,
-                        Color32::from_rgb(118, 146, 106),
-                    )
-                }
-            }
+            ButtonKind::Primary => (
+                GREEN,
+                GREEN_HOVER,
+                GREEN_HOVER,
+                Color32::WHITE,
+                Some(GREEN_DARK),
+                None,
+                3.0,
+            ),
             ButtonKind::Secondary => {
-                if enabled {
-                    (
-                        if hover { CARD_HOVER } else { CARD_HI },
-                        BG_DEEP,
-                        TEXT,
-                        Some(if hover { GREEN } else { BORDER_HI }),
-                        if hover { GREEN_LIGHT } else { GREEN },
-                    )
-                } else {
-                    (
-                        Color32::from_rgb(18, 25, 17),
-                        BG_DEEP,
-                        Color32::from_rgb(88, 104, 82),
-                        Some(BORDER),
-                        Color32::from_rgb(88, 104, 82),
-                    )
-                }
+                let ring = ring_color(CARD_HI);
+                (
+                    CARD_HI,
+                    CARD_HOVER,
+                    NORI_RAISED_PRESS,
+                    TEXT,
+                    Some(ring),
+                    Some(ring),
+                    1.5,
+                )
             }
-            ButtonKind::Danger => {
-                if enabled {
-                    (
-                        if hover { DANGER_HOVER } else { DANGER },
-                        DANGER_DARK,
-                        Color32::WHITE,
-                        None,
-                        Color32::WHITE,
-                    )
-                } else {
-                    (
-                        Color32::from_rgb(74, 38, 38),
-                        Color32::from_rgb(46, 24, 24),
-                        Color32::from_rgb(150, 112, 112),
-                        None,
-                        Color32::from_rgb(150, 112, 112),
-                    )
-                }
-            }
-            ButtonKind::Gold => {
-                if enabled {
-                    (
-                        if hover { lighten(GOLD, 0.12) } else { GOLD },
-                        GOLD_DARK,
-                        INK,
-                        None,
-                        INK,
-                    )
-                } else {
-                    (
-                        Color32::from_rgb(84, 70, 24),
-                        Color32::from_rgb(52, 43, 14),
-                        Color32::from_rgb(150, 132, 82),
-                        None,
-                        Color32::from_rgb(150, 132, 82),
-                    )
-                }
-            }
-            ButtonKind::Flat => {
-                if enabled {
-                    (
-                        if hover { CARD_HI } else { Color32::TRANSPARENT },
-                        Color32::TRANSPARENT,
-                        if hover { GREEN_LIGHT } else { TEXT_SOFT },
-                        None,
-                        if hover { GREEN_LIGHT } else { TEXT_SOFT },
-                    )
-                } else {
-                    (
-                        Color32::TRANSPARENT,
-                        Color32::TRANSPARENT,
-                        Color32::from_rgb(88, 104, 82),
-                        None,
-                        Color32::from_rgb(88, 104, 82),
-                    )
-                }
-            }
+            ButtonKind::Danger => (
+                DANGER,
+                DANGER_DARK,
+                DANGER_DARK,
+                Color32::WHITE,
+                Some(DANGER_DARK),
+                None,
+                3.0,
+            ),
+            ButtonKind::Gold => (
+                GOLD,
+                lighten(GOLD, 0.08),
+                GOLD_DARK,
+                Color32::from_rgb(24, 19, 8),
+                Some(GOLD_DARK),
+                None,
+                3.0,
+            ),
+            ButtonKind::Flat => (
+                Color32::TRANSPARENT,
+                CARD_HI,
+                NORI_RAISED_PRESS,
+                TEXT_SOFT,
+                None,
+                None,
+                0.0,
+            ),
         };
+        let (face, text_col, ledge_col, ring_col) = if !enabled {
+            let dim = mix(CARD_HI, Color32::WHITE, 0.03);
+            (
+                dim,
+                NORI_TEXT_FAINT,
+                if ghost { None } else { Some(mix(CARD_HI, Color32::WHITE, 0.06)) },
+                if ghost { None } else { Some(mix(CARD_HI, Color32::WHITE, 0.09)) },
+            )
+        } else {
+            let face = if pressed {
+                press_bg
+            } else if hover {
+                hover_bg
+            } else {
+                face_base
+            };
+            let text = if ghost && hover { TEXT } else { text_col };
+            (face, text, ledge_col, ring_col)
+        };
+
         let painter = ui.painter();
         let radius = CornerRadius::same(radius_n);
-        let down = if pressed { lip } else { 0.0 };
+        let down = if pressed { down_press } else { 0.0 };
         let face_rect = Rect::from_min_size(
-            Pos2::new(rect.left(), rect.top() + down),
+            Pos2::new(rect.left() + ring_pad, rect.top() + ring_pad + down),
             Vec2::new(width, height),
         );
-        if !flat {
-            let lip_rect = Rect::from_min_size(
-                Pos2::new(rect.left(), rect.top() + lip),
-                Vec2::new(width, height),
+        if let Some(ring) = ring_col {
+            painter.rect_filled(
+                face_rect.expand(ring_pad),
+                CornerRadius::same(radius_n.saturating_add(2)),
+                ring,
             );
-            painter.rect_filled(lip_rect, radius, lip_col);
+        }
+        if let Some(ledge_color) = ledge_col {
+            if !pressed {
+                let ledge_rect = Rect::from_min_size(
+                    Pos2::new(face_rect.left(), face_rect.top() + ledge),
+                    Vec2::new(width, height),
+                );
+                painter.rect_filled(ledge_rect, radius, ledge_color);
+            }
         }
         painter.rect_filled(face_rect, radius, face);
-        if let Some(border) = border {
-            painter.rect_stroke(
-                face_rect,
-                radius,
-                Stroke::new(2.0, border),
-                StrokeKind::Inside,
-            );
-        }
         if resp.has_focus() {
+            let focus_col = if matches!(kind, ButtonKind::Primary | ButtonKind::Danger | ButtonKind::Gold) {
+                Color32::WHITE
+            } else {
+                NORI_ACCENT_SOFT
+            };
             painter.rect_stroke(
-                rect.expand(2.0),
-                CornerRadius::same(radius_n.saturating_add(2)),
-                Stroke::new(2.0, GREEN_LIGHT),
+                face_rect.expand(ring_pad + 2.0),
+                CornerRadius::same(radius_n.saturating_add(4)),
+                Stroke::new(2.0, focus_col),
                 StrokeKind::Outside,
             );
         }
@@ -634,15 +614,17 @@ fn quest_button(
                 Pos2::new(x + icon_size / 2.0, face_rect.center().y),
                 Vec2::splat(icon_size),
             );
-            draw_icon(painter, ir, icon, icon_col);
+            draw_icon(painter, ir, icon, text_col);
             x += icon_size + gap;
         }
-        let galley = ui.ctx().fonts_mut(|f| f.layout_no_wrap(text, font, text_col));
-        painter.galley(
-            Pos2::new(x, face_rect.center().y - galley.size().y / 2.0),
-            galley,
-            text_col,
-        );
+        if !text.is_empty() {
+            let galley = ui.ctx().fonts_mut(|f| f.layout_no_wrap(text, font, text_col));
+            painter.galley(
+                Pos2::new(x, face_rect.center().y - galley.size().y / 2.0),
+                galley,
+                text_col,
+            );
+        }
     }
     resp
 }
@@ -735,29 +717,39 @@ fn pill_impl(
     accent: Color32,
     solid: bool,
 ) -> Response {
+    // Nori Badge / Keycap: 20px tall, 8px horizontal padding, 6px radius,
+    // 10px medium text, sentence case.
     let (bg, fg, border) = if solid {
-        (accent, INK, accent)
+        let fg = if accent == GOLD || accent == ORANGE || accent == GREEN_LIGHT {
+            Color32::from_rgb(18, 15, 8)
+        } else {
+            Color32::WHITE
+        };
+        (accent, fg, accent)
     } else {
-        (tint_bg(accent), accent, tint_border(accent))
+        (tint_bg(accent), tone_fg(accent), tint_border(accent))
     };
-    let font = font_xbold(10.5);
-    let galley = ui.ctx().fonts_mut(|f| f.layout_no_wrap(text.to_uppercase(), font, fg));
+    let font = font_bold(10.0);
+    let galley = ui.ctx().fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, fg));
     let icon_s = 11.0;
     let gap = 4.0;
-    let pad_x = 9.0;
-    let h = 23.0;
+    let pad_x = 8.0;
+    let h = 20.0;
     let content_w = galley.size().x + if icon.is_some() { icon_s + gap } else { 0.0 };
-    let w = content_w + pad_x * 2.0;
+    let w = (content_w + pad_x * 2.0).max(20.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(11), bg);
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(11),
-            Stroke::new(1.5, border),
-            StrokeKind::Inside,
-        );
+        let radius = CornerRadius::same(RADIUS_SM);
+        painter.rect_filled(rect, radius, bg);
+        if !solid {
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0, border),
+                StrokeKind::Inside,
+            );
+        }
         let mut x = rect.center().x - content_w / 2.0;
         if let Some(icon) = icon {
             draw_icon(
@@ -795,11 +787,11 @@ pub fn pill_solid(ui: &mut Ui, text: &str, accent: Color32) -> Response {
 
 pub fn card_header(ui: &mut Ui, icon: Icon, accent: Color32, title: &str, subtitle: &str) {
     ui.horizontal(|ui| {
-        icon_tile(ui, icon, accent, 34.0);
+        icon_tile(ui, icon, accent, 30.0);
         ui.add_space(2.0);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(title).font(font_xbold(16.5)).color(TEXT));
+            ui.label(RichText::new(title).font(font_bold(14.5)).color(NORI_TEXT_STRONG));
             if !subtitle.is_empty() {
                 ui.add(
                     egui::Label::new(
@@ -826,12 +818,12 @@ pub fn card_header_row(
     let reserve = (total_w * 0.42).clamp(140.0, 320.0);
     let left_w = (total_w - reserve - 12.0).max(160.0);
     ui.horizontal(|ui| {
-        icon_tile(ui, icon, accent, 34.0);
+        icon_tile(ui, icon, accent, 30.0);
         ui.add_space(2.0);
         ui.vertical(|ui| {
-            ui.set_max_width((left_w - 44.0).max(100.0));
+            ui.set_max_width((left_w - 40.0).max(100.0));
             ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(title).font(font_xbold(16.5)).color(TEXT));
+            ui.label(RichText::new(title).font(font_bold(14.5)).color(NORI_TEXT_STRONG));
             if !subtitle.is_empty() {
                 ui.add(
                     egui::Label::new(
@@ -858,9 +850,9 @@ pub fn tab_header(
     actions: impl FnOnce(&mut Ui),
 ) {
     ui.horizontal(|ui| {
-        icon_tile(ui, icon, accent, 46.0);
+        icon_tile(ui, icon, accent, 38.0);
         ui.add_space(2.0);
-        ui.label(RichText::new(title).font(font_black(27.0)).color(TEXT));
+        ui.label(RichText::new(title).font(font_bold(21.0)).color(NORI_TEXT_STRONG));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             actions(ui);
         });
@@ -869,7 +861,7 @@ pub fn tab_header(
     ui.add(
         egui::Label::new(
             RichText::new(subtitle)
-                .font(font_regular(13.0))
+                .font(font_regular(12.5))
                 .color(MUTED),
         )
         .wrap(),
@@ -882,13 +874,15 @@ pub fn tab_header(
 // ---------------------------------------------------------------------------
 
 pub fn check_row(ui: &mut Ui, checked: &mut bool, label: &str) -> bool {
-    let font = font_bold(12.8);
-    let wrap = (ui.available_width() - 34.0).max(80.0);
-    let probe = ui.ctx().fonts_mut(|f| f.layout(label.to_string(), font.clone(), TEXT_SOFT, wrap));
+    // Nori Checkbox: 18px box, 5px radius, field fill + hairline edge, accent
+    // fill and white check mark when selected; 12.5px medium white label.
+    let font = font_bold(12.5);
+    let wrap = (ui.available_width() - 26.0).max(60.0);
+    let probe = ui.ctx().fonts_mut(|f| f.layout(label.to_string(), font.clone(), NORI_TEXT_STRONG, wrap));
     let text_w = probe.size().x;
     let text_h = probe.size().y;
-    let h = text_h.max(22.0);
-    let width = (30.0 + text_w).min(ui.available_width()).max(32.0);
+    let h = text_h.max(18.0);
+    let width = (26.0 + text_w).min(ui.available_width()).max(26.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
     let changed = resp.clicked();
     if changed {
@@ -897,51 +891,41 @@ pub fn check_row(ui: &mut Ui, checked: &mut bool, label: &str) -> bool {
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let box_rect = Rect::from_center_size(
-            Pos2::new(rect.left() + 11.0, rect.center().y),
-            Vec2::splat(22.0),
+            Pos2::new(rect.left() + 9.0, rect.center().y),
+            Vec2::splat(18.0),
         );
-        let radius = CornerRadius::same(7);
+        let radius = CornerRadius::same(5);
         let hover = resp.hovered();
         if *checked {
-            painter.rect_filled(
-                Rect::from_min_size(box_rect.min + Vec2::new(0.0, 2.0), box_rect.size()),
-                radius,
-                GREEN_DARK,
-            );
-            painter.rect_filled(
-                box_rect.translate(Vec2::new(0.0, -0.5)),
-                radius,
-                if hover { GREEN_HOVER } else { GREEN },
-            );
+            painter.rect_filled(box_rect, radius, if hover { GREEN_HOVER } else { GREEN });
             draw_icon(
                 painter,
-                Rect::from_center_size(box_rect.center(), Vec2::splat(14.0)),
+                Rect::from_center_size(box_rect.center(), Vec2::splat(12.0)),
                 Icon::Check,
-                INK,
+                Color32::WHITE,
             );
         } else {
-            painter.rect_filled(box_rect, radius, INSET);
+            painter.rect_filled(box_rect, radius, NORI_FIELD);
             painter.rect_stroke(
                 box_rect,
                 radius,
-                Stroke::new(2.0, if hover { GREEN } else { BORDER_HI }),
+                Stroke::new(1.0, if hover { NORI_FIELD_FOCUS } else { NORI_MATTE_EDGE_STRONG }),
                 StrokeKind::Inside,
             );
         }
         if resp.has_focus() {
             painter.rect_stroke(
                 box_rect.expand(2.0),
-                CornerRadius::same(9),
-                Stroke::new(2.0, GREEN_LIGHT),
+                CornerRadius::same(7),
+                Stroke::new(2.0, NORI_ACCENT_SOFT),
                 StrokeKind::Outside,
             );
         }
-        let text_color = if hover { TEXT } else { TEXT_SOFT };
-        let galley = ui.ctx().fonts_mut(|f| f.layout(label.to_string(), font, text_color, wrap));
+        let galley = ui.ctx().fonts_mut(|f| f.layout(label.to_string(), font, NORI_TEXT_STRONG, wrap));
         painter.galley(
-            Pos2::new(rect.left() + 30.0, rect.center().y - galley.size().y / 2.0),
+            Pos2::new(rect.left() + 26.0, rect.center().y - galley.size().y / 2.0),
             galley,
-            text_color,
+            NORI_TEXT_STRONG,
         );
     }
     changed
@@ -957,40 +941,59 @@ pub fn segmented(
     options: &[(&str, bool)],
     small: bool,
 ) -> Option<usize> {
-    let (h, font_size, pad_x, lip): (f32, f32, f32, f32) = if small {
-        (26.0, 10.0, 9.0, 2.0)
+    // Nori SegmentedControl: track-coloured container with a ring + ledge, a
+    // leaf-green indicator pill behind the selected option, sentence-case text.
+    let (opt_h, font_size, pad_x, pad): (f32, f32, f32, f32) = if small {
+        (22.0, 11.0, 9.0, 2.0)
     } else {
-        (32.0, 11.5, 13.0, 3.0)
+        (26.0, 11.5, 11.0, 2.0)
     };
-    let font = font_xbold(font_size);
+    let font = font_bold(font_size);
     let galleys: Vec<Arc<egui::Galley>> = options
         .iter()
         .map(|(label, _)| {
-            ui.ctx().fonts_mut(|f| f.layout_no_wrap(label.to_uppercase(), font.clone(), TEXT))
+            ui.ctx().fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), TEXT))
         })
         .collect();
     let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + pad_x * 2.0).collect();
-    let inner_gap = 4.0;
-    let total_w: f32 = widths.iter().sum::<f32>()
+    let inner_gap = 2.0;
+    let track_w: f32 = widths.iter().sum::<f32>()
         + inner_gap * (options.len().saturating_sub(1)) as f32
-        + 8.0;
-    let total_h = h + 8.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
-    let painter = ui.painter();
-    let container_radius = CornerRadius::same(((total_h * 0.5).ceil()) as u8);
-    painter.rect_filled(rect, container_radius, INSET);
-    painter.rect_stroke(
-        rect,
-        container_radius,
-        Stroke::new(2.0, BORDER),
-        StrokeKind::Inside,
+        + pad * 2.0;
+    let track_h = opt_h + pad * 2.0;
+    let ring_pad = 1.5_f32;
+    let ledge = 3.0_f32;
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(track_w + ring_pad * 2.0, track_h + ring_pad + ledge),
+        Sense::hover(),
     );
+    let painter = ui.painter();
+    let track_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + ring_pad, rect.top() + ring_pad),
+        Vec2::new(track_w, track_h),
+    );
+    let container_radius = CornerRadius::same(8);
+    painter.rect_filled(
+        track_rect.expand(ring_pad),
+        CornerRadius::same(10),
+        NORI_TRACK_RING,
+    );
+    painter.rect_filled(
+        Rect::from_min_size(
+            Pos2::new(track_rect.left(), track_rect.top() + ledge),
+            track_rect.size(),
+        ),
+        container_radius,
+        NORI_TRACK_RING,
+    );
+    painter.rect_filled(track_rect, container_radius, NORI_TRACK);
+
     let mut clicked = None;
-    let mut x = rect.left() + 4.0;
+    let mut x = track_rect.left() + pad;
     for (i, ((_, selected), width)) in options.iter().zip(widths.iter()).enumerate() {
         let option_rect = Rect::from_min_size(
-            Pos2::new(x, rect.top() + 2.0),
-            Vec2::new(*width, h),
+            Pos2::new(x, track_rect.top() + pad),
+            Vec2::new(*width, opt_h),
         );
         let resp = ui.interact(
             option_rect,
@@ -998,44 +1001,29 @@ pub fn segmented(
             Sense::click(),
         );
         let hover = resp.hovered();
-        let radius = CornerRadius::same(((h * 0.5).ceil()) as u8);
+        let radius = CornerRadius::same(RADIUS_SM);
         if *selected {
-            painter.rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(option_rect.left(), option_rect.top() + lip),
-                    option_rect.size(),
-                ),
-                radius,
-                GREEN_DARK,
-            );
-            painter.rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(option_rect.left(), option_rect.top() - 1.0),
-                    option_rect.size(),
-                ),
-                radius,
-                if hover { GREEN_HOVER } else { GREEN },
-            );
+            painter.rect_filled(option_rect, radius, GREEN);
         } else if hover {
-            painter.rect_filled(option_rect, radius, CARD_HI);
+            painter.rect_filled(option_rect, radius, Color32::from_white_alpha(13));
         }
         if resp.has_focus() {
             painter.rect_stroke(
-                option_rect.expand(1.5),
-                CornerRadius::same(((h * 0.5).ceil() as u8).saturating_add(2)),
-                Stroke::new(2.0, GREEN_LIGHT),
-                StrokeKind::Outside,
+                option_rect.shrink(0.5),
+                radius,
+                Stroke::new(2.0, if *selected { Color32::WHITE } else { NORI_ACCENT_SOFT }),
+                StrokeKind::Inside,
             );
         }
         let color = if *selected {
-            INK
+            Color32::WHITE
         } else if hover {
             TEXT
         } else {
-            MUTED
+            TEXT_SOFT
         };
         let galley = ui.ctx().fonts_mut(|f| {
-            f.layout_no_wrap(options[i].0.to_uppercase(), font.clone(), color)
+            f.layout_no_wrap(options[i].0.to_string(), font.clone(), color)
         });
         painter.galley(
             Pos2::new(
@@ -1058,43 +1046,45 @@ pub fn segmented(
 // ---------------------------------------------------------------------------
 
 pub fn text_input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> Response {
+    // Nori Input: 34px field with 12px radius, hairline edge, neutral focus ring.
     let width = width.max(40.0);
-    let height = 36.0;
+    let height = 34.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     {
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(12), INSET);
+        let radius = CornerRadius::same(RADIUS_LG);
+        painter.rect_filled(rect, radius, NORI_FIELD);
         painter.rect_stroke(
             rect,
-            CornerRadius::same(12),
-            Stroke::new(2.0, BORDER),
+            radius,
+            Stroke::new(1.0, NORI_MATTE_EDGE),
             StrokeKind::Inside,
         );
     }
     let inner = Rect::from_min_max(
-        rect.min + Vec2::new(11.0, 8.0),
-        rect.max - Vec2::new(11.0, 8.0),
+        rect.min + Vec2::new(10.0, 8.0),
+        rect.max - Vec2::new(10.0, 8.0),
     );
     let resp = ui.put(
         inner,
         egui::TextEdit::singleline(value)
             .frame(egui::Frame::NONE)
-            .hint_text(RichText::new(hint).font(font_regular(12.2)).color(MUTED))
-            .font(font_bold(12.8))
+            .hint_text(RichText::new(hint).font(font_regular(12.5)).color(NORI_TEXT_MUTED))
+            .font(font_regular(12.5))
             .text_color(TEXT),
     );
     if resp.has_focus() {
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(12),
-            Stroke::new(2.0, GREEN),
+            CornerRadius::same(RADIUS_LG),
+            Stroke::new(1.0, NORI_FIELD_FOCUS),
             StrokeKind::Inside,
         );
     } else if resp.hovered() {
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(12),
-            Stroke::new(2.0, BORDER_HI),
+            CornerRadius::same(RADIUS_LG),
+            Stroke::new(1.0, NORI_MATTE_EDGE_STRONG),
             StrokeKind::Inside,
         );
     }
@@ -1109,40 +1099,20 @@ pub fn progress_bar(
     width: f32,
     height: f32,
 ) {
+    // Nori ProgressBar: flat track, fully rounded ends, no border or gloss.
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let id = ui.scope_id().with(("wb_progress", id_salt));
     let frac = ui
         .ctx()
-        .animate_value_with_time(id, fraction.clamp(0.0, 1.0), 0.25);
+        .animate_value_with_time(id, fraction.clamp(0.0, 1.0), 0.20);
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let radius = CornerRadius::same((height / 2.0).ceil() as u8);
-        painter.rect_filled(rect, radius, INSET);
-        painter.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.5, BORDER),
-            StrokeKind::Inside,
-        );
-        let inner = rect.shrink(2.0);
+        painter.rect_filled(rect, radius, NORI_TRACK);
         if frac > 0.0 {
-            let fw = (inner.width() * frac).max(inner.height()).min(inner.width());
-            let fill_rect = Rect::from_min_size(inner.min, Vec2::new(fw, inner.height()));
-            painter.rect_filled(
-                fill_rect,
-                CornerRadius::same((inner.height() / 2.0).ceil() as u8),
-                color,
-            );
-            let shine = Rect::from_min_size(
-                fill_rect.min + Vec2::new(3.0, 2.0),
-                Vec2::new(
-                    (fill_rect.width() - 6.0).max(0.0),
-                    (fill_rect.height() * 0.32).max(1.0),
-                ),
-            );
-            if shine.width() > 1.0 {
-                painter.rect_filled(shine, CornerRadius::same(3), Color32::from_white_alpha(46));
-            }
+            let fw = (rect.width() * frac).max(height).min(rect.width());
+            let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fw, height));
+            painter.rect_filled(fill_rect, radius, color);
         }
     }
 }
@@ -1154,28 +1124,23 @@ pub fn row_button(
     width: f32,
     font: FontId,
 ) -> Response {
-    let h = (font.size + 12.0).max(26.0);
+    // Nori sidebar/list item: 9px radius, accent-tint active row, no outline.
+    let h = (font.size + 14.0).max(30.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let hover = resp.hovered();
-        let radius = CornerRadius::same(8);
+        let radius = CornerRadius::same(9);
         if selected {
             painter.rect_filled(rect, radius, GREEN_TINT);
-            painter.rect_stroke(
-                rect,
-                radius,
-                Stroke::new(2.0, GREEN),
-                StrokeKind::Inside,
-            );
         } else if hover {
-            painter.rect_filled(rect, radius, CARD_HOVER);
+            painter.rect_filled(rect, radius, CARD_HI);
         }
         if resp.has_focus() {
             painter.rect_stroke(
                 rect.expand(1.5),
-                CornerRadius::same(9),
-                Stroke::new(2.0, GREEN_LIGHT),
+                CornerRadius::same(10),
+                Stroke::new(2.0, NORI_ACCENT_SOFT),
                 StrokeKind::Outside,
             );
         }
@@ -1189,7 +1154,7 @@ pub fn row_button(
         let galley = ui.ctx().fonts_mut(|f| f.layout_no_wrap(label.to_string(), font, color));
         let clip = painter.with_clip_rect(rect.shrink(2.0));
         clip.galley(
-            Pos2::new(rect.left() + 9.0, rect.center().y - galley.size().y / 2.0),
+            Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0),
             galley,
             color,
         );
@@ -1198,11 +1163,23 @@ pub fn row_button(
 }
 
 pub fn empty_state(ui: &mut Ui, icon: Icon, accent: Color32, title: &str, body: &str) {
+    // Nori EmptyState: neutral raised icon tile, semibold title, muted description.
+    let _ = accent;
     ui.vertical_centered(|ui| {
-        ui.add_space(8.0);
-        icon_tile(ui, icon, accent, 46.0);
+        ui.add_space(10.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            painter.rect_filled(rect, CornerRadius::same(RADIUS_LG), CARD_HI);
+            draw_icon(
+                painter,
+                Rect::from_center_size(rect.center(), Vec2::splat(22.0)),
+                icon,
+                MUTED,
+            );
+        }
         ui.add_space(4.0);
-        ui.label(RichText::new(title).font(font_xbold(15.5)).color(TEXT));
+        ui.label(RichText::new(title).font(font_bold(14.0)).color(NORI_TEXT_STRONG));
         ui.add(
             egui::Label::new(
                 RichText::new(body)
@@ -1211,7 +1188,7 @@ pub fn empty_state(ui: &mut Ui, icon: Icon, accent: Color32, title: &str, body: 
             )
             .wrap(),
         );
-        ui.add_space(6.0);
+        ui.add_space(8.0);
     });
 }
 
@@ -1241,6 +1218,8 @@ pub struct Toast {
 
 /// Draws one toast card.  Returns true when the toast has expired.
 pub fn draw_toast(ui: &mut Ui, toast: &Toast) -> bool {
+    // Nori Toast: popover surface, 14px radius, strong hairline border, plain
+    // tinted icon, medium white title and muted description.
     let age = toast.created.elapsed().as_secs_f32();
     if age > 3.6 {
         return true;
@@ -1249,9 +1228,9 @@ pub fn draw_toast(ui: &mut Ui, toast: &Toast) -> bool {
     let fade_out = ((3.6 - age) / 0.3).clamp(0.0, 1.0);
     let alpha = (fade_in * fade_out).clamp(0.0, 1.0);
     let ease = 1.0 - (1.0 - fade_in).powi(3);
-    let slide = (1.0 - ease) * 40.0;
-    let w = 336.0;
-    let h = 64.0;
+    let slide = (1.0 - ease) * 24.0;
+    let w = 340.0;
+    let h = 62.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h + 8.0), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return false;
@@ -1261,53 +1240,59 @@ pub fn draw_toast(ui: &mut Ui, toast: &Toast) -> bool {
         ToastKind::Xp => (GREEN_LIGHT, Icon::Bolt),
         ToastKind::LevelUp => (GOLD, Icon::Trophy),
         ToastKind::Success => (GREEN_LIGHT, Icon::Check),
-        ToastKind::Error => (DANGER, Icon::Warning),
-        ToastKind::Info => (BLUE, Icon::Info),
+        ToastKind::Error => (NORI_DANGER_TEXT, Icon::Warning),
+        ToastKind::Info => (NORI_INFO, Icon::Info),
     };
     let fade = |c: Color32| {
         Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * alpha) as u8)
     };
     let painter = ui.painter();
+    let radius = CornerRadius::same(RADIUS_XL);
     painter.rect_filled(
-        draw_rect.translate(Vec2::new(0.0, 4.0)),
-        CornerRadius::same(16),
-        Color32::from_black_alpha((110.0 * alpha) as u8),
+        draw_rect.translate(Vec2::new(0.0, 7.0)).expand(2.0),
+        CornerRadius::same(18),
+        Color32::from_black_alpha((80.0 * alpha) as u8),
     );
-    painter.rect_filled(draw_rect, CornerRadius::same(16), fade(CARD));
+    painter.rect_filled(draw_rect, radius, fade(NORI_POPOVER));
     painter.rect_stroke(
         draw_rect,
-        CornerRadius::same(16),
-        Stroke::new(2.0, fade(tint_border(accent))),
+        radius,
+        Stroke::new(
+            1.0,
+            fade(if toast.kind == ToastKind::Error {
+                NORI_DANGER_BORDER
+            } else {
+                BORDER_HI
+            }),
+        ),
         StrokeKind::Inside,
     );
-    let tile = Rect::from_min_size(draw_rect.min + Vec2::new(12.0, 14.0), Vec2::splat(36.0));
-    painter.rect_filled(tile, CornerRadius::same(11), fade(tint_bg(accent)));
     draw_icon(
         painter,
-        Rect::from_center_size(tile.center(), Vec2::splat(20.0)),
+        Rect::from_center_size(Pos2::new(draw_rect.left() + 24.0, draw_rect.top() + 22.0), Vec2::splat(17.0)),
         icon,
         fade(accent),
     );
     painter.text(
-        Pos2::new(draw_rect.left() + 60.0, draw_rect.top() + 13.0),
+        Pos2::new(draw_rect.left() + 42.0, draw_rect.top() + 11.0),
         Align2::LEFT_TOP,
         &toast.title,
-        font_xbold(12.5),
-        fade(accent),
+        font_bold(12.5),
+        fade(NORI_TEXT_STRONG),
     );
     if !toast.detail.is_empty() {
         let galley = ui.ctx().fonts_mut(|f| {
             f.layout(
                 toast.detail.clone(),
-                font_bold(11.0),
-                fade(TEXT_SOFT),
-                w - 130.0,
+                font_regular(12.0),
+                fade(NORI_TEXT_MUTED),
+                w - 116.0,
             )
         });
         painter.galley(
-            Pos2::new(draw_rect.left() + 60.0, draw_rect.top() + 32.0),
+            Pos2::new(draw_rect.left() + 42.0, draw_rect.top() + 30.0),
             galley,
-            fade(TEXT_SOFT),
+            fade(NORI_TEXT_MUTED),
         );
     }
     if toast.xp > 0 {
@@ -1315,7 +1300,7 @@ pub fn draw_toast(ui: &mut Ui, toast: &Toast) -> bool {
             Pos2::new(draw_rect.right() - 14.0, draw_rect.center().y),
             Align2::RIGHT_CENTER,
             format!("+{} XP", toast.xp),
-            font_black(15.0),
+            font_bold(12.5),
             fade(GREEN_LIGHT),
         );
     }
@@ -1335,23 +1320,24 @@ pub fn modal_backdrop(ctx: &egui::Context) -> bool {
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
             ui.painter()
-                .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(175));
+                .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(184));
             clicked = resp.clicked();
         });
     clicked
 }
 
 pub fn modal_frame() -> egui::Frame {
+    // Nori Dialog: card surface, 1px border, 24px radius, deep dialog shadow.
     egui::Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(2.0, BORDER_HI))
-        .corner_radius(CornerRadius::same(22))
-        .inner_margin(egui::Margin::same(22))
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(RADIUS_DIALOG))
+        .inner_margin(egui::Margin::same(20))
         .shadow(egui::Shadow {
-            offset: [0, 10],
-            blur: 30,
+            offset: [0, 24],
+            blur: 70,
             spread: 0,
-            color: Color32::from_black_alpha(150),
+            color: Color32::from_black_alpha(158),
         })
 }
 
@@ -1377,16 +1363,16 @@ pub fn modal_area<R>(
 
 pub fn modal_header(ui: &mut Ui, icon: Icon, accent: Color32, title: &str, subtitle: &str) {
     ui.horizontal(|ui| {
-        icon_tile(ui, icon, accent, 42.0);
+        icon_tile(ui, icon, accent, 36.0);
         ui.add_space(2.0);
         ui.vertical(|ui| {
             ui.set_max_width((ui.available_width() - 8.0).max(120.0));
-            ui.label(RichText::new(title).font(font_black(21.0)).color(TEXT));
+            ui.label(RichText::new(title).font(font_bold(19.0)).color(NORI_TEXT_STRONG));
             if !subtitle.is_empty() {
                 ui.add(
                     egui::Label::new(
                         RichText::new(subtitle)
-                            .font(font_regular(12.0))
+                            .font(font_regular(12.5))
                             .color(MUTED),
                     )
                     .wrap(),
@@ -1394,7 +1380,7 @@ pub fn modal_header(ui: &mut Ui, icon: Icon, accent: Color32, title: &str, subti
             }
         });
     });
-    ui.add_space(10.0);
+    ui.add_space(12.0);
 }
 
 // ---------------------------------------------------------------------------

@@ -1758,9 +1758,29 @@ class AccountRouter:
         self.log(kill_msg)
         time.sleep(1.2)
 
-        # 2. Move the conversation before the new account starts.
+        # 2. Full account merge before the new account starts: move every
+        # session, group (same-name groups merged), memory file and connector
+        # of the old account into the target, like Full Account Merge does.
+        # Fall back to moving just the active conversation if it fails.
+        merge_completed = False
+        merge_msg = ""
         handoff_msg = ""
-        if session_id:
+        try:
+            merge_completed = Bridge.run_account_migration(
+                self.config.edition,
+                current_uid,
+                target_uid,
+                reset_mapping=True,
+                custom_dir=self.config.custom_dir or None,
+                log_cb=self.log,
+            )
+        except Exception as e:  # noqa: BLE001 - never block the switch
+            self.log(f"Full account merge failed: {e}; falling back to single-conversation handoff.")
+            merge_completed = False
+        if merge_completed:
+            merge_msg = "Full account merge completed."
+            self.log(merge_msg)
+        elif session_id:
             ok, handoff_msg = handoff_session(
                 session_id,
                 target_uid,
@@ -1845,7 +1865,9 @@ class AccountRouter:
             "from": current_uid,
             "to": target_uid,
             "session_id": session_id,
-            "handoff": bool(handoff_msg and "Handed off" in handoff_msg),
+            "handoff": merge_completed or bool(handoff_msg and "Handed off" in handoff_msg),
+            "full_merge": merge_completed,
+            "merge": merge_msg,
         })
         self.state.save()
 
@@ -1853,7 +1875,9 @@ class AccountRouter:
             self._start_continue_worker(session_id, self.config.debug_port)
 
         summary = f"Switched to {target_email}."
-        if session_id:
+        if merge_completed:
+            summary += f" {merge_msg}"
+        elif session_id:
             summary += f" Session {session_id[:8]}… handed over." if "Handed off" in handoff_msg \
                 else " Session handoff failed (see log)."
         if self.config.restart_app and not launched:

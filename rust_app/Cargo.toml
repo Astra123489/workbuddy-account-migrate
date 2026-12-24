@@ -1,6 +1,6 @@
 [package]
 name = "workbuddy-quest"
-version = "1.0.5"
+version = "1.1.0"
 edition = "2024"
 description = "Native Rust WorkBuddy account migration, router, credits and usage dashboard"
 license = "MIT"

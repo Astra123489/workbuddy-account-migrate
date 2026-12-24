@@ -71,13 +71,13 @@ impl QuestApp {
             let mut swap_clicked = false;
 
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("FROM EDITION").font(font_xbold(10.5)).color(MUTED));
+                ui.label(RichText::new("From edition").font(font_xbold(10.5)).color(MUTED));
                 if let Some(index) = segmented(
                     ui,
                     "sess_from_ed",
                     &[
-                        ("INTL", self.sess_from == Edition::Intl),
-                        ("DOMESTIC", self.sess_from == Edition::Domestic),
+                        ("Intl", self.sess_from == Edition::Intl),
+                        ("Domestic", self.sess_from == Edition::Domestic),
                     ],
                     true,
                 ) {
@@ -89,13 +89,13 @@ impl QuestApp {
                 if btn_small_icon(ui, Icon::Refresh, "Swap", ButtonKind::Secondary, true).clicked() {
                     swap_clicked = true;
                 }
-                ui.label(RichText::new("TO EDITION").font(font_xbold(10.5)).color(MUTED));
+                ui.label(RichText::new("To edition").font(font_xbold(10.5)).color(MUTED));
                 if let Some(index) = segmented(
                     ui,
                     "sess_to_ed",
                     &[
-                        ("INTL", self.sess_to == Edition::Intl),
-                        ("DOMESTIC", self.sess_to == Edition::Domestic),
+                        ("Intl", self.sess_to == Edition::Intl),
+                        ("Domestic", self.sess_to == Edition::Domestic),
                     ],
                     true,
                 ) {
@@ -112,7 +112,7 @@ impl QuestApp {
             });
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("MODE").font(font_xbold(10.5)).color(MUTED));
+                ui.label(RichText::new("Mode").font(font_xbold(10.5)).color(MUTED));
                 if let Some(index) = segmented(
                     ui,
                     "sess_mode",
@@ -124,7 +124,7 @@ impl QuestApp {
                 ) {
                     self.sess_copy = index == 0;
                 }
-                ui.label(RichText::new("ON CONFLICT").font(font_xbold(10.5)).color(MUTED));
+                ui.label(RichText::new("On conflict").font(font_xbold(10.5)).color(MUTED));
                 let conflict_labels = ["Overwrite existing target", "Keep newer session", "Skip conflict"];
                 egui::ComboBox::from_id_salt("sess_conflict")
                     .width(220.0)
@@ -166,7 +166,7 @@ impl QuestApp {
                 &format!("Sessions in {}", edition_label(from_ed)),
                 &format!("{} of {} shown", filtered.len(), sessions.len()),
                 |ui| {
-                    ui.label(RichText::new("FILTER").font(font_xbold(10.5)).color(MUTED));
+                    ui.label(RichText::new("Filter").font(font_xbold(10.5)).color(MUTED));
                     let input = text_input(
                         ui,
                         &mut self.sess_query,
@@ -222,11 +222,11 @@ impl QuestApp {
                             .striped(true)
                             .show(ui, |ui| {
                                 for h in [
-                                    "TITLE",
-                                    "WORKING DIRECTORY",
-                                    "SESSION ID",
-                                    "OWNER",
-                                    "LAST ACTIVITY",
+                                    "Title",
+                                    "Working directory",
+                                    "Session ID",
+                                    "Owner",
+                                    "Last activity",
                                 ] {
                                     ui.label(RichText::new(h).font(font_xbold(10.5)).color(MUTED));
                                 }
@@ -381,7 +381,7 @@ impl QuestApp {
                         .font(font_xbold(17.0))
                         .color(TEXT),
                 );
-                let _ = pill(ui, "SESSION ID", BLUE);
+                let _ = pill(ui, "Session ID", BLUE);
                 if info.has_tasks {
                     let _ = pill_icon(ui, Icon::Tasks, "Has tasks", GOLD);
                 }
@@ -405,7 +405,7 @@ impl QuestApp {
                         let field = |ui: &mut Ui, label: &str| {
                             ui.label(RichText::new(label).font(font_xbold(10.5)).color(MUTED));
                         };
-                        field(ui, "OWNER");
+                        field(ui, "Owner");
                         ui.label(
                             RichText::new(format!(
                                 "{} ({})",
@@ -415,7 +415,7 @@ impl QuestApp {
                             .font(font_mono(11.0))
                             .color(TEXT),
                         );
-                        field(ui, "MODEL");
+                        field(ui, "Model");
                         ui.label(
                             RichText::new(if info.model.is_empty() { "-" } else { &info.model })
                                 .font(font_bold(12.0))
@@ -423,7 +423,7 @@ impl QuestApp {
                         );
                         ui.end_row();
 
-                        field(ui, "MESSAGES");
+                        field(ui, "Messages");
                         ui.label(
                             RichText::new(format!(
                                 "{} total ({} user / {} assistant / {} tool calls)",
@@ -432,7 +432,7 @@ impl QuestApp {
                             .font(font_regular(12.0))
                             .color(TEXT),
                         );
-                        field(ui, "TRANSCRIPT");
+                        field(ui, "Transcript");
                         ui.label(
                             RichText::new(format!(
                                 "{} lines, {}",
@@ -444,13 +444,13 @@ impl QuestApp {
                         );
                         ui.end_row();
 
-                        field(ui, "CREATED");
+                        field(ui, "Created");
                         ui.label(
                             RichText::new(session::fmt_time(info.created_at))
                                 .font(font_regular(12.0))
                                 .color(TEXT),
                         );
-                        field(ui, "LAST ACTIVE");
+                        field(ui, "Last active");
                         ui.label(
                             RichText::new(session::fmt_time(info.effective_last_ts()))
                                 .font(font_regular(12.0))
@@ -458,7 +458,7 @@ impl QuestApp {
                         );
                         ui.end_row();
 
-                        field(ui, "WORKING DIR");
+                        field(ui, "Working dir");
                         ui.label(
                             RichText::new(if info.cwd.is_empty() {
                                 "-".to_string()
@@ -468,7 +468,7 @@ impl QuestApp {
                             .font(font_mono(11.0))
                             .color(if info.cwd.is_empty() { MUTED } else { TEXT_SOFT }),
                         );
-                        field(ui, "FILES");
+                        field(ui, "Files");
                         ui.label(
                             RichText::new(format!("{} file(s)", info.files.len()))
                                 .font(font_bold(12.0))

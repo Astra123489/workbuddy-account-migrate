@@ -7,7 +7,7 @@ use eframe::egui::{Align, Layout};
 fn field_label(ui: &mut Ui, text: &str) {
     ui.label(
         RichText::new(text)
-            .font(font_xbold(10.5))
+            .font(font_bold(11.0))
             .color(MUTED),
     );
 }
@@ -385,12 +385,12 @@ fn quotas_modal(app: &mut QuestApp, ctx: &egui::Context) {
                                             let resp = ui.add(
                                                 egui::Button::new(
                                                     RichText::new("Details")
-                                                        .font(font_xbold(11.0))
-                                                        .color(GREEN_LIGHT),
+                                                        .font(font_bold(11.0))
+                                                        .color(TEXT),
                                                 )
                                                 .fill(CARD_HI)
-                                                .stroke(egui::Stroke::new(1.5, BORDER_HI))
-                                                .corner_radius(egui::CornerRadius::same(8)),
+                                                .stroke(egui::Stroke::new(1.0, BORDER))
+                                                .corner_radius(egui::CornerRadius::same(RADIUS_MD)),
                                             );
                                             if resp.clicked() {
                                                 clicked = true;

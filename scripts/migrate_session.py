@@ -276,6 +276,7 @@ def find_running_clients():
                 ["tasklist", "/FO", "CSV", "/NH"],
                 capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             ).stdout
             own_pid = str(os.getpid())
             for line in out.splitlines():

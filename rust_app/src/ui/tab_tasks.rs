@@ -44,7 +44,7 @@ impl QuestApp {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("TARGET SESSION")
+                    RichText::new("Target session")
                         .font(font_xbold(10.5))
                         .color(MUTED),
                 );
@@ -163,7 +163,7 @@ impl QuestApp {
                             .spacing([18.0, 7.0])
                             .striped(true)
                             .show(ui, |ui| {
-                                for h in ["SESSION", "KIND", "COUNT", "SESSION ID", "PATH"] {
+                                for h in ["Session", "Kind", "Count", "Session ID", "Path"] {
                                     ui.label(RichText::new(h).font(font_xbold(10.5)).color(MUTED));
                                 }
                                 ui.end_row();

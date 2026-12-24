@@ -267,8 +267,8 @@ python3 scripts/migrate_session.py --from domestic --to intl --session-id <SESSI
 
 1. 后台按间隔检查当前账号的免费额度；
 2. 用尽后，从 `saved_accounts/` 里挑一个仍有额度、且不在冷却期的账号；
-3. **先把当前对话移交到目标账号**（含独占的 Group），再写入目标凭据、重启 WorkBuddy；
-4. 重启后对话就在新账号列表顶部，直接继续。
+3. **先关闭客户端，再把当前账号完整合并到目标账号**（会话、同名 Group 合并、Memory、Connector、云端通道映射，等同于 Full Account Merge，自动备份可回滚），然后写入目标凭据、重启 WorkBuddy；若完整合并失败则退回只移交当前对话；
+4. 重启后目标账号里有旧账号的全部会话与分组，当前对话直接继续，无需再手动合并一次。
 
 **GUI**：主窗口新增 **🤖 Auto Account Router** 标签页，可设置监控模型、检查间隔、
 剩余阈值、是否移交对话 / 自动重启 / 演练模式，并查看所有账号的实时额度与日志。
@@ -727,8 +727,11 @@ python3 scripts/migrate_session.py --from domestic --to intl --session-id <ID>
 
 Free models such as **DeepSeek-V4.1-Flash** (`credits: x0.00`) have a daily quota.
 The router watches that quota and, when it runs out, switches to another saved
-account **and hands the active conversation over** so you can continue where you
-left off.
+account, **full-merges the old account into the target** (all sessions, groups
+merged by name, memory, connectors and cloud channel mappings, with an
+automatic backup) and restarts the client so you can continue where you left
+off without merging manually afterwards. If the full merge fails it falls back
+to handing over just the active conversation.
 
 ```bash
 python scripts/auto_router.py --status        # quota of every saved account
@@ -1120,6 +1123,32 @@ Notes:
   License 1.1. The license text ships in `rust_app/assets/fonts/OFL.txt`.
 
 ### Changelog
+
+#### WorkBuddy Quest 1.1.0 (2026-12-24)
+
+- **Nori UI theme**: replaced the chunky Duolingo-style skin with the **Nori UI**
+  design system (`Astra123489/nori-ui` v0.3.0) — matte near-black neutral
+  surfaces, leaf green `#6da34d` accent, Nunito 500–700 sentence-case
+  typography, hairline borders, squircle radii, ring + ledge controls. Ported
+  Nori's Button, IconButton, Input, Select, SegmentedControl, Checkbox,
+  Switch-style rows, Badge/Keycap, Card/Panel, Modal/Dialog, Toast,
+  ProgressBar, Table, EmptyState, LogConsole, Sidebar and Toolbar styling into
+  the egui widget layer (`rust_app/src/ui/theme.rs`, `widgets.rs`), and
+  converted UI labels to sentence case.
+- **No more flashing console / PowerShell windows**: every helper process
+  spawned by Quest (PowerShell process/credit probes, `tasklist`, `taskkill`,
+  `reg`, the detached restart script) now uses `CREATE_NO_WINDOW`; the Python
+  GUI helper uses the same flag. Merging an account and restarting WorkBuddy
+  no longer flashes windows on screen.
+- **Auto router now performs a full account merge on switch**: when the router
+  rotates to another account (free-quota exhaustion, credit exhaustion, or the
+  global paid → free fallback to another account) it closes the client and runs
+  the same full merge as **Full Account Merge** — all sessions, Groups merged by
+  name, Memory, Connectors and cloud channel mappings move to the target, with
+  an automatic backup. The moved conversation still switches to the target
+  model and auto-continues. If the merge fails, it falls back to the previous
+  single-conversation handoff. `switch_to` history records `full_merge` and
+  `merge` details.
 
 #### WorkBuddy Quest 1.0.5 (2026-12-24)
 

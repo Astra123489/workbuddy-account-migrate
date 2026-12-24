@@ -106,7 +106,7 @@ impl QuestApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("DATA DIRECTORY")
+                        RichText::new("Data directory")
                             .font(font_xbold(10.5))
                             .color(MUTED),
                     );
@@ -246,16 +246,16 @@ impl QuestApp {
                             .striped(true)
                             .show(ui, |ui| {
                                 for h in [
-                                    "ACCOUNT",
-                                    "STATUS",
-                                    "HY4 QUOTA",
-                                    "ACCOUNT ID",
-                                    "SESSIONS",
-                                    "GROUPS",
-                                    "MEMORY",
+                                    "Account",
+                                    "Status",
+                                    "HY4 quota",
+                                    "Account ID",
+                                    "Sessions",
+                                    "Groups",
+                                    "Memory",
                                     "MCP",
-                                    "CONNECTORS",
-                                    "LAST USED",
+                                    "Connectors",
+                                    "Last used",
                                 ] {
                                     ui.label(RichText::new(h).font(font_xbold(10.5)).color(MUTED));
                                 }
@@ -478,8 +478,8 @@ impl QuestApp {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new("GMAIL / NICKNAME LABEL")
-                                .font(font_xbold(10.5))
+                            RichText::new("Gmail / nickname label")
+                                .font(font_bold(11.0))
                                 .color(MUTED),
                         );
                         let input = ui.add(
@@ -487,14 +487,14 @@ impl QuestApp {
                                 .id(egui::Id::unique("wb_acct_label_input"))
                                 .hint_text("label for this account")
                                 .desired_width(280.0)
-                                .font(font_bold(13.0))
+                                .font(font_regular(12.5))
                                 .text_color(TEXT)
                                 .frame(
                                     egui::Frame::new()
-                                        .fill(INSET)
-                                        .stroke(egui::Stroke::new(2.0, BORDER))
-                                        .corner_radius(egui::CornerRadius::same(12))
-                                        .inner_margin(egui::Margin::symmetric(10, 5)),
+                                        .fill(NORI_FIELD)
+                                        .stroke(egui::Stroke::new(1.0, NORI_MATTE_EDGE))
+                                        .corner_radius(egui::CornerRadius::same(RADIUS_LG))
+                                        .inner_margin(egui::Margin::symmetric(10, 7)),
                                 ),
                         );
                         if input.changed() {
@@ -543,7 +543,7 @@ impl QuestApp {
             };
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("SOURCE ACCOUNT")
+                    RichText::new("Source account")
                         .font(font_xbold(10.5))
                         .color(MUTED),
                 );
@@ -571,7 +571,7 @@ impl QuestApp {
                 }
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("TARGET ACCOUNT")
+                    RichText::new("Target account")
                         .font(font_xbold(10.5))
                         .color(MUTED),
                 );

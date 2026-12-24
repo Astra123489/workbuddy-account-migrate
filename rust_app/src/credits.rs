@@ -313,9 +313,8 @@ pub fn clear_at_rest_key_cache() {
 
 #[cfg(windows)]
 fn find_client_main_pids() -> Result<Vec<u32>, CreditsError> {
-    use std::process::Command;
     let script = "Get-CimInstance Win32_Process -Filter \"Name like '%workbuddy%'\" | Select-Object Name,ProcessId,CommandLine | ConvertTo-Json -Compress";
-    if let Ok(out) = Command::new("powershell")
+    if let Ok(out) = crate::process::hidden_command("powershell")
         .args(["-NoProfile", "-Command", script])
         .output()
     {

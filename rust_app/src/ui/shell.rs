@@ -7,81 +7,64 @@ use eframe::egui::{
 };
 
 fn section_label(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).font(font_xbold(11.5)).color(MUTED));
-    ui.add_space(3.0);
+    ui.add_space(6.0);
+    ui.label(RichText::new(text).font(font_bold(10.5)).color(MUTED));
+    ui.add_space(2.0);
 }
 
-/// One connected lesson node in the quest path sidebar.
-fn quest_nav_node(ui: &mut Ui, tab: Tab, selected: bool, is_last: bool) -> bool {
+/// One item in the Nori-style sidebar navigation list.
+fn quest_nav_node(ui: &mut Ui, tab: Tab, selected: bool, _is_last: bool) -> bool {
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
     let hover = resp.hovered();
     let clicked = resp.clicked();
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let radius = CornerRadius::same(13);
+        let radius = CornerRadius::same(9);
         if selected {
             painter.rect_filled(rect, radius, GREEN_TINT);
-            painter.rect_stroke(
-                rect,
-                radius,
-                Stroke::new(2.0, GREEN),
-                StrokeKind::Inside,
-            );
         } else if hover {
             painter.rect_filled(rect, radius, CARD_HI);
-            painter.rect_stroke(
-                rect,
-                radius,
-                Stroke::new(2.0, BORDER_HI),
-                StrokeKind::Inside,
-            );
         }
         if resp.has_focus() {
             painter.rect_stroke(
-                rect.expand(2.0),
-                CornerRadius::same(15),
-                Stroke::new(2.0, GREEN_LIGHT),
+                rect.expand(1.5),
+                CornerRadius::same(10),
+                Stroke::new(2.0, NORI_ACCENT_SOFT),
                 StrokeKind::Outside,
             );
         }
-        let tile = Rect::from_center_size(
-            Pos2::new(rect.left() + 17.0, rect.center().y),
-            Vec2::splat(24.0),
-        );
-        paint_icon_tile(painter, tile, tab.icon(), tab.accent());
-        let text_color = if selected {
+        let icon_color = if selected {
+            GREEN_LIGHT
+        } else if hover {
             TEXT
+        } else {
+            MUTED
+        };
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 17.0, rect.center().y),
+            Vec2::splat(16.0),
+        );
+        draw_icon(painter, icon_rect, tab.icon(), icon_color);
+        let text_color = if selected {
+            GREEN_LIGHT
         } else if hover {
             TEXT
         } else {
             TEXT_SOFT
         };
+        let font = if selected {
+            font_bold(12.5)
+        } else {
+            font_regular(12.5)
+        };
         painter.text(
-            Pos2::new(rect.left() + 37.0, rect.center().y),
+            Pos2::new(rect.left() + 32.0, rect.center().y),
             Align2::LEFT_CENTER,
             tab.long_label(),
-            font_xbold(12.2),
+            font,
             text_color,
         );
-        if selected {
-            let arrow = Rect::from_center_size(
-                Pos2::new(rect.right() - 14.0, rect.center().y),
-                Vec2::splat(13.0),
-            );
-            draw_icon(painter, arrow, Icon::ArrowRight, GREEN_LIGHT);
-        }
-        if !is_last {
-            let spacing = ui.spacing().item_spacing.y;
-            let x = rect.left() + 17.0;
-            painter.line_segment(
-                [
-                    Pos2::new(x, rect.top() + 28.0),
-                    Pos2::new(x, rect.bottom() + spacing + 4.0),
-                ],
-                Stroke::new(2.0, BORDER_HI),
-            );
-        }
     }
     resp.on_hover_text(format!("Open {}", tab.long_label()));
     clicked
@@ -92,27 +75,27 @@ impl QuestApp {
     fn top_hud(&mut self, root: &mut Ui) {
         egui::Panel::top("wb_top_hud")
             .resizable(false)
-            .exact_size(72.0)
+            .exact_size(68.0)
             .frame(
                 egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(Margin::symmetric(18, 10)),
+                    .fill(NORI_SURFACE)
+                    .inner_margin(Margin::symmetric(16, 10)),
             )
             .show(root, |ui| {
                 ui.horizontal(|ui| {
-                    let _ = brand_logo(ui, 36.0);
+                    let _ = brand_logo(ui, 32.0);
                     ui.add_space(2.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(
                             RichText::new("WorkBuddy Quest")
-                                .font(font_black(20.0))
-                                .color(TEXT),
+                                .font(font_bold(17.5))
+                                .color(NORI_TEXT_STRONG),
                         );
                         ui.label(
-                            RichText::new("MIGRATE / ROUTE / CONQUER")
-                                .font(font_xbold(9.5))
-                                .color(GREEN),
+                            RichText::new("Migrate · Route · Conquer")
+                                .font(font_bold(9.8))
+                                .color(NORI_ACCENT_SOFT),
                         );
                     });
                     ui.add_space(10.0);
@@ -129,22 +112,22 @@ impl QuestApp {
                     let level = self.current_level();
                     let in_level = self.xp_in_level();
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         ui.horizontal(|ui| {
-                            let _ = pill_solid(ui, &format!("Level {level}"), GOLD);
+                            let _ = pill(ui, &format!("Level {level}"), GREEN);
                             ui.label(
                                 RichText::new(format!("{in_level} / 100 XP"))
-                                    .font(font_bold(10.5))
-                                    .color(TEXT_SOFT),
+                                    .font(font_regular(11.0))
+                                    .color(MUTED),
                             );
                         });
                         progress_bar(
                             ui,
                             "hud_xp",
                             in_level as f32 / 100.0,
-                            GOLD,
+                            GREEN,
                             166.0,
-                            10.0,
+                            6.0,
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -183,8 +166,8 @@ impl QuestApp {
                 let clip = ui.clip_rect();
                 ui.painter().hline(
                     clip.x_range(),
-                    clip.bottom() - 1.0,
-                    Stroke::new(2.0, BORDER),
+                    clip.bottom() - 0.5,
+                    Stroke::new(1.0, NORI_BORDER_SUBTLE),
                 );
             });
     }
@@ -193,11 +176,11 @@ impl QuestApp {
     fn sidebar(&mut self, root: &mut Ui) {
         egui::Panel::left("wb_sidebar")
             .resizable(false)
-            .exact_size(240.0)
+            .exact_size(228.0)
             .frame(
                 egui::Frame::new()
                     .fill(SIDEBAR)
-                    .inner_margin(Margin::symmetric(14, 7)),
+                    .inner_margin(Margin::symmetric(12, 8)),
             )
             .show(root, |ui| {
                 egui::ScrollArea::vertical()
@@ -214,9 +197,9 @@ impl QuestApp {
                     });
                 let clip = ui.clip_rect();
                 ui.painter().vline(
-                    clip.right() - 1.0,
+                    clip.right() - 0.5,
                     clip.y_range(),
-                    Stroke::new(2.0, BORDER),
+                    Stroke::new(1.0, NORI_BORDER_SUBTLE),
                 );
             });
     }
@@ -229,7 +212,7 @@ impl QuestApp {
             if let Some(index) = segmented(
                 ui,
                 "sidebar_edition",
-                &[("INTL", intl), ("DOMESTIC", !intl)],
+                &[("Intl", intl), ("Domestic", !intl)],
                 false,
             ) {
                 let ed = if index == 0 {
@@ -541,15 +524,15 @@ impl QuestApp {
             .frame(
                 egui::Frame::new()
                     .fill(PANEL)
-                    .inner_margin(Margin::symmetric(16, 7)),
+                    .inner_margin(Margin::symmetric(16, 6)),
             )
             .show(root, |ui| {
                 ui.horizontal(|ui| {
-                    let _ = icon_tile(ui, Icon::Clock, GREEN, 24.0);
+                    let _ = icon_tile(ui, Icon::Clock, GREEN, 22.0);
                     ui.label(
-                        RichText::new("Quest Log")
-                            .font(font_xbold(12.5))
-                            .color(TEXT),
+                        RichText::new("Activity Log")
+                            .font(font_bold(12.0))
+                            .color(NORI_TEXT_STRONG),
                     );
                     ui.label(
                         RichText::new(format!("{} entries", self.logs.len()))
@@ -613,7 +596,7 @@ impl QuestApp {
                                         || lower.contains("error")
                                         || lower.contains("warning")
                                     {
-                                        Color32::from_rgb(255, 156, 138)
+                                        NORI_DANGER_TEXT
                                     } else if lower.contains("completed")
                                         || lower.contains("switched")
                                         || lower.contains("finished")
@@ -626,11 +609,11 @@ impl QuestApp {
                                     {
                                         GOLD
                                     } else {
-                                        TEXT_SOFT
+                                        NORI_TEXT_LABEL
                                     };
                                     ui.label(
                                         RichText::new(line)
-                                            .font(font_mono(11.0))
+                                            .font(font_mono(11.5))
                                             .color(color),
                                     );
                                 }
@@ -640,8 +623,8 @@ impl QuestApp {
                 let clip = ui.clip_rect();
                 ui.painter().hline(
                     clip.x_range(),
-                    clip.top() + 1.0,
-                    Stroke::new(2.0, BORDER),
+                    clip.top() + 0.5,
+                    Stroke::new(1.0, NORI_BORDER_SUBTLE),
                 );
             });
     }

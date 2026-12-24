@@ -100,6 +100,7 @@ impl Tab {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn accent(self) -> Color32 {
         match self {
             Tab::Dashboard => GREEN,
