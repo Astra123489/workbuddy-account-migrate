@@ -11,6 +11,15 @@ fn drag_i64(ui: &mut Ui, value: &mut i64, range: std::ops::RangeInclusive<i64>) 
     ui.add(egui::DragValue::new(value).range(range).speed(1.0));
 }
 
+fn drag_f64(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>) {
+    ui.add(
+        egui::DragValue::new(value)
+            .range(range)
+            .speed(0.5)
+            .max_decimals(2),
+    );
+}
+
 impl QuestApp {
     pub(super) fn router_tab(&mut self, ui: &mut Ui) {
         tab_header(
@@ -145,6 +154,15 @@ impl QuestApp {
                         drag_u64(ui, &mut self.router_cfg.poll_interval_sec, 10..=3600);
                         ui.label(
                             RichText::new("seconds")
+                                .font(font_regular(11.0))
+                                .color(MUTED),
+                        );
+                    });
+                    field(ui, "MIN CREDITS FOR PAID");
+                    ui.horizontal(|ui| {
+                        drag_f64(ui, &mut self.router_cfg.min_credit_balance, 0.0..=100000.0);
+                        ui.label(
+                            RichText::new("credits (lower balances are skipped)")
                                 .font(font_regular(11.0))
                                 .color(MUTED),
                         );
@@ -375,6 +393,7 @@ impl QuestApp {
                 let label = match action {
                     "switch" => "SWITCH READY",
                     "use_credit" => "USE CREDITS",
+                    "use_free" => "BACK TO FREE",
                     "none" => "NO CANDIDATE",
                     "error" => "ERROR",
                     "dry_run" => "DRY RUN",
@@ -411,6 +430,9 @@ impl QuestApp {
                     }
                     if decision.get("using_credit").and_then(Value::as_bool) == Some(true) {
                         let _ = pill(ui, "Using credits", GOLD);
+                    }
+                    if decision.get("using_free").and_then(Value::as_bool) == Some(true) {
+                        let _ = pill(ui, "Using free quota", GREEN_LIGHT);
                     }
                     if decision.get("credit_exhausted").and_then(Value::as_bool) == Some(true) {
                         let _ = pill(ui, "Credits exhausted", DANGER);
@@ -474,7 +496,7 @@ impl QuestApp {
                         format!("{} ({})", target_email, short_id(target_uid)),
                     ));
                 }
-                if action == "switch" || action == "use_credit" {
+                if action == "switch" || action == "use_credit" || action == "use_free" {
                     if let Some(target_model) = decision
                         .get("target_model_name")
                         .and_then(Value::as_str)

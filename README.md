@@ -731,15 +731,20 @@ python scripts/auto_router.py --once --dry-run
 ```
 
 The GUI has a matching **🤖 Auto Account Router** tab (routing mode, model,
-fallback interval, instant trigger, threshold, handoff / restart / reopen-chat /
-auto-continue / dry-run toggles, per-account paid-credit opt-ins, live quota
-table and log). The monitor remembers whether it was running and resumes
-automatically when the GUI is reopened.
+minimum credit balance, fallback interval, instant trigger, threshold, handoff /
+restart / reopen-chat / auto-continue / dry-run toggles, per-account
+paid-credit opt-ins, live quota table and log). The monitor remembers whether
+it was running and resumes automatically when the GUI is reopened.
 
-#### Routing modes and paid-credit fallback
+#### Routing modes, credit minimum and bidirectional fallback
 
 The router has two explicit modes, selectable in the GUI/CLI (`--mode`) and saved
-in `auto_router_config.json`:
+in `auto_router_config.json`. Both modes share a configurable **minimum credit
+balance** (`min_credit_balance`, default **10**; the **Min credits** control in
+the GUI, or `--min-credit N` in the CLI). Accounts whose live balance is known
+to be below that minimum (or zero) are treated as having no usable paid credits:
+they are skipped as paid-model targets and never receive the paid fallback.
+Failed balance lookups are treated as unknown, never as below the minimum.
 
 - **Auto router on free quota** (`free_quota`, default) — rotates accounts when
   the free model's daily quota is exhausted. Each saved account can separately
@@ -748,16 +753,37 @@ in `auto_router_config.json`:
   opted-in account's free quota runs out and its credits are not known to be
   exhausted, the router keeps that account signed in, switches the affected
   conversation to the mapped paid model using credits, restarts the client and
-  records the fallback in state. If those paid credits then run out too, the
-  account is marked credit-exhausted and the router rotates to another saved
-  account, resetting the moved conversation to the free model. Accounts that
-  are not opted in rotate on free-quota exhaustion exactly as before.
+  records the fallback in state (`using_credit`). If the live balance is below
+  the minimum, the fallback is skipped and the router rotates accounts directly.
+  Accounts that are not opted in rotate on free-quota exhaustion exactly as
+  before; a zero credit balance alone never rotates an account whose free quota
+  is still usable.
+  **Global free → paid fallback:** when *every* saved account's free quota is
+  exhausted (the current account plus every free candidate), the router falls
+  back to paid credits: if the current account holds at least the minimum
+  balance, the affected conversation moves to the mapped paid model on the
+  current account (`use_credit`); otherwise the router switches to another
+  account holding at least the minimum balance and runs the paid model there
+  (`switch` with `credit_target=true`). If no account reaches the minimum and no
+  free quota remains, it reports `none`.
 - **Auto router on credit** (`credit`) — watches paid credits instead of the
-  free quota. A real credit-exhaustion 429 rotates to another saved account
-  that is not known to be credit-exhausted (skipping marked accounts) and moves
-  the conversation to the mapped paid model on the new account. If the selected
-  free model has no mapped paid model, the router stays put and reports that
-  credit routing is unavailable.
+  free quota. A real credit-exhaustion 429, a stale `credit_exhausted` mark, or
+  a live balance below the minimum counts as credit exhaustion (balances are
+  read from the same billing resource summary as the Credits column, cached for
+  45 s per router instance; manual **Check Now** invalidates the cache). If
+  another account holds at least the minimum balance, the router rotates to it
+  and moves the conversation to the mapped paid model there.
+  **Global paid → free fallback:** when every account's balance is below the
+  minimum (or zero), the router checks whether the same model is available as a
+  free model. If the current account still has free quota for it, the affected
+  conversation is moved back to the free model on the same account (`use_free`,
+  recorded in `using_free`) without changing the login; if the current account's
+  free quota is gone too, the router switches to another account that still has
+  free quota and runs the free model there. Once `using_free` is set, the router
+  stays on the free model while credits remain low instead of flip-flopping.
+  A funded account clears its stale `credit_exhausted` mark and its `using_free`
+  entry automatically. If the selected free model has no mapped paid model, the
+  router stays put and reports that credit routing is unavailable.
 
 Model mappings are resolved from the client's runtime
 `wb-product-config.json` (`ModelRateLimitCap.lines`, using `freeId`, `paidId`
@@ -789,18 +815,20 @@ python scripts/auto_router.py --status
 python scripts/auto_router.py --mode credit --once
 python scripts/auto_router.py --mode free_quota --credit-uid <account-uid> --save
 python scripts/auto_router.py --clear-credit-uids --save
+python scripts/auto_router.py --min-credit 10 --save
 ```
 
-`--status` prints the active mode, mapped paid model, using-credit /
-credits-exhausted state, and marks opted-in accounts with `[credits]`.
+`--status` prints the active mode, mapped paid model, minimum credit balance,
+using-credit / using-free / credits-exhausted state, and marks opted-in
+accounts with `[credits]`.
 The conversation model is updated in `sessions.model` (and recorded in
 `session_model_switch_events` when the client has that table) before the client
 restarts. If a particular WorkBuddy client build does not resume a conversation
 in the mapped paid model, select that model manually after reopening. The
 fallback/credit state is persisted in `auto_router_state.json`
-(`using_credit`, `credit_exhausted`); if you add credits to an account that was
-marked in `credit_exhausted`, remove its UID entry from that file so the router
-can select or fall back to it again.
+(`using_credit`, `using_free`, `credit_exhausted`); marks are cleared
+automatically once a live balance recovers to at least the minimum, and you can
+also remove a UID entry manually to force the account back into rotation.
 
 **Daily credit check-in and balances.** The same tab shows a **Credits** column
 with every saved account's current credit balance and a **Check-in** column
@@ -1088,6 +1116,18 @@ Notes:
 
 #### Unreleased
 
+- **Bidirectional free ↔ paid fallback with a 10-credit minimum** (Quest
+  1.0.3): added `min_credit_balance` (default 10; **Min credits** in both UIs,
+  `--min-credit` in the CLI). Accounts whose live balance is known to be below
+  the minimum are skipped as paid targets. When every account's free quota is
+  exhausted, the router falls back to paid credits on the current account (if
+  it holds at least the minimum) or rotates to a funded account on the paid
+  model. When every account's balance is below the minimum, the router moves
+  the conversation back to the same model's free quota on the current account
+  (new `use_free` action / `using_free` state) or rotates to an account that
+  still has free quota. Live zero/below-minimum balances now count as credit
+  exhaustion in credit mode, stale exhaustion marks clear automatically when
+  balances recover, and manual **Check Now** refreshes cached balances.
 - **WorkBuddy 5.13+ saved-login discovery fix**: saved logins are now read from
   the relocated `~/.workbuddy/auth` and `~/.workbuddy-ai/auth` directories as
   well as the legacy `CodeBuddyExtension/Data/Public/auth` folder, and account

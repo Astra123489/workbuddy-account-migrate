@@ -511,6 +511,7 @@ def router_tests(check, root):
         ]
         cfg = ar.RouterConfig(model="deepseek-v4.1-flash", resume_session=False, dry_run=True)
         router = ar.AccountRouter(cfg)
+        router.state.save = lambda *a, **k: None  # type: ignore[assignment]
         router.current_account = lambda: ("cur", "cur@x")  # type: ignore[assignment]
         router.accounts = lambda: accounts  # type: ignore[assignment]
         router.state.history = []
@@ -538,11 +539,30 @@ def router_tests(check, root):
         decision = router.evaluate()
         check("冷却中的账号被跳过", decision.get("target_uid") == "near", str(decision))
 
-        # 全部用尽 → none
+        # 全部账号的免费额度都用尽 → 回退到付费积分（余额未知时视为可用）
         for acc in accounts:
             acc["quota"]["models"]["deepseek-v4.1-flash"] = {"is_capped": True, "remaining": None}
         decision = router.evaluate()
-        check("所有账号都用尽时不再切换", decision["action"] == "none", str(decision))
+        check("所有账号免费额度用尽时回退到付费积分",
+              decision["action"] == "switch"
+              and decision.get("credit_target") is True
+              and decision.get("target_model") == "deepseek-v4.1-flash-sg",
+              str({k: decision.get(k) for k in
+                   ("action", "target_uid", "target_model", "credit_target", "reason")}))
+
+        # 所有账号的积分都低于 10 → 不再切换
+        router.invalidate_credit_cache()
+        router._credit_provider = lambda saved: [
+            {"uid": uid, "email": uid + "@x", "balance": "3", "balance_ok": True}
+            for uid in ("cur", "near", "best", "dead")
+        ]
+        decision = router.evaluate()
+        check("所有账号免费额度用尽且积分不足时不再切换",
+              decision["action"] == "none"
+              and "at least 10 credits" in decision.get("reason", ""),
+              str(decision))
+        router._credit_provider = None
+        router.invalidate_credit_cache()
 
         # 当前账号可用 → stay
         accounts[0]["quota"]["models"]["deepseek-v4.1-flash"] = {"is_capped": False, "remaining": 5}
@@ -892,7 +912,8 @@ def router_tests(check, root):
         mode_cfg = ar.RouterConfig()
         check("default router mode is auto router on free quota",
               mode_cfg.mode == "free_quota" and mode_cfg.credit_uids == []
-              and mode_cfg.mode_label() == "Auto router on free quota")
+              and mode_cfg.mode_label() == "Auto router on free quota"
+              and mode_cfg.min_credit_balance == 10.0)
         sanitized = ar.RouterConfig.from_dict({
             "mode": "credit",
             "credit_uids": [" uid1 ", "uid1", "", "uid2", 7],
@@ -906,16 +927,24 @@ def router_tests(check, root):
               str(sanitized.credit_uids))
         check("unknown router mode falls back to free quota",
               ar.RouterConfig.from_dict({"mode": "nonsense"}).mode == "free_quota")
+        check("minimum credit balance is parsed and sanitized",
+              ar.RouterConfig.from_dict({"min_credit_balance": 25}).min_credit_balance == 25.0
+              and ar.RouterConfig.from_dict({"min_credit_balance": 0}).min_credit_balance == 0.0
+              and ar.RouterConfig.from_dict({"min_credit_balance": -5}).min_credit_balance == 10.0
+              and ar.RouterConfig.from_dict({"min_credit_balance": "abc"}).min_credit_balance == 10.0,
+              str(ar.RouterConfig.from_dict({"min_credit_balance": "abc"}).min_credit_balance))
 
         state_path = credit_tmp / "router_state_test.json"
         st = ar.RouterState(
-            using_credit={"u1": 123.0}, credit_exhausted={"u2": 456.0}
+            using_credit={"u1": 123.0}, credit_exhausted={"u2": 456.0},
+            using_free={"u3": 789.0},
         )
         st.save(path=state_path)
         st_loaded = ar.RouterState.load(path=state_path)
         check("credit tracking survives router state save/load",
               st_loaded.using_credit == {"u1": 123.0}
-              and st_loaded.credit_exhausted == {"u2": 456.0},
+              and st_loaded.credit_exhausted == {"u2": 456.0}
+              and st_loaded.using_free == {"u3": 789.0},
               str(st_loaded))
 
         check("429 classifier separates free quota from credit exhaustion",
@@ -985,6 +1014,10 @@ def router_tests(check, root):
                 },
             }
 
+        def mk_credit(uid, balance, ok=True):
+            return {"uid": uid, "email": uid + "@x", "balance": balance,
+                    "balance_ok": ok}
+
         paid_cfg = ar.RouterConfig(
             model="deepseek-v4.1-flash", mode="free_quota",
             custom_dir=credit_tmp_str, resume_session=True, dry_run=True,
@@ -1050,19 +1083,42 @@ def router_tests(check, root):
               str({k: decision.get(k) for k in
                    ("action", "target_uid", "target_model", "trigger", "reason")}))
 
-        # Once credits are exhausted, the router rotates to another account and
-        # resets the conversation model to the free model.
+        # Once credits are exhausted, the router prefers another account that
+        # still has enough credits and keeps the conversation on the paid model.
         acc_list[0] = mk_model_acc("cur", capped=True, credit_exhausted=True)
         paid_router.state.using_credit = {"cur": time.time()}
+        paid_router.state.credit_exhausted = {}
         decision = paid_router.evaluate()
-        check("exhausted credits route to another account on the free model",
+        check("exhausted credits route to another funded account on the paid model",
+              decision.get("action") == "switch"
+              and decision.get("trigger") == "credit"
+              and decision.get("target_uid") == "other"
+              and decision.get("target_model") == "deepseek-v4.1-flash-sg"
+              and decision.get("credit_target") is True
+              and "cur" in paid_router.state.credit_exhausted,
+              str({k: decision.get(k) for k in
+                   ("action", "trigger", "target_uid", "target_model",
+                    "credit_target", "reason")}))
+
+        # When no other account has enough credits (< 10), it moves back to the
+        # free model on an account that still has free quota.
+        paid_router.state.credit_exhausted = {}
+        paid_router.invalidate_credit_cache()
+        paid_router._credit_provider = lambda saved: [
+            mk_credit("cur", "0"), mk_credit("other", "4"),
+        ]
+        decision = paid_router.evaluate()
+        check("exhausted credits fall back to free quota when all balances are low",
               decision.get("action") == "switch"
               and decision.get("trigger") == "credit"
               and decision.get("target_uid") == "other"
               and decision.get("target_model") == "deepseek-v4.1-flash"
-              and "cur" in paid_router.state.credit_exhausted,
+              and decision.get("credit_target") is False
+              and any("fewer than 10 credits" in s for s in decision.get("skipped", [])),
               str({k: decision.get(k) for k in
-                   ("action", "trigger", "target_uid", "target_model", "reason")}))
+                   ("action", "trigger", "target_uid", "target_model",
+                    "credit_target", "skipped")}))
+        paid_router._credit_provider = None
 
         # Auto router on credit: only credit exhaustion triggers a rotation,
         # and accounts known to be credit-exhausted are skipped.
@@ -1099,6 +1155,240 @@ def router_tests(check, root):
               and any("credits exhausted" in s for s in decision.get("skipped", [])),
               str({k: decision.get(k) for k in
                    ("action", "trigger", "target_uid", "target_model", "skipped")}))
+
+        # Live credit balance: a zero balance is an exhaustion signal even
+        # without a 429 in the client log, and zero-balance candidates are
+        # skipped instead of being rotated onto.
+        live_cfg = ar.RouterConfig(
+            model="deepseek-v4.1-flash", mode="credit",
+            custom_dir=credit_tmp_str, resume_session=False, dry_run=True,
+        )
+        live_router = ar.AccountRouter(live_cfg)
+        live_router.state.save = lambda *a, **k: None  # type: ignore[assignment]
+        live_router.current_account = lambda: ("cur", "cur@x")  # type: ignore[assignment]
+        live_acc = [
+            mk_model_acc("cur", remaining=None, credit_exhausted=False),
+            mk_model_acc("rich", remaining=None, credit_exhausted=False),
+            mk_model_acc("broke", remaining=None, credit_exhausted=False),
+        ]
+        live_router.accounts = lambda: live_acc  # type: ignore[assignment]
+        live_router.state.history = []
+        live_router.state.last_switch = {}
+        live_router.state.using_credit = {}
+        live_router.state.credit_exhausted = {}
+        live_credits = [
+            mk_credit("cur", "0"), mk_credit("rich", "25.5"), mk_credit("broke", "0"),
+        ]
+        live_router._credit_provider = lambda saved: live_credits
+        decision = live_router.evaluate()
+        check("credit mode zero balance switches to a funded account",
+              decision.get("action") == "switch"
+              and decision.get("trigger") == "credit"
+              and decision.get("target_uid") == "rich"
+              and decision.get("credit_balance_zero") is True
+              and "balance 0" in decision.get("reason", "")
+              and any("broke" in s for s in decision.get("skipped", []))
+              and "cur" in live_router.state.credit_exhausted,
+              str({k: decision.get(k) for k in
+                   ("action", "trigger", "target_uid", "reason", "skipped")}))
+
+        # Failed lookups must never look like a zero balance.
+        live_router.state.credit_exhausted = {}
+        live_router.invalidate_credit_cache()
+        live_credits[:] = [mk_credit("cur", "", ok=False), mk_credit("rich", "10")]
+        decision = live_router.evaluate()
+        check("credit mode ignores failed balance lookups",
+              decision.get("action") == "stay"
+              and decision.get("credit_balance_zero") is False
+              and "No credit exhaustion reported" in decision.get("reason", ""),
+              str(decision.get("reason")))
+
+        # A funded account clears its stale exhaustion mark.
+        live_router.state.credit_exhausted = {"cur": time.time()}
+        live_router.invalidate_credit_cache()
+        live_credits[:] = [mk_credit("cur", "14.5"), mk_credit("rich", "10")]
+        decision = live_router.evaluate()
+        check("positive live balance clears a stale credit-exhausted mark",
+              decision.get("action") == "stay"
+              and "cur" not in live_router.state.credit_exhausted,
+              str(decision.get("action")))
+
+        # free_quota mode does not spend a balance lookup on a usable account.
+        free_cfg = ar.RouterConfig(
+            model="deepseek-v4.1-flash", mode="free_quota",
+            custom_dir=credit_tmp_str, resume_session=False, dry_run=True,
+        )
+        free_router = ar.AccountRouter(free_cfg)
+        free_router.state.save = lambda *a, **k: None  # type: ignore[assignment]
+        free_router.current_account = lambda: ("cur", "cur@x")  # type: ignore[assignment]
+        free_acc = [
+            mk_model_acc("cur", remaining=None, credit_exhausted=False),
+            mk_model_acc("other", remaining=5, credit_exhausted=False),
+        ]
+        free_router.accounts = lambda: free_acc  # type: ignore[assignment]
+        free_router.state.history = []
+        free_router.state.last_switch = {}
+        free_router.state.using_credit = {}
+        free_router.state.credit_exhausted = {}
+        free_lookups = []
+        free_router._credit_provider = lambda saved: (
+            free_lookups.append(1) or [mk_credit("cur", "0")]
+        )
+        decision = free_router.evaluate()
+        check("free quota mode ignores zero credits while quota remains",
+              decision.get("action") == "stay" and not free_lookups
+              and "No quota error reported" in decision.get("reason", ""),
+              str(decision.get("reason")))
+
+        # An opted-in account whose free quota is gone and whose credits are
+        # zero rotates instead of trying a doomed paid-model fallback.
+        free_router.config.credit_uids = ["cur"]
+        free_acc[0] = mk_model_acc("cur", capped=True, credit_exhausted=False)
+        free_router.state.using_credit = {}
+        free_router.state.credit_exhausted = {}
+        free_router.invalidate_credit_cache()
+        decision = free_router.evaluate()
+        check("opted-in zero-credit account rotates instead of using credits",
+              decision.get("action") == "switch"
+              and decision.get("trigger") == "free_quota"
+              and decision.get("target_uid") == "other"
+              and "fewer than 10 credits, rotating accounts" in decision.get("reason", ""),
+              str({k: decision.get(k) for k in
+                   ("action", "trigger", "target_uid", "reason")}))
+
+        # A fallback account already using credits switches when the balance
+        # reaches zero.
+        free_router.config.credit_uids = []
+        free_router.state.using_credit = {"cur": time.time()}
+        free_router.state.credit_exhausted = {}
+        free_router.invalidate_credit_cache()
+        decision = free_router.evaluate()
+        check("using-credit account with zero balance switches accounts",
+              decision.get("action") == "switch"
+              and decision.get("trigger") == "credit"
+              and decision.get("target_uid") == "other"
+              and decision.get("target_model") == "deepseek-v4.1-flash-sg"
+              and decision.get("credit_target") is True
+              and "balance 0" in decision.get("reason", ""),
+              str({k: decision.get(k) for k in
+                   ("action", "trigger", "target_uid", "target_model",
+                    "credit_target", "reason")}))
+
+        # Global free -> paid fallback: every account's free quota is gone, so
+        # the current conversation moves to the paid model on the current
+        # account while it holds at least the minimum balance.
+        free_router.config.credit_uids = []
+        free_router.config.resume_session = True
+        free_router.state.using_credit = {}
+        free_router.state.credit_exhausted = {}
+        free_router.state.using_free = {}
+        free_acc[0] = mk_model_acc("cur", capped=True, credit_exhausted=False)
+        free_acc[1] = mk_model_acc("other", capped=True, credit_exhausted=False)
+        free_router._credit_provider = lambda saved: [
+            mk_credit("cur", "43"), mk_credit("other", "2"),
+        ]
+        free_router.invalidate_credit_cache()
+        decision = free_router.evaluate()
+        check("all free quota gone uses credits on the current account",
+              decision.get("action") == "use_credit"
+              and decision.get("trigger") == "free_quota"
+              and decision.get("target_uid") == "cur"
+              and decision.get("target_model") == "deepseek-v4.1-flash-sg"
+              and decision.get("credit_target") is True
+              and (decision.get("session") or {}).get("id") == "cur-session"
+              and "using credits on" in decision.get("reason", ""),
+              str({k: decision.get(k) for k in
+                   ("action", "trigger", "target_uid", "target_model",
+                    "credit_target", "reason")}))
+
+        # Same situation, but the current account has fewer than 10 credits:
+        # rotate to a funded account and use the paid model there.
+        free_router.state.using_credit = {}
+        free_router.state.credit_exhausted = {}
+        free_router._credit_provider = lambda saved: [
+            mk_credit("cur", "5"), mk_credit("other", "40"),
+        ]
+        free_router.invalidate_credit_cache()
+        decision = free_router.evaluate()
+        check("all free quota gone with low current balance rotates to a funded account",
+              decision.get("action") == "switch"
+              and decision.get("trigger") == "free_quota"
+              and decision.get("target_uid") == "other"
+              and decision.get("target_model") == "deepseek-v4.1-flash-sg"
+              and decision.get("credit_target") is True
+              and "fewer than 10 credits" in decision.get("reason", ""),
+              str({k: decision.get(k) for k in
+                   ("action", "trigger", "target_uid", "target_model",
+                    "credit_target", "reason")}))
+
+        # Paid credits -> free fallback: every balance is below the minimum,
+        # so the conversation moves back to the same model's free quota on
+        # the current account when that free quota is available.
+        live_router.state.using_credit = {}
+        live_router.state.credit_exhausted = {}
+        live_router.state.using_free = {}
+        live_router.config.resume_session = True
+        live_router.invalidate_credit_cache()
+        live_credits[:] = [
+            mk_credit("cur", "0"), mk_credit("rich", "4"), mk_credit("broke", "9"),
+        ]
+        decision = live_router.evaluate()
+        check("credit mode with every balance low moves back to free quota",
+              decision.get("action") == "use_free"
+              and decision.get("trigger") == "credit"
+              and decision.get("target_uid") == "cur"
+              and decision.get("target_model") == "deepseek-v4.1-flash"
+              and decision.get("credit_target") is False
+              and (decision.get("session") or {}).get("id") == "cur-session"
+              and "moving this conversation back" in decision.get("reason", ""),
+              str({k: decision.get(k) for k in
+                   ("action", "trigger", "target_uid", "target_model",
+                    "credit_target", "reason")}))
+
+        # Once the conversation has moved back to free quota, the router must
+        # not keep trying to move it again while credits remain low.
+        live_router.state.using_free = {"cur": time.time()}
+        decision = live_router.evaluate()
+        check("credit mode stays on free quota after moving back",
+              decision.get("action") == "stay"
+              and decision.get("using_free") is True
+              and "already using" in decision.get("reason", ""),
+              str({k: decision.get(k) for k in ("action", "using_free", "reason")}))
+
+        # When the current account's free quota is gone too, rotate to an
+        # account that still has free quota and run the free model there.
+        live_router.state.using_free = {}
+        live_router.state.credit_exhausted = {}
+        live_acc[0] = mk_model_acc("cur", capped=True, credit_exhausted=False)
+        live_router.invalidate_credit_cache()
+        live_credits[:] = [
+            mk_credit("cur", "0"), mk_credit("rich", "4"), mk_credit("broke", "0"),
+        ]
+        decision = live_router.evaluate()
+        check("credit mode with every balance low rotates to free quota on another account",
+              decision.get("action") == "switch"
+              and decision.get("trigger") == "credit"
+              and decision.get("target_uid") == "rich"
+              and decision.get("target_model") == "deepseek-v4.1-flash"
+              and decision.get("credit_target") is False
+              and "free quota on another account" in decision.get("reason", ""),
+              str({k: decision.get(k) for k in
+                   ("action", "trigger", "target_uid", "target_model",
+                    "credit_target", "reason")}))
+
+        # Topping up credits ends the fallback: the mark and using_free clear.
+        live_acc[0] = mk_model_acc("cur", capped=False, credit_exhausted=False)
+        live_router.state.using_free = {"cur": time.time()}
+        live_router.invalidate_credit_cache()
+        live_credits[:] = [
+            mk_credit("cur", "30"), mk_credit("rich", "4"), mk_credit("broke", "0"),
+        ]
+        decision = live_router.evaluate()
+        check("recovered credit balance clears the free-quota fallback",
+              decision.get("action") == "stay"
+              and "cur" not in live_router.state.credit_exhausted
+              and "cur" not in live_router.state.using_free,
+              str({k: decision.get(k) for k in ("action", "reason")}))
 
         # Runtime product config overrides the paid model mapping.
         product_dir = credit_tmp / "storage/user-prod-1/scoped/default"

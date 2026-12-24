@@ -112,6 +112,44 @@ pub fn format_credit_amount(value: &Value) -> Result<String, CreditsError> {
     Ok(out)
 }
 
+fn parsed_balance(credit: &AccountCredit) -> Option<Decimal> {
+    if !credit.balance_ok {
+        return None;
+    }
+    let text = credit.balance.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Decimal::from_str_exact(text).ok()
+}
+
+/// Numeric credit balance, or `None` when the lookup failed.
+pub fn balance_value(credit: &AccountCredit) -> Option<f64> {
+    let dec = parsed_balance(credit)?;
+    dec.to_string().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// True when a fetched balance is known and is zero (or below).
+///
+/// A failed lookup (`balance_ok == false`) is unknown, never zero.
+pub fn balance_is_zero(credit: &AccountCredit) -> bool {
+    parsed_balance(credit).map(|dec| dec <= Decimal::ZERO).unwrap_or(false)
+}
+
+/// True when a fetched balance is known and above zero.
+pub fn balance_is_positive(credit: &AccountCredit) -> bool {
+    parsed_balance(credit).map(|dec| dec > Decimal::ZERO).unwrap_or(false)
+}
+
+/// True when the account is known to hold fewer than `minimum` usable
+/// credits (or none at all). Unknown balances are never treated as low.
+pub fn balance_below_minimum(credit: &AccountCredit, minimum: f64) -> bool {
+    match balance_value(credit) {
+        Some(value) => value <= 0.0 || value < minimum,
+        None => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Credential envelope decryption
 // ---------------------------------------------------------------------------

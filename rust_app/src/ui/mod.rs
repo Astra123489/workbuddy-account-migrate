@@ -199,6 +199,7 @@ pub(super) fn decision_action_style(action: &str) -> (Color32, Color32) {
     match action {
         "switch" => (GOLD, tint_bg(GOLD)),
         "use_credit" => (GREEN_LIGHT, tint_bg(GREEN)),
+        "use_free" => (BLUE, tint_bg(BLUE)),
         "none" => (DANGER, tint_bg(DANGER)),
         _ => (GREEN_LIGHT, tint_bg(GREEN)),
     }

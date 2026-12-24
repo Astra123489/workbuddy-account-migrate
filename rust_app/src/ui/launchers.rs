@@ -159,7 +159,11 @@ impl QuestApp {
                 }
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
-                        MonitorCmd::CheckNow => pending_check = true,
+                        MonitorCmd::CheckNow => {
+                            // A manual check must use a fresh credit balance.
+                            router.invalidate_credit_cache();
+                            pending_check = true;
+                        }
                         MonitorCmd::Stop => {
                             stop_thread.store(true, std::sync::atomic::Ordering::Relaxed)
                         }
@@ -182,7 +186,9 @@ impl QuestApp {
                         && decision
                             .get("action")
                             .and_then(Value::as_str)
-                            .is_some_and(|a| a == "switch" || a == "use_credit")
+                            .is_some_and(|a| {
+                                a == "switch" || a == "use_credit" || a == "use_free"
+                            })
                         && decision
                             .get("switch_ok")
                             .and_then(Value::as_bool)

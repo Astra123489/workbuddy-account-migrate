@@ -69,12 +69,15 @@ def cmd_status(router: AccountRouter) -> int:
     paid = decision.get("paid_model")
     if paid:
         print(f"Credits: {decision.get('paid_model_name') or paid} ({paid})")
+    print(f"Min credits for paid model: {router.config.min_credit_balance:g}")
     print(f"Model:   {model_name} ({router.config.model})")
     print(f"Current: {decision.get('current_email') or '-'} "
           f"({decision.get('current_uid') or '-'})")
     print(f"Quota:   {_fmt_quota(decision.get('current_quota') or {})}")
     if decision.get("using_credit"):
         print("State:   using paid credits after free quota exhaustion")
+    if decision.get("using_free"):
+        print("State:   using free quota after paid credit exhaustion")
     if decision.get("credit_exhausted"):
         print("Credits: exhausted")
     print(f"Action:  {decision.get('action')} - {decision.get('reason')}")
@@ -131,6 +134,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="disable the instant quota-log trigger and poll only")
     parser.add_argument("--margin", type=int,
                         help="switch when the remaining count drops to this value")
+    parser.add_argument("--min-credit", type=float,
+                        help="minimum credit balance required to use the paid model "
+                             "(accounts below it are skipped; default 10)")
     parser.add_argument("--dry-run", action="store_true",
                         help="log actions without switching")
     parser.add_argument("--no-resume", action="store_true",
@@ -169,6 +175,8 @@ def make_config(args: argparse.Namespace) -> RouterConfig:
         cfg.instant_trigger = False
     if args.margin is not None:
         cfg.safety_margin = max(0, args.margin)
+    if args.min_credit is not None:
+        cfg.min_credit_balance = max(0.0, float(args.min_credit))
     if args.dry_run:
         cfg.dry_run = True
     if args.no_resume:
@@ -200,7 +208,7 @@ def main(argv=None) -> int:
 
     if args.once:
         decision = router.run_once()
-        return 0 if decision.get("action") in ("stay", "switch", "none", "use_credit") else 1
+        return 0 if decision.get("action") in ("stay", "switch", "none", "use_credit", "use_free") else 1
 
     # --watch
     mode = "instant log trigger" if cfg.instant_trigger else "interval polling"

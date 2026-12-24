@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -135,6 +136,19 @@ class RouterTab(QWidget):
         )
         self.spin_margin.setValue(int(self.config.safety_margin))
         row1.addWidget(self.spin_margin)
+
+        row1.addWidget(QLabel("<b>Min credits:</b>"))
+        self.spin_min_credit = QDoubleSpinBox()
+        self.spin_min_credit.setRange(0.0, 100000.0)
+        self.spin_min_credit.setDecimals(2)
+        self.spin_min_credit.setValue(float(self.config.min_credit_balance))
+        self.spin_min_credit.setToolTip(
+            "Minimum paid-credit balance an account must hold to be used for\n"
+            "the paid model. Accounts with fewer credits are skipped, and when\n"
+            "every account is below this threshold the router falls back to the\n"
+            "free model (or to free quota on another account)."
+        )
+        row1.addWidget(self.spin_min_credit)
 
         self.chk_resume = QCheckBox("Hand off conversation")
         self.chk_resume.setChecked(self.config.resume_session)
@@ -322,6 +336,7 @@ class RouterTab(QWidget):
         self.config.poll_interval_sec = int(self.spin_interval.value())
         self.config.instant_trigger = self.chk_instant.isChecked()
         self.config.safety_margin = int(self.spin_margin.value())
+        self.config.min_credit_balance = float(self.spin_min_credit.value())
         self.config.resume_session = self.chk_resume.isChecked()
         self.config.restart_app = self.chk_restart.isChecked()
         self.config.restore_chat = self.chk_restore_chat.isChecked()
@@ -394,6 +409,7 @@ class RouterTab(QWidget):
             model=self.cmb_model.currentData() or self.config.model,
             mode=self.cmb_mode.currentData() or self.config.mode,
             credit_uids=credit_uids,
+            min_credit_balance=float(self.spin_min_credit.value()),
         )
         router = AccountRouter(cfg)
         decision = router.evaluate()
@@ -467,6 +483,17 @@ class RouterTab(QWidget):
                 text += (f"<br/>Conversation: {sess.get('title') or sess.get('id', '')[:8]}")
                 if decision.get("interrupted_session_id"):
                     text += " (the chat that hit the free quota)"
+        elif action == "use_free":
+            target = decision.get("target_model_name") or decision.get("target_model") or "free model"
+            text = (
+                f"<b style='color:#2563eb;'>Move conversation back to free quota → {target}</b>"
+                f"<br/>{reason}"
+            )
+            if decision.get("session"):
+                sess = decision["session"]
+                text += (f"<br/>Conversation: {sess.get('title') or sess.get('id', '')[:8]}")
+                if decision.get("interrupted_session_id"):
+                    text += " (the chat that hit the credit limit)"
         else:
             text = f"<b>Decision:</b> {reason}"
         self.lbl_decision.setText(text)
@@ -746,7 +773,7 @@ class RouterTab(QWidget):
     def _on_check_done(self, decision: Dict[str, Any]) -> None:
         self._busy = False
         action = decision.get("action")
-        if action == "switch":
+        if action in ("switch", "use_free"):
             if decision.get("switch_ok"):
                 QMessageBox.information(
                     self, "Auto Account Router",

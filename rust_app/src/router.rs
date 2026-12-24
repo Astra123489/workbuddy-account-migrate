@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::accounts::{self, SavedAccount};
 use crate::client_control;
+use crate::credits::{self, AccountCredit, CreditsClient};
 use crate::paths::{self, Edition};
 use crate::process;
 use crate::quota::{self, AccountQuota, ModelQuota, QuotaEvent};
@@ -27,6 +28,9 @@ use crate::session;
 pub const DEFAULT_POLL_SEC: u64 = 60;
 pub const DEFAULT_COOLDOWN_SEC: u64 = 300;
 pub const DEFAULT_MAX_SWITCHES_PER_DAY: u64 = 0;
+/// Accounts known to hold fewer credits than this are ignored for paid-credit
+/// routing and for the free → paid fallback.
+pub const DEFAULT_MIN_CREDIT_BALANCE: f64 = 10.0;
 pub const WATCH_TICK_SEC: f64 = 0.1;
 pub const CONTINUE_WINDOW_MIN: i64 = 20;
 
@@ -42,6 +46,15 @@ fn now_secs() -> f64 {
 
 fn now_ms() -> f64 {
     now_secs() * 1000.0
+}
+
+/// Render a credit threshold without a trailing `.0` for whole numbers.
+fn format_credit_threshold(value: f64) -> String {
+    if (value.fract()).abs() < 1e-9 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
+    }
 }
 
 /// Persisted router settings (`auto_router_config.json`).
@@ -70,6 +83,9 @@ pub struct RouterConfig {
     /// Account UIDs allowed to fall back to paid credits after their free
     /// quota is exhausted (free_quota mode).
     pub credit_uids: Vec<String>,
+    /// Minimum credit balance an account must have to be used for the paid
+    /// model. Accounts known to hold fewer credits are skipped.
+    pub min_credit_balance: f64,
 }
 
 impl Default for RouterConfig {
@@ -93,6 +109,7 @@ impl Default for RouterConfig {
             resume_monitor: false,
             mode: MODE_FREE_QUOTA.to_string(),
             credit_uids: Vec::new(),
+            min_credit_balance: DEFAULT_MIN_CREDIT_BALANCE,
         }
     }
 }
@@ -190,6 +207,9 @@ impl RouterConfig {
             }
         }
         cfg.credit_uids = cleaned_uids;
+        if !cfg.min_credit_balance.is_finite() || cfg.min_credit_balance < 0.0 {
+            cfg.min_credit_balance = DEFAULT_MIN_CREDIT_BALANCE;
+        }
         cfg
     }
 
@@ -234,6 +254,10 @@ pub struct RouterState {
     /// UID -> epoch-ms when its paid credits were reported exhausted.
     #[serde(default)]
     pub credit_exhausted: HashMap<String, f64>,
+    /// UID -> epoch-ms when its conversation was moved back to the free model
+    /// because no saved account had enough credits left.
+    #[serde(default)]
+    pub using_free: HashMap<String, f64>,
 }
 
 impl RouterState {
@@ -287,11 +311,24 @@ impl RouterState {
                 }
             }
         }
+        let mut using_free = HashMap::new();
+        if let Some(map) = data.get("using_free").and_then(Value::as_object) {
+            for (k, v) in map {
+                let ts = v
+                    .as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    .unwrap_or(0.0);
+                if ts > 0.0 {
+                    using_free.insert(k.clone(), ts);
+                }
+            }
+        }
         Self {
             last_switch,
             history,
             using_credit,
             credit_exhausted,
+            using_free,
         }
     }
 
@@ -306,6 +343,7 @@ impl RouterState {
             "history": &self.history[start..],
             "using_credit": self.using_credit,
             "credit_exhausted": self.credit_exhausted,
+            "using_free": self.using_free,
         });
         if let Ok(text) = serde_json::to_string_pretty(&payload) {
             if let Some(parent) = path.parent() {
@@ -511,6 +549,15 @@ fn model_state_json(state: Option<&ModelQuota>) -> Value {
 // Router
 // ---------------------------------------------------------------------------
 
+pub type CreditBalanceProvider =
+    Arc<dyn Fn(&[SavedAccount]) -> Vec<AccountCredit> + Send + Sync>;
+
+/// How long one router instance reuses a live credit-balance snapshot.
+/// The monitor polls every `poll_interval_sec` (default 60 s), so this keeps
+/// at most one balance lookup per poll while a manual "Check Now" on a fresh
+/// router always refetches.
+pub const CREDIT_BALANCE_TTL: Duration = Duration::from_secs(45);
+
 pub struct AccountRouter {
     pub config: RouterConfig,
     pub state: RouterState,
@@ -518,6 +565,15 @@ pub struct AccountRouter {
     pub last_events: Vec<QuotaEvent>,
     pub last_credit_events: Vec<QuotaEvent>,
     pub last_activation_ms: f64,
+    credit_provider: Option<CreditBalanceProvider>,
+    credit_cache: Option<(Instant, HashMap<String, AccountCredit>)>,
+    /// Unit tests swap the disk-backed inputs for in-memory fixtures.
+    #[cfg(test)]
+    test_accounts: Option<Vec<AccountSnapshot>>,
+    #[cfg(test)]
+    test_current: Option<(String, String)>,
+    #[cfg(test)]
+    persist_state: bool,
 }
 
 impl AccountRouter {
@@ -529,7 +585,67 @@ impl AccountRouter {
             last_events: Vec::new(),
             last_credit_events: Vec::new(),
             last_activation_ms: 0.0,
+            credit_provider: None,
+            credit_cache: None,
+            #[cfg(test)]
+            test_accounts: None,
+            #[cfg(test)]
+            test_current: None,
+            #[cfg(test)]
+            persist_state: true,
         }
+    }
+
+    /// Override the live credit-balance source (used by offline tests).
+    pub fn with_credit_provider(mut self, provider: CreditBalanceProvider) -> Self {
+        self.credit_provider = Some(provider);
+        self.credit_cache = None;
+        self
+    }
+
+    /// Drop the cached balance snapshot so the next decision refetches it.
+    pub fn invalidate_credit_cache(&mut self) {
+        self.credit_cache = None;
+    }
+
+    fn fetch_live_credit_balances(&self, saved: &[SavedAccount]) -> Vec<AccountCredit> {
+        if let Some(provider) = &self.credit_provider {
+            return provider(saved);
+        }
+        if saved.is_empty() {
+            return Vec::new();
+        }
+        let edition = self.config.edition_value();
+        let custom = self.config.custom_dir_opt().map(str::to_string);
+        CreditsClient::new(edition, custom.as_deref()).fetch_balances(saved)
+    }
+
+    /// Live credit balances keyed by uid, cached briefly for the monitor loop.
+    fn live_credit_balances(&mut self) -> HashMap<String, AccountCredit> {
+        if let Some((stamp, map)) = &self.credit_cache {
+            if stamp.elapsed() < CREDIT_BALANCE_TTL {
+                return map.clone();
+            }
+        }
+        let saved = accounts::get_saved_accounts(
+            self.config.edition_value(),
+            self.config.custom_dir_opt(),
+        );
+        let map: HashMap<String, AccountCredit> = self
+            .fetch_live_credit_balances(&saved)
+            .into_iter()
+            .map(|credit| (credit.uid.clone(), credit))
+            .collect();
+        self.credit_cache = Some((Instant::now(), map.clone()));
+        map
+    }
+
+    fn save_state(&self) {
+        #[cfg(test)]
+        if !self.persist_state {
+            return;
+        }
+        let _ = self.state.save();
     }
 
     pub fn log(&mut self, message: &str) {
@@ -544,6 +660,10 @@ impl AccountRouter {
 
     /// Return `(uid, nickname)` from the client's account snapshot.
     pub fn current_account(&self) -> (String, String) {
+        #[cfg(test)]
+        if let Some((uid, nickname)) = &self.test_current {
+            return (uid.clone(), nickname.clone());
+        }
         let ep = paths::resolve_edition_with_custom(
             self.config.edition_value(),
             self.config.custom_dir_opt(),
@@ -714,6 +834,10 @@ impl AccountRouter {
 
     /// Saved accounts with their current quota snapshot.
     pub fn accounts(&mut self) -> Vec<AccountSnapshot> {
+        #[cfg(test)]
+        if let Some(list) = &self.test_accounts {
+            return list.clone();
+        }
         let edition = self.config.edition_value();
         let custom = self.config.custom_dir_opt().map(str::to_string);
         let custom_ref = custom.as_deref();
@@ -784,6 +908,8 @@ impl AccountRouter {
             .as_deref()
             .map(|pid| quota::display_name_for(pid, edition, custom));
         let credit_mode = self.config.mode_is_credit();
+        let min_credit = self.config.min_credit_balance;
+        let min_credit_text = format_credit_threshold(min_credit);
         let (current_uid, current_nick) = self.current_account();
         let accounts = self.accounts();
         let now = now_ms();
@@ -799,16 +925,94 @@ impl AccountRouter {
             .as_ref()
             .map(|c| c.quota.credit_exhausted)
             .unwrap_or(false);
-        let credit_marked = self.state.credit_exhausted.contains_key(&current_uid);
 
         // A credit fallback is only meaningful while the free quota is still
         // exhausted.  Once the free quota resets, allow a future fallback.
         if self.state.using_credit.contains_key(&current_uid) && !free_needs_switch {
             self.state.using_credit.remove(&current_uid);
-            let _ = self.state.save();
+            self.save_state();
         }
         let using_credit = self.state.using_credit.contains_key(&current_uid);
+
+        // Other accounts that still have free quota.  Cheap (cap files only),
+        // and it tells us whether live credit balances are needed at all.
+        let mut free_candidates: Vec<AccountSnapshot> = Vec::new();
+        let mut free_skipped: Vec<String> = Vec::new();
+        for acc in &accounts {
+            if acc.uid == current_uid {
+                continue;
+            }
+            let state = acc.model_state(&model);
+            let rem = state.and_then(|s| s.remaining);
+            if state.map(|s| s.is_capped).unwrap_or(false) {
+                free_skipped.push(format!("{} (used up)", acc.email));
+                continue;
+            }
+            if let Some(r) = rem {
+                if r <= safety {
+                    free_skipped.push(format!("{} (only {r} left)", acc.email));
+                    continue;
+                }
+            }
+            if !self.cooldown_ok(&acc.uid) {
+                free_skipped.push(format!("{} (cooldown)", acc.email));
+                continue;
+            }
+            free_candidates.push(acc.clone());
+        }
+
+        // Live credit balances are consulted only when credits decide the
+        // outcome: credit routing, an active paid-credit fallback, an opted-in
+        // fallback, or a free quota that is exhausted on every account.
+        let wants_credit_balance = credit_mode
+            || using_credit
+            || (free_needs_switch
+                && paid_id.is_some()
+                && (self.config.uses_credits_for(&current_uid)
+                    || free_candidates.is_empty()));
+        let live_balances = if wants_credit_balance && !current_uid.is_empty() {
+            self.live_credit_balances()
+        } else {
+            HashMap::new()
+        };
+        // Credits that came back (for example from a daily check-in) clear a
+        // stale exhaustion mark so the account can be chosen again.
+        let mut marks_changed = false;
+        for credit in live_balances.values() {
+            if credits::balance_is_positive(credit)
+                && self.state.credit_exhausted.remove(&credit.uid).is_some()
+            {
+                marks_changed = true;
+            }
+        }
+        if marks_changed {
+            self.save_state();
+        }
+        let live_zero: Vec<String> = live_balances
+            .values()
+            .filter(|credit| credits::balance_is_zero(credit))
+            .map(|credit| credit.uid.clone())
+            .collect();
+        // Accounts known to hold fewer than `min_credit_balance` credits.
+        let below_min: Vec<String> = live_balances
+            .values()
+            .filter(|credit| credits::balance_below_minimum(credit, min_credit))
+            .map(|credit| credit.uid.clone())
+            .collect();
+        let current_balance_zero = live_zero.iter().any(|uid| uid == &current_uid);
+        let current_below_min = below_min.iter().any(|uid| uid == &current_uid);
+        // Exact live balance of the current account when it is known to be
+        // below the usable minimum (used in the decision reason).
+        let current_balance_text: Option<String> = live_balances
+            .get(&current_uid)
+            .filter(|credit| credits::balance_below_minimum(credit, min_credit))
+            .map(|credit| credit.balance.trim().to_string());
+        let credit_marked = self.state.credit_exhausted.contains_key(&current_uid);
+
+        // An account holding fewer credits than the configured minimum is not
+        // usable for the paid model, exactly like one that hit a credit 429.
         let credit_exhausted = current_credit_exhausted
+            || current_below_min
             || (credit_mode && credit_marked)
             || (using_credit && credit_marked && free_needs_switch);
         if credit_exhausted
@@ -818,14 +1022,51 @@ impl AccountRouter {
             self.state
                 .credit_exhausted
                 .insert(current_uid.clone(), now_secs());
-            let _ = self.state.save();
+            self.save_state();
         }
+
+        // "Moved back to free" only lasts while credits are still exhausted.
+        if self.state.using_free.contains_key(&current_uid) && !credit_exhausted {
+            self.state.using_free.remove(&current_uid);
+            self.save_state();
+        }
+        let using_free = self.state.using_free.contains_key(&current_uid);
 
         let current_email = current
             .as_ref()
             .map(|c| c.email.clone())
             .filter(|e| !e.is_empty())
             .unwrap_or_else(|| current_nick.clone());
+
+        // Other accounts that can run the paid model: not marked exhausted,
+        // no live credit-exhaustion evidence and not known to hold fewer than
+        // `min_credit_balance` credits.
+        let mut credit_candidates: Vec<AccountSnapshot> = Vec::new();
+        let mut credit_skipped: Vec<String> = Vec::new();
+        for acc in &accounts {
+            if acc.uid == current_uid {
+                continue;
+            }
+            if self.state.credit_exhausted.contains_key(&acc.uid)
+                || acc.quota.credit_exhausted
+                || live_zero.iter().any(|uid| uid == &acc.uid)
+            {
+                credit_skipped.push(format!("{} (credits exhausted)", acc.email));
+                continue;
+            }
+            if below_min.iter().any(|uid| uid == &acc.uid) {
+                credit_skipped.push(format!(
+                    "{} (fewer than {min_credit_text} credits)",
+                    acc.email
+                ));
+                continue;
+            }
+            if !self.cooldown_ok(&acc.uid) {
+                credit_skipped.push(format!("{} (cooldown)", acc.email));
+                continue;
+            }
+            credit_candidates.push(acc.clone());
+        }
 
         let mut base = json!({
             "model": model,
@@ -838,13 +1079,27 @@ impl AccountRouter {
             "current_email": current_email,
             "current_quota": model_state_json(current_state.as_ref()),
             "credit_exhausted": credit_exhausted,
+            "credit_balance_zero": current_balance_zero,
+            "min_credit_balance": min_credit,
             "using_credit": using_credit,
+            "using_free": using_free,
             "candidates": [],
         });
 
         let set_stay = |base: &mut Value, action: &str, reason: String| {
             base["action"] = json!(action);
             base["reason"] = json!(reason);
+        };
+        // Shared wording for a credit-exhausted current account.
+        let exhausted_reason = |pname: &str| -> String {
+            if !current_credit_exhausted && !credit_marked {
+                if let Some(balance) = &current_balance_text {
+                    return format!(
+                        "Credits exhausted for {pname} on {current_email} (balance {balance}, minimum {min_credit_text})."
+                    );
+                }
+            }
+            format!("Credits exhausted for {pname} on {current_email}.")
         };
 
         if current_uid.is_empty() {
@@ -860,13 +1115,16 @@ impl AccountRouter {
             return base;
         };
 
-        // `trigger`, `reason`, target conversation model and whether credit
-        // availability filters candidates are filled by the branch below.
+        // `trigger` drives post-action state updates in run_once: "credit"
+        // marks the current account credit-exhausted, and `credit_target`
+        // records whether the target conversation runs the paid model.
         let trigger: &'static str;
         let reason: String;
         let target_model_id: String;
         let target_model_name: String;
-        let filter_credit: bool;
+        let credit_target: bool;
+        let candidates: Vec<AccountSnapshot>;
+        let skipped: Vec<String>;
         let credit_trigger_event: Option<QuotaEvent>;
 
         if credit_mode {
@@ -896,12 +1154,79 @@ impl AccountRouter {
                 );
                 return base;
             }
-            trigger = "credit";
-            reason = format!("Credits exhausted for {pname} on {current_email}.");
-            target_model_id = pid;
-            target_model_name = pname;
-            filter_credit = true;
-            credit_trigger_event = self.latest_live_credit_event(now);
+            if using_free && !free_needs_switch {
+                set_stay(
+                    &mut base,
+                    "stay",
+                    format!(
+                        "Paid credits are exhausted; {current_email} is already using {model_name} free quota."
+                    ),
+                );
+                return base;
+            }
+            if !credit_candidates.is_empty() {
+                trigger = "credit";
+                reason = exhausted_reason(&pname);
+                target_model_id = pid;
+                target_model_name = pname;
+                credit_target = true;
+                candidates = credit_candidates;
+                skipped = credit_skipped;
+                credit_trigger_event = self.latest_live_credit_event(now);
+            } else {
+                // Every account is short of credits: move back to the free
+                // model when its free quota is available.
+                let no_credit =
+                    format!("No saved account has at least {min_credit_text} credits");
+                if !free_needs_switch {
+                    let interrupted = self.interrupted_session_id(now, true);
+                    let session =
+                        self.pick_session_to_move(&current_uid, edition, custom, &interrupted);
+                    if let Some(session_value) = session {
+                        base["action"] = json!("use_free");
+                        base["trigger"] = json!("credit");
+                        base["reason"] = json!(format!(
+                            "{no_credit}; moving this conversation back to {model_name} free quota on {current_email}."
+                        ));
+                        base["target_uid"] = json!(current_uid);
+                        base["target_email"] = json!(current_email);
+                        base["target_model"] = json!(model);
+                        base["target_model_name"] = json!(model_name);
+                        base["session"] = session_value;
+                        base["interrupted_session_id"] = json!(interrupted);
+                        base["skipped"] = json!(credit_skipped);
+                        base["credit_target"] = json!(false);
+                        return base;
+                    }
+                }
+                if !free_candidates.is_empty() {
+                    trigger = "credit";
+                    reason = format!(
+                        "{no_credit}; switching to {model_name} free quota on another account."
+                    );
+                    target_model_id = model.clone();
+                    target_model_name = model_name.clone();
+                    credit_target = false;
+                    candidates = free_candidates;
+                    skipped = {
+                        let mut v = credit_skipped.clone();
+                        v.extend(free_skipped.clone());
+                        v
+                    };
+                    credit_trigger_event = self.latest_live_credit_event(now);
+                } else {
+                    set_stay(
+                        &mut base,
+                        "none",
+                        format!(
+                            "{no_credit} and no saved account has {model_name} free quota left."
+                        ),
+                    );
+                    base["trigger"] = json!("credit");
+                    base["skipped"] = json!(credit_skipped);
+                    return base;
+                }
+            }
         } else {
             if !free_needs_switch {
                 let reason = if let Some(rem) = remaining {
@@ -920,15 +1245,46 @@ impl AccountRouter {
 
             if using_credit {
                 if credit_exhausted {
-                    trigger = "credit";
                     let pname = paid_name
                         .clone()
                         .unwrap_or_else(|| "the paid model".to_string());
-                    reason = format!("Credits exhausted for {pname} on {current_email}.");
-                    target_model_id = model.clone();
-                    target_model_name = model_name.clone();
-                    filter_credit = false;
-                    credit_trigger_event = self.latest_live_credit_event(now);
+                    let credit_reason = exhausted_reason(&pname);
+                    if !credit_candidates.is_empty() {
+                        trigger = "credit";
+                        reason = credit_reason;
+                        target_model_id = paid_id.clone().unwrap_or_else(|| model.clone());
+                        target_model_name = paid_name.clone().unwrap_or_else(|| model_name.clone());
+                        credit_target = true;
+                        candidates = credit_candidates;
+                        skipped = credit_skipped;
+                        credit_trigger_event = self.latest_live_credit_event(now);
+                    } else if !free_candidates.is_empty() {
+                        trigger = "credit";
+                        reason = format!(
+                            "{credit_reason} No saved account has at least {min_credit_text} credits; switching to {model_name} free quota on another account."
+                        );
+                        target_model_id = model.clone();
+                        target_model_name = model_name.clone();
+                        credit_target = false;
+                        candidates = free_candidates;
+                        skipped = {
+                            let mut v = credit_skipped.clone();
+                            v.extend(free_skipped.clone());
+                            v
+                        };
+                        credit_trigger_event = self.latest_live_credit_event(now);
+                    } else {
+                        set_stay(
+                            &mut base,
+                            "none",
+                            format!(
+                                "{credit_reason} No saved account has at least {min_credit_text} credits or {model_name} free quota left."
+                            ),
+                        );
+                        base["trigger"] = json!("credit");
+                        base["skipped"] = json!(credit_skipped);
+                        return base;
+                    }
                 } else {
                     let pname = paid_name
                         .clone()
@@ -943,74 +1299,154 @@ impl AccountRouter {
                     return base;
                 }
             } else {
+                // Per-account opt-in: keep the login and use credits early,
+                // unless the account is known to hold too few credits.
                 let mut fallback_name = String::new();
+                let mut low_credit_fallback = false;
                 if self.config.uses_credits_for(&current_uid)
                     && paid_id.is_some()
                     && !credit_marked
                     && !current_credit_exhausted
                 {
-                    // Same account, same login: continue on the mapped paid
-                    // model using its credits instead of rotating away.
-                    let pid = paid_id.clone().unwrap();
+                    if current_below_min {
+                        low_credit_fallback = true;
+                    } else {
+                        let pid = paid_id.clone().unwrap();
+                        let pname = paid_name
+                            .clone()
+                            .unwrap_or_else(|| quota::display_name_for(&pid, edition, custom));
+                        fallback_name = pname.clone();
+                        let interrupted = self.interrupted_session_id(now, false);
+                        let session =
+                            self.pick_session_to_move(&current_uid, edition, custom, &interrupted);
+                        if let Some(session_value) = session {
+                            base["action"] = json!("use_credit");
+                            base["trigger"] = json!("free_quota");
+                            base["reason"] = json!(format!(
+                                "{model_name} free quota is exhausted on {current_email}; switching this conversation to {pname} using credits."
+                            ));
+                            base["target_uid"] = json!(current_uid);
+                            base["target_email"] = json!(current_email);
+                            base["target_model"] = json!(pid);
+                            base["target_model_name"] = json!(pname);
+                            base["session"] = session_value;
+                            base["interrupted_session_id"] = json!(interrupted);
+                            base["skipped"] = json!([]);
+                            base["credit_target"] = json!(true);
+                            return base;
+                        }
+                        // No conversation is available to switch to the paid
+                        // model (resume is off and the 429 was not tied to a
+                        // live chat): fall through and rotate accounts.
+                    }
+                }
+
+                if !free_candidates.is_empty() {
+                    trigger = "free_quota";
+                    reason = if low_credit_fallback {
+                        let pname = paid_name
+                            .clone()
+                            .unwrap_or_else(|| "paid credits".to_string());
+                        format!(
+                            "{model_name} free quota is exhausted on {current_email}; {pname} has fewer than {min_credit_text} credits, rotating accounts."
+                        )
+                    } else if !fallback_name.is_empty() {
+                        format!(
+                            "{model_name} free quota is exhausted on {current_email}; no conversation was found to switch to {fallback_name}, rotating accounts."
+                        )
+                    } else if capped {
+                        let mut r =
+                            format!("{model_name} reported a quota error on {current_email}");
+                        match current_state.as_ref().and_then(|s| s.reset_friendly.clone()) {
+                            Some(reset) => r.push_str(&format!(" (resets {reset}).")),
+                            None => r.push('.'),
+                        }
+                        r
+                    } else {
+                        format!(
+                            "{model_name} has only {} request(s) left.",
+                            remaining.unwrap_or(0)
+                        )
+                    };
+                    target_model_id = model.clone();
+                    target_model_name = model_name.clone();
+                    credit_target = false;
+                    candidates = free_candidates;
+                    skipped = free_skipped;
+                    credit_trigger_event = None;
+                } else {
+                    // Every saved account's free quota is exhausted: fall back
+                    // to paid credits on an account with enough credits.
+                    let Some(pid) = paid_id.clone() else {
+                        set_stay(
+                            &mut base,
+                            "none",
+                            format!(
+                                "{model_name} free quota is exhausted on every saved account and no paid credit model is mapped."
+                            ),
+                        );
+                        base["skipped"] = json!(free_skipped);
+                        return base;
+                    };
                     let pname = paid_name
                         .clone()
                         .unwrap_or_else(|| quota::display_name_for(&pid, edition, custom));
-                    fallback_name = pname.clone();
-                    let live_event =
-                        Self::latest_live_event(&self.last_events, now, self.last_activation_ms);
-                    let interrupted_id = live_event
-                        .as_ref()
-                        .map(|e| e.conversation_id.clone())
-                        .unwrap_or_default();
-                    let mut session_value: Option<Value> = None;
-                    if !interrupted_id.is_empty() {
-                        session_value =
-                            fetch_session(&interrupted_id, &current_uid, edition, custom);
+                    let current_can_pay =
+                        !credit_marked && !current_credit_exhausted && !current_below_min;
+                    if current_can_pay {
+                        let interrupted = self.interrupted_session_id(now, false);
+                        let session =
+                            self.pick_session_to_move(&current_uid, edition, custom, &interrupted);
+                        if let Some(session_value) = session {
+                            base["action"] = json!("use_credit");
+                            base["trigger"] = json!("free_quota");
+                            base["reason"] = json!(format!(
+                                "{model_name} free quota is exhausted on every saved account; switching this conversation to {pname} using credits on {current_email}."
+                            ));
+                            base["target_uid"] = json!(current_uid);
+                            base["target_email"] = json!(current_email);
+                            base["target_model"] = json!(pid);
+                            base["target_model_name"] = json!(pname);
+                            base["session"] = session_value;
+                            base["interrupted_session_id"] = json!(interrupted);
+                            base["skipped"] = json!(free_skipped);
+                            base["credit_target"] = json!(true);
+                            return base;
+                        }
                     }
-                    if session_value.is_none() && self.config.resume_session {
-                        session_value = select_session_for_handoff(&current_uid, edition, custom);
-                    }
-                    if let Some(session_value) = session_value {
-                        base["action"] = json!("use_credit");
-                        base["trigger"] = json!("free_quota");
-                        base["reason"] = json!(format!(
-                            "{model_name} free quota is exhausted on {current_email}; switching this conversation to {pname} using credits."
-                        ));
-                        base["target_uid"] = json!(current_uid);
-                        base["target_email"] = json!(current_email);
-                        base["target_model"] = json!(pid);
-                        base["target_model_name"] = json!(pname);
-                        base["session"] = session_value;
-                        base["interrupted_session_id"] = json!(interrupted_id);
-                        base["skipped"] = json!([]);
+                    if !credit_candidates.is_empty() {
+                        trigger = "free_quota";
+                        reason = if current_can_pay {
+                            format!(
+                                "{model_name} free quota is exhausted on every saved account; no conversation was found to switch to {pname} on {current_email}, switching to another funded account."
+                            )
+                        } else if current_below_min {
+                            format!(
+                                "{model_name} free quota is exhausted on every saved account; {current_email} has fewer than {min_credit_text} credits, switching to a funded account for {pname}."
+                            )
+                        } else {
+                            format!(
+                                "{model_name} free quota is exhausted on every saved account; {current_email} has no usable credits left, switching to a funded account for {pname}."
+                            )
+                        };
+                        target_model_id = pid;
+                        target_model_name = pname;
+                        credit_target = true;
+                        candidates = credit_candidates;
+                        skipped = credit_skipped;
+                        credit_trigger_event = None;
+                    } else {
+                        set_stay(
+                            &mut base,
+                            "none",
+                            format!(
+                                "{model_name} free quota is exhausted on every saved account and no account has at least {min_credit_text} credits."
+                            ),
+                        );
+                        base["skipped"] = json!(credit_skipped);
                         return base;
                     }
-                    // No conversation is available to switch to the paid model
-                    // (resume is off and the 429 was not tied to a live chat):
-                    // fall through and rotate accounts instead of getting stuck.
                 }
-                trigger = "free_quota";
-                reason = if !fallback_name.is_empty() {
-                    format!(
-                        "{model_name} free quota is exhausted on {current_email}; no conversation was found to switch to {fallback_name}, rotating accounts."
-                    )
-                } else if capped {
-                    let mut r = format!("{model_name} reported a quota error on {current_email}");
-                    match current_state.as_ref().and_then(|s| s.reset_friendly.clone()) {
-                        Some(reset) => r.push_str(&format!(" (resets {reset}).")),
-                        None => r.push('.'),
-                    }
-                    r
-                } else {
-                    format!(
-                        "{model_name} has only {} request(s) left.",
-                        remaining.unwrap_or(0)
-                    )
-                };
-                target_model_id = model.clone();
-                target_model_name = model_name.clone();
-                filter_credit = false;
-                credit_trigger_event = None;
             }
         }
 
@@ -1024,63 +1460,12 @@ impl AccountRouter {
             return base;
         }
 
-        let mut candidates: Vec<AccountSnapshot> = Vec::new();
-        let mut skipped: Vec<String> = Vec::new();
-        for acc in &accounts {
-            if acc.uid == current_uid {
-                continue;
-            }
-            let state = acc.model_state(&model);
-            if filter_credit
-                && (self.state.credit_exhausted.contains_key(&acc.uid)
-                    || acc.quota.credit_exhausted)
-            {
-                skipped.push(format!("{} (credits exhausted)", acc.email));
-                continue;
-            }
-            if !filter_credit {
-                let rem = state.and_then(|s| s.remaining);
-                if state.map(|s| s.is_capped).unwrap_or(false) {
-                    skipped.push(format!("{} (used up)", acc.email));
-                    continue;
-                }
-                if let Some(r) = rem {
-                    if r <= safety {
-                        skipped.push(format!("{} (only {r} left)", acc.email));
-                        continue;
-                    }
-                }
-            }
-            if !self.cooldown_ok(&acc.uid) {
-                skipped.push(format!("{} (cooldown)", acc.email));
-                continue;
-            }
-            candidates.push(acc.clone());
-        }
-
-        if candidates.is_empty() {
-            let mut reason_text = if filter_credit {
-                "No other saved account has usable credits".to_string()
-            } else {
-                "No other saved account has quota left".to_string()
-            };
-            if !skipped.is_empty() {
-                reason_text.push_str(&format!("; skipped: {}", skipped.join(", ")));
-            } else {
-                reason_text.push('.');
-            }
-            set_stay(&mut base, "none", reason_text);
-            base["trigger"] = json!(trigger);
-            base["skipped"] = json!(skipped);
-            return base;
-        }
-
-        // Free-quota mode prefers the most remaining quota, then unknown
-        // counts, then the least recently used account.  Credit mode rotates
-        // towards the least recently used account whose credits are not known
-        // to be exhausted.
+        let mut candidates = candidates;
+        // Paid-credit targets rotate towards the least recently used account;
+        // free-quota targets prefer the most remaining quota, then unknown
+        // counts, then the least recently used account.
         let rank = |acc: &AccountSnapshot| -> (i32, f64, f64) {
-            if filter_credit {
+            if credit_target {
                 (0, 0.0, acc.mtime)
             } else {
                 let rem = acc.model_state(&model).and_then(|s| s.remaining);
@@ -1105,10 +1490,7 @@ impl AccountRouter {
         let interrupted_id = if let Some(event) = &credit_trigger_event {
             event.conversation_id.clone()
         } else {
-            let live_event =
-                Self::latest_live_event(&self.last_events, now, self.last_activation_ms);
-            live_event
-                .as_ref()
+            Self::latest_live_event(&self.last_events, now, self.last_activation_ms)
                 .map(|e| e.conversation_id.clone())
                 .unwrap_or_default()
         };
@@ -1132,7 +1514,8 @@ impl AccountRouter {
                     "remaining": state.and_then(|s| s.remaining),
                     "capped": state.map(|s| s.is_capped).unwrap_or(false),
                     "credit_exhausted": a.quota.credit_exhausted
-                        || self.state.credit_exhausted.contains_key(&a.uid),
+                        || self.state.credit_exhausted.contains_key(&a.uid)
+                        || live_zero.iter().any(|uid| uid == &a.uid),
                 })
             })
             .collect();
@@ -1140,6 +1523,7 @@ impl AccountRouter {
         base["action"] = json!("switch");
         base["trigger"] = json!(trigger);
         base["reason"] = json!(reason);
+        base["credit_target"] = json!(credit_target);
         base["target_uid"] = json!(chosen.uid);
         base["target_email"] = json!(if chosen.email.is_empty() { chosen.uid.clone() } else { chosen.email.clone() });
         base["target_quota"] = model_state_json(chosen_state.as_ref());
@@ -1150,6 +1534,37 @@ impl AccountRouter {
         base["skipped"] = json!(skipped);
         base["candidates"] = json!(candidate_list);
         base
+    }
+
+    /// Conversation id of the newest live 429 in the current account window.
+    fn interrupted_session_id(&self, now: f64, prefer_credit: bool) -> String {
+        if prefer_credit {
+            if let Some(event) = self.latest_live_credit_event(now) {
+                return event.conversation_id;
+            }
+        }
+        Self::latest_live_event(&self.last_events, now, self.last_activation_ms)
+            .map(|e| e.conversation_id)
+            .unwrap_or_default()
+    }
+
+    /// Pick the conversation to move for a same-account model switch.
+    fn pick_session_to_move(
+        &self,
+        current_uid: &str,
+        edition: Edition,
+        custom: Option<&str>,
+        interrupted: &str,
+    ) -> Option<Value> {
+        if !self.config.resume_session {
+            return None;
+        }
+        if !interrupted.is_empty() {
+            if let Some(session) = fetch_session(interrupted, current_uid, edition, custom) {
+                return Some(session);
+            }
+        }
+        select_session_for_handoff(current_uid, edition, custom)
     }
 
     // -------------------------------------------------------- resume support
@@ -1325,6 +1740,123 @@ impl AccountRouter {
         (true, summary)
     }
 
+    /// Move a conversation back to the free model on the same account.
+    ///
+    /// Used when credit routing finds that no saved account has enough credits
+    /// left and the current account still has free quota for the same model.
+    pub fn use_free_for_session(
+        &mut self,
+        target_model: &str,
+        target_model_name: &str,
+        session_id: Option<&str>,
+        interrupted_session_id: &str,
+    ) -> (bool, String) {
+        if self.config.dry_run {
+            return (
+                false,
+                "Dry run: free-model fallback was not performed.".to_string(),
+            );
+        }
+        let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
+            return (
+                false,
+                "No conversation was found to move back to the free model.".to_string(),
+            );
+        };
+        if target_model.trim().is_empty() {
+            return (
+                false,
+                "No free model is configured for the credit fallback.".to_string(),
+            );
+        }
+        let edition = self.config.edition_value();
+        let custom = self.config.custom_dir_opt().map(str::to_string);
+        let custom_ref = custom.as_deref();
+        let (current_uid, _) = self.current_account();
+        let ep = paths::resolve_edition_with_custom(edition, custom_ref);
+        let display = if target_model_name.trim().is_empty() {
+            quota::display_name_for(target_model, edition, custom_ref)
+        } else {
+            target_model_name.trim().to_string()
+        };
+
+        self.log(&format!(
+            "Switching conversation {} back to {display} free quota.",
+            session_id.chars().take(8).collect::<String>()
+        ));
+
+        // 1. Close the client so the DB is not locked while the model changes.
+        let (_killed, kill_msg) = process::kill_workbuddy_processes();
+        self.log(&kill_msg);
+        thread::sleep(Duration::from_millis(1200));
+
+        // 2. Persist the per-conversation model switch back to the free model.
+        let (model_ok, model_msg) =
+            session::set_session_model(&ep, session_id, target_model, &display);
+        self.log(&model_msg);
+        if !model_ok {
+            if self.config.restart_app {
+                let _ = process::launch_workbuddy("", &[], &[]);
+            }
+            return (
+                false,
+                format!("Could not switch the conversation model: {model_msg}"),
+            );
+        }
+
+        // 3. Restart the client and reopen the same conversation on free quota.
+        let recently_active = !interrupted_session_id.is_empty()
+            || self.session_recently_active(session_id);
+        let (launch_args, launch_env, can_continue) = build_launch_plan(
+            &self.config,
+            session_id,
+            interrupted_session_id,
+            recently_active,
+        );
+        if !launch_args.is_empty() {
+            self.log("The client will reopen the conversation on the free model.");
+        }
+        if !launch_env.is_empty() {
+            self.log(&format!(
+                "A follow-up message will be sent after the restart (debug port {}).",
+                self.config.debug_port
+            ));
+        }
+        let mut launched = true;
+        if self.config.restart_app {
+            let (ok, launch_msg) = process::launch_workbuddy("", &launch_args, &launch_env);
+            launched = ok;
+            self.log(&launch_msg);
+        } else {
+            self.log("Restart is disabled; open the client manually to continue on the free model.");
+        }
+
+        // 4. Remember that this account is on free quota until credits recover.
+        let now = now_secs();
+        if !current_uid.is_empty() {
+            self.state.using_credit.remove(&current_uid);
+            self.state.using_free.insert(current_uid.clone(), now);
+        }
+        self.state.history.push(json!({
+            "ts": now,
+            "event": "use_free",
+            "uid": current_uid,
+            "session_id": session_id,
+            "to_model": target_model,
+        }));
+        self.state.save();
+
+        if launched && self.config.restart_app && can_continue {
+            self.start_continue_worker(session_id, self.config.debug_port);
+        }
+
+        let mut summary = format!("Conversation moved back to {display} free quota.");
+        if self.config.restart_app && !launched {
+            summary.push_str(" WorkBuddy could not be restarted automatically.");
+        }
+        (true, summary)
+    }
+
     /// Hand off the session, switch credentials and restart WorkBuddy.
     pub fn switch_to(
         &mut self,
@@ -1332,6 +1864,7 @@ impl AccountRouter {
         session_id: Option<&str>,
         session_title: &str,
         interrupted_session_id: &str,
+        target_model: &str,
     ) -> (bool, String) {
         if self.config.dry_run {
             return (false, "Dry run: account switch was not performed.".to_string());
@@ -1411,7 +1944,9 @@ impl AccountRouter {
             handoff_msg = msg;
         }
 
-        let desired_model = if self.config.mode_is_credit() {
+        let desired_model = if !target_model.trim().is_empty() {
+            target_model.trim().to_string()
+        } else if self.config.mode_is_credit() {
             let edition = self.config.edition_value();
             let custom = self.config.custom_dir_opt().map(str::to_string);
             quota::paid_model_id(&self.config.model, edition, custom.as_deref())
@@ -1419,9 +1954,9 @@ impl AccountRouter {
         } else {
             self.config.model.clone()
         };
-        // 2b. Make the moved conversation use the mode's target model before
-        // the new account starts (paid model in credit mode, free model
-        // otherwise, including when resetting after a credit fallback).
+        // 2b. Make the moved conversation use the requested target model before
+        // the new account starts (the decision names the paid model for credit
+        // targets and the free model otherwise).
         if !session_id.is_empty() {
             let ep = paths::resolve_edition_with_custom(edition, custom_ref);
             let model_name = quota::display_name_for(&desired_model, edition, custom_ref);
@@ -1576,17 +2111,38 @@ impl AccountRouter {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                let target_model = decision
+                    .get("target_model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let credit_target = decision
+                    .get("credit_target")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let (ok, msg) = self.switch_to(
                     &target_uid,
                     session_id.as_deref(),
                     &session_title,
                     &interrupted,
+                    &target_model,
                 );
-                if ok && trigger == "credit" && !current_uid.is_empty() {
-                    self.state
-                        .credit_exhausted
-                        .insert(current_uid.clone(), now_secs());
-                    self.state.using_credit.remove(&current_uid);
+                if ok {
+                    let now = now_secs();
+                    if trigger == "credit" && !current_uid.is_empty() {
+                        self.state
+                            .credit_exhausted
+                            .insert(current_uid.clone(), now);
+                        self.state.using_credit.remove(&current_uid);
+                    }
+                    // Remember whether the new active account runs the paid
+                    // model (credits) or the free model.
+                    self.state.using_free.remove(&target_uid);
+                    if credit_target {
+                        self.state.using_credit.insert(target_uid.clone(), now);
+                    } else {
+                        self.state.using_credit.remove(&target_uid);
+                    }
                     self.state.save();
                 }
                 decision["switch_ok"] = json!(ok);
@@ -1620,6 +2176,48 @@ impl AccountRouter {
                     .unwrap_or("")
                     .to_string();
                 let (ok, msg) = self.use_credit_for_session(
+                    &target_model,
+                    &target_model_name,
+                    decision
+                        .get("session")
+                        .and_then(|s| s.get("id"))
+                        .and_then(Value::as_str),
+                    decision
+                        .get("interrupted_session_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                );
+                decision["switch_ok"] = json!(ok);
+                decision["switch_message"] = json!(msg);
+                self.log(&msg);
+            }
+        } else if action == "use_free" {
+            let reason = decision
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("Credits exhausted; moving back to the free model.")
+                .to_string();
+            self.log(&reason);
+            if self.config.dry_run {
+                let target_model = decision
+                    .get("target_model_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("the free model");
+                self.log(&format!(
+                    "Dry run: would move this conversation back to {target_model} free quota."
+                ));
+            } else {
+                let target_model = decision
+                    .get("target_model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let target_model_name = decision
+                    .get("target_model_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let (ok, msg) = self.use_free_for_session(
                     &target_model,
                     &target_model_name,
                     decision
@@ -1716,6 +2314,8 @@ pub fn elapsed_secs(since: Instant) -> f64 {
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn config_sanitizes_and_roundtrips() {
@@ -1758,20 +2358,31 @@ mod tests {
         let defaults = RouterConfig::default();
         assert_eq!(defaults.mode, MODE_FREE_QUOTA);
         assert!(defaults.credit_uids.is_empty());
+        assert_eq!(defaults.min_credit_balance, DEFAULT_MIN_CREDIT_BALANCE);
         assert_eq!(defaults.mode_label(), "Auto router on free quota");
         assert!(!defaults.uses_credits_for("uid1"));
         let credit_cfg = RouterConfig::from_dict(&json!({
             "mode": "credit",
-            "credit_uids": [" uid1 ", "uid1", "", "uid2", 7]
+            "credit_uids": [" uid1 ", "uid1", "", "uid2", 7],
+            "min_credit_balance": 25
         }));
         assert_eq!(credit_cfg.mode, MODE_CREDIT);
         assert!(credit_cfg.mode_is_credit());
+        assert_eq!(credit_cfg.min_credit_balance, 25.0);
         assert_eq!(credit_cfg.mode_label(), "Auto router on credit");
         assert_eq!(credit_cfg.credit_uids, vec!["uid1".to_string(), "uid2".to_string(), "7".to_string()]);
         assert!(credit_cfg.uses_credits_for("uid2"));
         assert_eq!(
             RouterConfig::from_dict(&json!({"mode": "nonsense"})).mode,
             MODE_FREE_QUOTA
+        );
+        assert_eq!(
+            RouterConfig::from_dict(&json!({"min_credit_balance": -5})).min_credit_balance,
+            DEFAULT_MIN_CREDIT_BALANCE
+        );
+        assert_eq!(
+            RouterConfig::from_dict(&json!({"min_credit_balance": 0})).min_credit_balance,
+            0.0
         );
 
         let tmp = TempDir::new("router_config");
@@ -1822,10 +2433,12 @@ mod tests {
         let mut credit_state = RouterState::default();
         credit_state.using_credit.insert("uid1".to_string(), now);
         credit_state.credit_exhausted.insert("uid2".to_string(), now);
+        credit_state.using_free.insert("uid3".to_string(), now);
         credit_state.save_to(&path);
         let loaded = RouterState::load_from(&path);
         assert_eq!(loaded.using_credit.get("uid1"), Some(&now));
         assert_eq!(loaded.credit_exhausted.get("uid2"), Some(&now));
+        assert_eq!(loaded.using_free.get("uid3"), Some(&now));
 
         // History is capped at 200 entries when saved.
         let mut big = RouterState::default();
@@ -1948,5 +2561,421 @@ mod tests {
         assert!(fetch_session("deleted", "uid1", Edition::Intl, Some(&custom)).is_none());
         assert!(fetch_session("", "uid1", Edition::Intl, Some(&custom)).is_none());
         assert!(fetch_session("nope", "uid1", Edition::Intl, Some(&custom)).is_none());
+    }
+
+    fn test_snapshot(uid: &str, capped: bool, credit_exhausted: bool) -> AccountSnapshot {
+        let mut models = BTreeMap::new();
+        models.insert(
+            "deepseek-v4.1-flash".to_string(),
+            ModelQuota {
+                name: "DeepSeek-V4.1-Flash".to_string(),
+                is_capped: capped,
+                status: if capped { "exhausted" } else { "available" }.to_string(),
+                status_str: String::new(),
+                remaining: None,
+                reset_at: None,
+                reset_friendly: None,
+                reset_dt_str: None,
+                cap_present: capped,
+                cap_mtime_ms: None,
+                evidence: String::new(),
+                evidence_ts_ms: None,
+            },
+        );
+        AccountSnapshot {
+            uid: uid.to_string(),
+            email: format!("{uid}@example.com"),
+            mtime: 1.0,
+            is_current: uid == "cur",
+            quota: AccountQuota {
+                uid: uid.to_string(),
+                is_capped: capped,
+                status: String::new(),
+                status_str: String::new(),
+                reset_friendly: None,
+                reset_dt_str: None,
+                models,
+                credit_exhausted,
+                credit_evidence_ts_ms: None,
+            },
+        }
+    }
+
+    fn test_credit(uid: &str, balance: &str, ok: bool) -> AccountCredit {
+        AccountCredit {
+            uid: uid.to_string(),
+            email: format!("{uid}@example.com"),
+            balance: balance.to_string(),
+            balance_ok: ok,
+            balance_error: if ok { String::new() } else { "lookup failed".to_string() },
+            is_paid: None,
+            subscription: String::new(),
+            checked_in_today: None,
+            checkin_active: None,
+            checkin_state: String::new(),
+            checkin_message: String::new(),
+            checkin_credit: String::new(),
+            streak_days: None,
+            daily_credit: None,
+        }
+    }
+
+    fn test_router(
+        mode: &str,
+        accounts: Vec<AccountSnapshot>,
+        credits: Vec<AccountCredit>,
+    ) -> (AccountRouter, Arc<AtomicUsize>) {
+        test_router_in(mode, accounts, credits, "", false)
+    }
+
+    fn test_router_in(
+        mode: &str,
+        accounts: Vec<AccountSnapshot>,
+        credits: Vec<AccountCredit>,
+        custom_dir: &str,
+        resume_session: bool,
+    ) -> (AccountRouter, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let mut cfg = RouterConfig::default();
+        cfg.mode = mode.to_string();
+        cfg.resume_session = resume_session;
+        cfg.cooldown_sec = 0;
+        cfg.custom_dir = custom_dir.to_string();
+        let mut router =
+            AccountRouter::new(cfg).with_credit_provider(Arc::new(move |_saved| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                credits.clone()
+            }));
+        router.state = RouterState::default();
+        router.persist_state = false;
+        router.test_current = Some(("cur".to_string(), "cur@example.com".to_string()));
+        router.test_accounts = Some(accounts);
+        (router, calls)
+    }
+
+    fn session_fixture_dir(name: &str) -> TempDir {
+        let tmp = TempDir::new(name);
+        let custom = tmp.path().to_string_lossy().into_owned();
+        let ep = paths::resolve_edition_with_custom(Edition::Intl, Some(&custom));
+        std::fs::create_dir_all(ep.root.join("storage")).unwrap();
+        let conn = rusqlite::Connection::open(&ep.db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, user_id TEXT, title TEXT, custom_title TEXT,
+                model TEXT, last_activity_at INTEGER, updated_at INTEGER,
+                created_at INTEGER, deleted_at INTEGER
+            );
+            INSERT INTO sessions VALUES ('cur-session','cur','Credit chat',NULL,'deepseek-v4.1-flash',9000000000000,0,0,NULL);",
+        )
+        .unwrap();
+        tmp
+    }
+
+    #[test]
+    fn credit_mode_zero_balance_triggers_switch() {
+        let accounts = vec![
+            test_snapshot("cur", false, false),
+            test_snapshot("rich", false, false),
+            test_snapshot("broke", false, false),
+        ];
+        let credits = vec![
+            test_credit("cur", "0", true),
+            test_credit("rich", "25.5", true),
+            test_credit("broke", "0", true),
+        ];
+        let (mut router, calls) = test_router(MODE_CREDIT, accounts, credits);
+
+        let decision = router.evaluate();
+        assert_eq!(decision["action"], json!("switch"));
+        assert_eq!(decision["trigger"], json!("credit"));
+        assert_eq!(decision["target_uid"], json!("rich"));
+        assert_eq!(decision["credit_balance_zero"], json!(true));
+        assert_eq!(decision["credit_exhausted"], json!(true));
+        assert_ne!(decision["target_model"], json!("deepseek-v4.1-flash"));
+        assert!(decision["reason"].as_str().unwrap().contains("balance 0"));
+        let skipped = decision["skipped"].as_array().unwrap();
+        assert!(skipped.iter().any(|s| s.as_str().unwrap().contains("broke@example.com")));
+        assert!(router.state.credit_exhausted.contains_key("cur"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn credit_mode_failed_balance_lookup_does_not_trigger() {
+        let accounts = vec![test_snapshot("cur", false, false), test_snapshot("other", false, false)];
+        let credits = vec![test_credit("cur", "", false), test_credit("other", "10", true)];
+        let (mut router, _) = test_router(MODE_CREDIT, accounts, credits);
+
+        let decision = router.evaluate();
+        assert_eq!(decision["action"], json!("stay"));
+        assert_eq!(decision["credit_balance_zero"], json!(false));
+        assert!(decision["reason"]
+            .as_str()
+            .unwrap()
+            .contains("No credit exhaustion reported"));
+    }
+
+    #[test]
+    fn credit_mode_positive_balance_clears_stale_mark() {
+        let accounts = vec![test_snapshot("cur", false, false), test_snapshot("other", false, false)];
+        let credits = vec![test_credit("cur", "14.5", true), test_credit("other", "0", true)];
+        let (mut router, _) = test_router(MODE_CREDIT, accounts, credits);
+        router.state.credit_exhausted.insert("cur".to_string(), 123.0);
+
+        let decision = router.evaluate();
+        assert_eq!(decision["action"], json!("stay"));
+        assert!(!router.state.credit_exhausted.contains_key("cur"));
+    }
+
+    #[test]
+    fn credit_mode_below_minimum_balance_counts_as_exhausted() {
+        let accounts = vec![
+            test_snapshot("cur", false, false),
+            test_snapshot("rich", false, false),
+            test_snapshot("low", false, false),
+        ];
+        let credits = vec![
+            test_credit("cur", "5", true),
+            test_credit("rich", "50", true),
+            test_credit("low", "9", true),
+        ];
+        let (mut router, _) = test_router(MODE_CREDIT, accounts, credits);
+
+        let decision = router.evaluate();
+        assert_eq!(decision["action"], json!("switch"));
+        assert_eq!(decision["trigger"], json!("credit"));
+        assert_eq!(decision["target_uid"], json!("rich"));
+        assert_eq!(decision["credit_exhausted"], json!(true));
+        let reason = decision["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("balance 5") && reason.contains("minimum 10"),
+            "{reason}"
+        );
+        let skipped = decision["skipped"].as_array().unwrap();
+        assert!(skipped
+            .iter()
+            .any(|s| s.as_str().unwrap().contains("fewer than 10 credits")));
+    }
+
+    #[test]
+    fn free_quota_mode_skips_balance_lookup_without_credit_use() {
+        let accounts = vec![test_snapshot("cur", false, false), test_snapshot("other", false, false)];
+        let credits = vec![test_credit("cur", "0", true), test_credit("other", "0", true)];
+        let (mut router, calls) = test_router(MODE_FREE_QUOTA, accounts, credits);
+
+        let decision = router.evaluate();
+        assert_eq!(decision["action"], json!("stay"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(decision["reason"]
+            .as_str()
+            .unwrap()
+            .contains("No quota error reported"));
+    }
+
+    #[test]
+    fn free_quota_using_credit_zero_balance_switches() {
+        let accounts = vec![
+            test_snapshot("cur", true, false),
+            test_snapshot("other", false, false),
+        ];
+        let credits = vec![test_credit("cur", "0", true), test_credit("other", "8", true)];
+        let (mut router, _) = test_router(MODE_FREE_QUOTA, accounts, credits);
+        router.state.using_credit.insert("cur".to_string(), now_secs());
+
+        let decision = router.evaluate();
+        assert_eq!(decision["action"], json!("switch"));
+        assert_eq!(decision["trigger"], json!("credit"));
+        assert_eq!(decision["target_uid"], json!("other"));
+        assert_eq!(decision["target_model"], json!("deepseek-v4.1-flash"));
+        assert!(decision["reason"].as_str().unwrap().contains("balance 0"));
+        assert!(router.state.credit_exhausted.contains_key("cur"));
+    }
+
+    #[test]
+    fn free_quota_opt_in_zero_balance_rotates_instead_of_fallback() {
+        let accounts = vec![
+            test_snapshot("cur", true, false),
+            test_snapshot("other", false, false),
+        ];
+        let credits = vec![test_credit("cur", "0", true), test_credit("other", "8", true)];
+        let (mut router, _) = test_router(MODE_FREE_QUOTA, accounts.clone(), credits.clone());
+        router.config.credit_uids = vec!["cur".to_string()];
+
+        let decision = router.evaluate();
+        assert_eq!(decision["action"], json!("switch"));
+        assert_eq!(decision["trigger"], json!("free_quota"));
+        assert_eq!(decision["target_uid"], json!("other"));
+        assert_eq!(decision["target_model"], json!("deepseek-v4.1-flash"));
+        assert!(decision["reason"]
+            .as_str()
+            .unwrap()
+            .contains("fewer than 10 credits, rotating accounts"));
+
+        // A funded account still tries the paid-model fallback first.
+        let funded = vec![test_credit("cur", "12", true), test_credit("other", "8", true)];
+        let (mut funded_router, _) = test_router(MODE_FREE_QUOTA, accounts, funded);
+        funded_router.config.credit_uids = vec!["cur".to_string()];
+        let decision = funded_router.evaluate();
+        assert_eq!(decision["action"], json!("switch"));
+        assert_eq!(decision["trigger"], json!("free_quota"));
+        assert!(decision["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no conversation was found"));
+    }
+
+    #[test]
+    fn free_mode_all_quota_gone_uses_credits_on_current_account() {
+        let tmp = session_fixture_dir("router_global_fallback");
+        let custom = tmp.path().to_string_lossy().into_owned();
+        let accounts = vec![
+            test_snapshot("cur", true, false),
+            test_snapshot("other", true, false),
+        ];
+        let credits = vec![
+            test_credit("cur", "50", true),
+            test_credit("other", "3", true),
+        ];
+        let (mut router, _) = test_router_in(MODE_FREE_QUOTA, accounts, credits, &custom, true);
+
+        let decision = router.evaluate();
+        assert_eq!(decision["action"], json!("use_credit"));
+        assert_eq!(decision["trigger"], json!("free_quota"));
+        assert_eq!(decision["target_uid"], json!("cur"));
+        assert_eq!(decision["target_model"], json!("deepseek-v4.1-flash-sg"));
+        assert_eq!(decision["credit_target"], json!(true));
+        assert_eq!(decision["session"]["id"], json!("cur-session"));
+        assert!(decision["reason"]
+            .as_str()
+            .unwrap()
+            .contains("every saved account"));
+    }
+
+    #[test]
+    fn free_mode_all_quota_gone_rotates_to_funded_account() {
+        let tmp = session_fixture_dir("router_global_rotate");
+        let custom = tmp.path().to_string_lossy().into_owned();
+        let accounts = vec![
+            test_snapshot("cur", true, false),
+            test_snapshot("rich", true, false),
+            test_snapshot("broke", true, false),
+        ];
+        let credits = vec![
+            test_credit("cur", "4", true),
+            test_credit("rich", "40", true),
+            test_credit("broke", "2", true),
+        ];
+        let (mut router, _) = test_router_in(MODE_FREE_QUOTA, accounts, credits, &custom, true);
+
+        let decision = router.evaluate();
+        assert_eq!(decision["action"], json!("switch"));
+        assert_eq!(decision["trigger"], json!("free_quota"));
+        assert_eq!(decision["target_uid"], json!("rich"));
+        assert_eq!(decision["target_model"], json!("deepseek-v4.1-flash-sg"));
+        assert_eq!(decision["credit_target"], json!(true));
+        let reason = decision["reason"].as_str().unwrap();
+        assert!(reason.contains("fewer than 10 credits"), "{reason}");
+        let skipped = decision["skipped"].as_array().unwrap();
+        assert!(skipped
+            .iter()
+            .any(|s| s.as_str().unwrap().contains("broke@example.com")));
+    }
+
+    #[test]
+    fn free_mode_all_quota_gone_without_credits_reports_none() {
+        let accounts = vec![
+            test_snapshot("cur", true, false),
+            test_snapshot("other", true, false),
+        ];
+        let credits = vec![
+            test_credit("cur", "4", true),
+            test_credit("other", "3", true),
+        ];
+        let (mut router, _) = test_router(MODE_FREE_QUOTA, accounts, credits);
+
+        let decision = router.evaluate();
+        assert_eq!(decision["action"], json!("none"));
+        assert!(decision["reason"]
+            .as_str()
+            .unwrap()
+            .contains("at least 10 credits"));
+    }
+
+    #[test]
+    fn credit_mode_all_balances_low_moves_back_to_free_on_same_account() {
+        let tmp = session_fixture_dir("router_back_to_free");
+        let custom = tmp.path().to_string_lossy().into_owned();
+        let accounts = vec![
+            test_snapshot("cur", false, false),
+            test_snapshot("other", false, false),
+        ];
+        let credits = vec![
+            test_credit("cur", "0", true),
+            test_credit("other", "4", true),
+        ];
+        let (mut router, _) = test_router_in(MODE_CREDIT, accounts, credits, &custom, true);
+
+        let decision = router.evaluate();
+        assert_eq!(decision["action"], json!("use_free"));
+        assert_eq!(decision["trigger"], json!("credit"));
+        assert_eq!(decision["target_uid"], json!("cur"));
+        assert_eq!(decision["target_model"], json!("deepseek-v4.1-flash"));
+        assert_eq!(decision["credit_target"], json!(false));
+        assert_eq!(decision["session"]["id"], json!("cur-session"));
+        let reason = decision["reason"].as_str().unwrap();
+        assert!(reason.contains("No saved account has at least 10 credits"), "{reason}");
+        assert!(reason.contains("moving this conversation back"), "{reason}");
+
+        // Loop prevention: while credits stay exhausted the router stays on
+        // free quota instead of restarting the client again.
+        router.state.using_free.insert("cur".to_string(), now_secs());
+        router.invalidate_credit_cache();
+        let again = router.evaluate();
+        assert_eq!(again["action"], json!("stay"));
+        assert!(again["reason"].as_str().unwrap().contains("already using"));
+    }
+
+    #[test]
+    fn credit_mode_all_balances_low_rotates_to_free_quota_account() {
+        let accounts = vec![
+            test_snapshot("cur", true, false),
+            test_snapshot("other", false, false),
+        ];
+        let credits = vec![
+            test_credit("cur", "0", true),
+            test_credit("other", "3", true),
+        ];
+        let (mut router, _) = test_router(MODE_CREDIT, accounts, credits);
+
+        let decision = router.evaluate();
+        assert_eq!(decision["action"], json!("switch"));
+        assert_eq!(decision["trigger"], json!("credit"));
+        assert_eq!(decision["target_uid"], json!("other"));
+        assert_eq!(decision["target_model"], json!("deepseek-v4.1-flash"));
+        assert_eq!(decision["credit_target"], json!(false));
+        assert!(decision["reason"]
+            .as_str()
+            .unwrap()
+            .contains("free quota on another account"));
+    }
+
+    #[test]
+    fn credit_mode_recovers_after_balance_tops_up() {
+        let accounts = vec![
+            test_snapshot("cur", false, false),
+            test_snapshot("other", false, false),
+        ];
+        let credits = vec![
+            test_credit("cur", "30", true),
+            test_credit("other", "0", true),
+        ];
+        let (mut router, _) = test_router(MODE_CREDIT, accounts, credits);
+        router.state.credit_exhausted.insert("cur".to_string(), 123.0);
+        router.state.using_free.insert("cur".to_string(), 123.0);
+
+        let decision = router.evaluate();
+        assert_eq!(decision["action"], json!("stay"));
+        assert!(!router.state.credit_exhausted.contains_key("cur"));
+        assert!(!router.state.using_free.contains_key("cur"));
     }
 }

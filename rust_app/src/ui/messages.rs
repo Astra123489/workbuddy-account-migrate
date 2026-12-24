@@ -209,7 +209,7 @@ impl QuestApp {
                 } else {
                     self.router_error = None;
                 }
-                if action == "switch" || action == "use_credit" {
+                if action == "switch" || action == "use_credit" || action == "use_free" {
                     let switch_ok = decision
                         .get("switch_ok")
                         .and_then(Value::as_bool)
@@ -225,6 +225,8 @@ impl QuestApp {
                         }
                         if action == "use_credit" {
                             self.award_xp(20, "Switched conversation to credits");
+                        } else if action == "use_free" {
+                            self.award_xp(20, "Moved conversation back to free quota");
                         } else {
                             self.award_xp(30, "Account switched");
                         }
@@ -234,6 +236,8 @@ impl QuestApp {
                             ToastKind::Error,
                             if action == "use_credit" {
                                 "Credit fallback failed"
+                            } else if action == "use_free" {
+                                "Free quota fallback failed"
                             } else {
                                 "Account switch failed"
                             },
