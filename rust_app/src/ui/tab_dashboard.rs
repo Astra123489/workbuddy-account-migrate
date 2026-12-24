@@ -1,5 +1,5 @@
-//! Usage Dashboard tab: approximate credits, savings, activity heatmap, daily
-//! quests derived from real usage, model and recent-day breakdowns.
+//! Usage Dashboard tab: approximate credits, savings, activity heatmap, model
+//! and recent-day breakdowns.
 
 use super::*;
 use chrono::Duration as CDuration;
@@ -258,69 +258,6 @@ fn heatmap_widget(ui: &mut Ui, report: &UsageReport, metric: Metric) -> Option<(
     hovered
 }
 
-fn quest_row(ui: &mut Ui, label: &str, hint: &str, done: bool, progress: f32, accent: Color32) -> bool {
-    let clicked = ui
-        .scope(|ui| {
-            let width = ui.available_width();
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 38.0), Sense::click());
-            if ui.is_rect_visible(rect) {
-                let painter = ui.painter();
-                painter.rect_filled(rect, CornerRadius::same(RADIUS_MD), CARD);
-                painter.rect_stroke(
-                    rect,
-                    CornerRadius::same(RADIUS_MD),
-                    Stroke::new(1.0, NORI_BORDER_SUBTLE),
-                    StrokeKind::Inside,
-                );
-                let tile = Rect::from_center_size(
-                    Pos2::new(rect.left() + 18.0, rect.center().y),
-                    Vec2::splat(22.0),
-                );
-                paint_icon_tile(
-                    painter,
-                    tile,
-                    if done { Icon::Check } else { Icon::Target },
-                    if done { GREEN } else { accent },
-                );
-                painter.text(
-                    Pos2::new(rect.left() + 36.0, rect.center().y - 6.0),
-                    egui::Align2::LEFT_CENTER,
-                    label,
-                    font_bold(12.0),
-                    if done { GREEN_LIGHT } else { TEXT },
-                );
-                painter.text(
-                    Pos2::new(rect.left() + 36.0, rect.center().y + 8.0),
-                    egui::Align2::LEFT_CENTER,
-                    hint,
-                    font_regular(10.6),
-                    MUTED,
-                );
-                let bar_w = 86.0;
-                let bar_rect = Rect::from_min_size(
-                    Pos2::new(rect.right() - bar_w - 12.0, rect.center().y - 3.0),
-                    Vec2::new(bar_w, 6.0),
-                );
-                painter.rect_filled(bar_rect, CornerRadius::same(3), NORI_TRACK);
-                let frac = if done { 1.0 } else { progress.clamp(0.0, 1.0) };
-                let fill_rect = Rect::from_min_size(
-                    bar_rect.min,
-                    Vec2::new((bar_w * frac).max(0.0), 6.0),
-                );
-                if frac > 0.0 {
-                    painter.rect_filled(
-                        fill_rect,
-                        CornerRadius::same(3),
-                        if done { GREEN } else { accent },
-                    );
-                }
-            }
-            resp.clicked()
-        })
-        .inner;
-    clicked
-}
-
 impl QuestApp {
     pub(super) fn dashboard_tab(&mut self, ui: &mut Ui) {
         // Live token-speed readout: cheap tail read of the newest client log,
@@ -439,7 +376,6 @@ impl QuestApp {
         });
         ui.add_space(8.0);
 
-        let today_totals = periods.get("today").cloned().unwrap_or_default();
         let lifetime = periods.get("lifetime").cloned().unwrap_or_default();
 
         // ---------------------------------------------------- live token speed
@@ -494,96 +430,10 @@ impl QuestApp {
         }
         ui.add_space(14.0);
 
-        // -------------------------------------------------------- daily quests
-        let credits_loaded = self.credits_loaded;
-        let checked_in_today = self
-            .credits
-            .iter()
-            .any(|c| c.checked_in_today == Some(true) || matches!(c.checkin_state.as_str(), "claimed" | "claimed_delayed" | "already_checked_in"));
-        let mut go_to_router = false;
-        card(ui, |ui| {
-            card_header(
-                ui,
-                Icon::Target,
-                GOLD,
-                "Daily Quests",
-                "Real goals derived from today's recorded usage. Nothing here is simulated.",
-            );
-            ui.add_space(6.0);
-            let today_credits = total_credits(&today_totals);
-            let quests: [(&str, String, bool, f32, Color32); 4] = [
-                (
-                    "First Spark",
-                    format!("Make at least 1 call today ({} so far)", today_totals.calls),
-                    today_totals.calls >= 1,
-                    (today_totals.calls as f32 / 1.0).min(1.0),
-                    GREEN,
-                ),
-                (
-                    "Warm Engine",
-                    format!("Use 50 credits today ({})", usage::format_credits(today_credits)),
-                    today_credits >= 50.0,
-                    (today_credits / 50.0) as f32,
-                    GREEN_LIGHT,
-                ),
-                (
-                    "Power Surge",
-                    format!("Use 500 credits today ({})", usage::format_credits(today_credits)),
-                    today_credits >= 500.0,
-                    (today_credits / 500.0) as f32,
-                    GOLD,
-                ),
-                (
-                    "Check-in Ritual",
-                    if credits_loaded {
-                        if checked_in_today {
-                            "Daily check-in claimed on the Router tab".to_string()
-                        } else {
-                            "Claim today's check-in on the Router tab".to_string()
-                        }
-                    } else {
-                        "Load credits on the Router tab to check in".to_string()
-                    },
-                    checked_in_today,
-                    if checked_in_today { 1.0 } else { 0.0 },
-                    BLUE,
-                ),
-            ];
-            let completed = quests.iter().filter(|q| q.2).count();
-            ui.horizontal(|ui| {
-                let _ = pill_solid(ui, &format!("{completed} / 4 complete"), if completed == 4 { GOLD } else { GREEN });
-                if completed < 4 {
-                    ui.label(
-                        RichText::new("Click the check-in quest to open the Router tab.")
-                            .font(font_regular(11.5))
-                            .color(MUTED),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new("All daily quests cleared. See you tomorrow!")
-                            .font(font_bold(11.5))
-                            .color(GOLD),
-                    );
-                }
-            });
-            ui.add_space(6.0);
-            for (index, (label, hint, done, progress, accent)) in quests.iter().enumerate() {
-                if quest_row(ui, label, hint, *done, *progress, *accent) && index == 3 {
-                    go_to_router = true;
-                }
-                ui.add_space(5.0);
-            }
-        });
-        if go_to_router && self.tab != Tab::Router {
-            self.tab = Tab::Router;
-            self.on_tab_opened(Tab::Router);
-        }
-        ui.add_space(14.0);
-
         // ------------------------------------------------------- savings callout
         callout_frame(GOLD).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let _ = pill_solid(ui, "SAVINGS ~", GOLD);
+                let _ = pill(ui, "Savings", GOLD);
                 ui.label(
                     RichText::new(format!(
                         "Free model calls saved about {} ({} credits estimated) on top of {} paid credits. Total approximate value: {}.",

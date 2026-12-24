@@ -62,7 +62,7 @@ impl QuestApp {
         }
         self.persist_router_config();
         self.push_log("Router settings saved.");
-        self.award_xp(5, "Settings saved");
+        self.push_toast(ToastKind::Success, "Settings saved", "");
     }
 
     /// Evaluate quotas without switching (safe status refresh).
@@ -134,7 +134,6 @@ impl QuestApp {
         } else {
             "Router monitor started. Watching the free-model quota..."
         });
-        self.add_xp(10);
         self.push_toast(
             ToastKind::Info,
             "Router monitor started",
@@ -142,9 +141,7 @@ impl QuestApp {
                 "Watching the paid model for credit-exhaustion errors."
             } else {
                 "Watching the selected free model for quota errors."
-            },
-            0,
-        );
+            });
         thread::spawn(move || {
             let mut router = AccountRouter::new(cfg);
             let mut last_key = String::new();
@@ -229,9 +226,7 @@ impl QuestApp {
         self.push_toast(
             ToastKind::Info,
             "Router monitor stopped",
-            "Auto-start on next launch is now off.",
-            0,
-        );
+            "Auto-start on next launch is now off.");
     }
 
     pub(super) fn refresh_credits(&mut self, checkin: bool) {
@@ -627,7 +622,7 @@ impl QuestApp {
             format!("Label saved for {}: {label}", short_id(uid))
         };
         self.push_log(summary);
-        self.award_xp(10, "Account label saved");
+        self.push_toast(ToastKind::Success, "Account label saved", "");
         self.refresh_diagnostics();
     }
 

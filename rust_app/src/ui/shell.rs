@@ -75,61 +75,31 @@ impl QuestApp {
     fn top_hud(&mut self, root: &mut Ui) {
         egui::Panel::top("wb_top_hud")
             .resizable(false)
-            .exact_size(68.0)
+            .exact_size(60.0)
             .frame(
                 egui::Frame::new()
                     .fill(NORI_SURFACE)
-                    .inner_margin(Margin::symmetric(16, 10)),
+                    .inner_margin(Margin::symmetric(16, 8)),
             )
             .show(root, |ui| {
                 ui.horizontal(|ui| {
-                    let _ = brand_logo(ui, 32.0);
+                    let _ = brand_logo(ui, 30.0);
                     ui.add_space(2.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(
                             RichText::new("WorkBuddy Quest")
-                                .font(font_bold(17.5))
+                                .font(font_bold(17.0))
                                 .color(NORI_TEXT_STRONG),
                         );
                         ui.label(
-                            RichText::new("Migrate · Route · Conquer")
-                                .font(font_bold(9.8))
-                                .color(NORI_ACCENT_SOFT),
+                            RichText::new("Account migration & routing toolkit")
+                                .font(font_regular(10.5))
+                                .color(MUTED),
                         );
                     });
                     ui.add_space(10.0);
                     ui.separator();
-                    ui.add_space(4.0);
-                    let streak = self.usage_streak();
-                    let _ = pill_icon(
-                        ui,
-                        Icon::Flame,
-                        &format!("{streak} day streak"),
-                        ORANGE,
-                    );
-                    ui.add_space(2.0);
-                    let level = self.current_level();
-                    let in_level = self.xp_in_level();
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.horizontal(|ui| {
-                            let _ = pill(ui, &format!("Level {level}"), GREEN);
-                            ui.label(
-                                RichText::new(format!("{in_level} / 100 XP"))
-                                    .font(font_regular(11.0))
-                                    .color(MUTED),
-                            );
-                        });
-                        progress_bar(
-                            ui,
-                            "hud_xp",
-                            in_level as f32 / 100.0,
-                            GREEN,
-                            166.0,
-                            6.0,
-                        );
-                    });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (status, color) = if !self.process_checked {
                             ("Client unknown", MUTED)
@@ -265,7 +235,7 @@ impl QuestApp {
     }
 
     fn sidebar_quest_path(&mut self, ui: &mut Ui) {
-        section_label(ui, "Quest Path");
+        section_label(ui, "Tools");
         let tabs = Tab::ALL;
         let last_index = tabs.len().saturating_sub(1);
         ui.spacing_mut().item_spacing.y = 3.0;
@@ -280,7 +250,7 @@ impl QuestApp {
     }
 
     fn sidebar_powerups(&mut self, ui: &mut Ui) {
-        section_label(ui, "Power-ups");
+        section_label(ui, "Quick Actions");
         let grid_w = ui.available_width();
         let btn_w = ((grid_w - 8.0) / 2.0).floor().max(72.0);
         egui::Grid::new("sidebar_power_grid")
@@ -584,7 +554,7 @@ impl QuestApp {
                                 if self.logs.is_empty() {
                                     ui.label(
                                         RichText::new(
-                                            "Ready. Pick a tool in the Quest Path to begin.",
+                                            "Ready. Pick a tool from the sidebar to begin.",
                                         )
                                         .font(font_regular(11.5))
                                         .color(MUTED),
@@ -720,9 +690,7 @@ impl eframe::App for QuestApp {
             self.push_toast(
                 ToastKind::Error,
                 "Operation in progress",
-                "Close is blocked until the running migration, rollback or switch finishes.",
-                0,
-            );
+                "Close is blocked until the running migration, rollback or switch finishes.");
         }
 
         let (f5, ctrl_q, esc) = ctx.input(|i| {
@@ -740,9 +708,7 @@ impl eframe::App for QuestApp {
                 self.push_toast(
                     ToastKind::Error,
                     "Cannot exit yet",
-                    "A migration, rollback or login switch is still running.",
-                    0,
-                );
+                    "A migration, rollback or login switch is still running.");
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }

@@ -1,4 +1,4 @@
-//! Handling of background messages: state updates, XP, toasts and logs.
+//! Handling of background messages: state updates, toasts and logs.
 
 use super::*;
 
@@ -8,7 +8,6 @@ impl QuestApp {
             Msg::Log(line) => self.push_log(line),
             Msg::Diagnostics(diag) => {
                 self.set_busy("diag", false);
-                self.add_xp(5);
                 let source_ok = diag
                     .accounts
                     .iter()
@@ -49,7 +48,6 @@ impl QuestApp {
             }
             Msg::Sessions(rows) => {
                 self.set_busy("sessions", false);
-                self.add_xp(5);
                 self.sessions = rows;
                 self.sessions_loaded = true;
                 self.ensure_session_selection();
@@ -73,7 +71,6 @@ impl QuestApp {
             }
             Msg::Backups(rows) => {
                 self.set_busy("backups", false);
-                self.add_xp(5);
                 if let Some(sel) = &self.backup_selected {
                     if !rows.iter().any(|b| &b.tag == sel) {
                         self.backup_selected = None;
@@ -85,7 +82,6 @@ impl QuestApp {
             }
             Msg::Tasks { rows, sessions } => {
                 self.set_busy("tasks", false);
-                self.add_xp(5);
                 self.tasks = rows;
                 self.task_sessions = sessions;
                 self.tasks_loaded = true;
@@ -107,9 +103,8 @@ impl QuestApp {
                 );
                 self.push_log(summary);
                 if report.from_cache {
-                    self.add_xp(5);
                 } else {
-                    self.award_xp(10, "Usage scan complete");
+                    self.push_toast(ToastKind::Success, "Usage scan complete", "");
                 }
                 self.usage = Some(*report);
             }
@@ -148,7 +143,7 @@ impl QuestApp {
                     let summary = results.clone();
                     self.credits = results;
                     self.credits_loaded = true;
-                    self.award_xp(15, "Daily check-in complete");
+                    self.push_toast(ToastKind::Success, "Daily check-in complete", "");
                     self.checkin_summary = Some(summary);
                     self.close_all_other_modals(ModalKind::Checkin);
                     self.checkin_open = true;
@@ -157,9 +152,8 @@ impl QuestApp {
                     self.credits = results;
                     self.credits_loaded = true;
                     if non_empty {
-                        self.award_xp(10, "Credits refreshed");
+                        self.push_toast(ToastKind::Success, "Credits refreshed", "");
                     } else {
-                        self.add_xp(2);
                     }
                 }
             }
@@ -169,7 +163,6 @@ impl QuestApp {
             Msg::RouterDecision(decision) => {
                 self.set_busy("router", false);
                 self.set_busy("checknow", false);
-                self.add_xp(5);
                 self.router_status_loaded = true;
                 self.router_switches_today = RouterState::load().switch_count_today();
                 let action = decision
@@ -201,9 +194,7 @@ impl QuestApp {
                         self.push_toast(
                             ToastKind::Error,
                             "Router check failed",
-                            truncate(&err, 90),
-                            0,
-                        );
+                            truncate(&err, 90));
                     }
                     self.router_error = Some(err);
                 } else {
@@ -224,11 +215,11 @@ impl QuestApp {
                             self.push_log(switch_msg);
                         }
                         if action == "use_credit" {
-                            self.award_xp(20, "Switched conversation to credits");
+                            self.push_toast(ToastKind::Success, "Switched conversation to credits", "");
                         } else if action == "use_free" {
-                            self.award_xp(20, "Moved conversation back to free quota");
+                            self.push_toast(ToastKind::Success, "Moved conversation back to free quota", "");
                         } else {
-                            self.award_xp(30, "Account switched");
+                            self.push_toast(ToastKind::Success, "Account switched", "");
                         }
                         self.refresh_diagnostics();
                     } else {
@@ -241,9 +232,7 @@ impl QuestApp {
                             } else {
                                 "Account switch failed"
                             },
-                            truncate(&switch_msg, 90),
-                            0,
-                        );
+                            truncate(&switch_msg, 90));
                     }
                 }
                 self.router_decision = Some(decision);
@@ -260,9 +249,7 @@ impl QuestApp {
                     self.push_toast(
                         ToastKind::Error,
                         "Router error",
-                        truncate(&err, 90),
-                        0,
-                    );
+                        truncate(&err, 90));
                 }
                 self.router_error = Some(err);
             }
@@ -281,7 +268,7 @@ impl QuestApp {
             Msg::TaskCommands(cmds) => {
                 self.set_busy("commands", false);
                 self.push_log(format!("Generated {} TaskCreate command(s).", cmds.len()));
-                self.award_xp(10, "TaskCreate commands generated");
+                self.push_toast(ToastKind::Success, "TaskCreate commands generated", "");
                 self.task_commands = cmds;
             }
             Msg::TaskDone { key, ok, summary } => {
@@ -290,12 +277,12 @@ impl QuestApp {
                     self.push_log(summary.clone());
                 }
                 let failed = |app: &mut QuestApp, detail: &str| {
-                    app.push_toast(ToastKind::Error, "Operation failed", truncate(detail, 92), 0);
+                    app.push_toast(ToastKind::Error, "Operation failed", truncate(detail, 92));
                 };
                 match key.as_str() {
                     "merge" => {
                         if ok {
-                            self.award_xp(60, "Account merge complete");
+                            self.push_toast(ToastKind::Success, "Account merge complete", "");
                             self.sessions_loaded = false;
                             self.backups_loaded = false;
                             self.tasks_loaded = false;
@@ -311,7 +298,7 @@ impl QuestApp {
                     }
                     "repair" => {
                         if ok {
-                            self.award_xp(20, "Groups repaired");
+                            self.push_toast(ToastKind::Success, "Groups repaired", "");
                         } else {
                             failed(self, &summary);
                         }
@@ -324,7 +311,7 @@ impl QuestApp {
                     }
                     "switch" => {
                         if ok {
-                            self.award_xp(30, "Login switched");
+                            self.push_toast(ToastKind::Success, "Login switched", "");
                             self.sessions_loaded = false;
                             self.backups_loaded = false;
                             self.tasks_loaded = false;
@@ -336,7 +323,6 @@ impl QuestApp {
                     }
                     "label" => {
                         if ok {
-                            self.add_xp(10);
                         } else {
                             failed(self, &summary);
                         }
@@ -346,9 +332,9 @@ impl QuestApp {
                         let dry = key == "session_dry";
                         if ok {
                             if dry {
-                                self.award_xp(5, "Pre-check complete");
+                                self.push_toast(ToastKind::Success, "Pre-check complete", "");
                             } else {
-                                self.award_xp(35, "Session migrated");
+                                self.push_toast(ToastKind::Success, "Session migrated", "");
                                 self.backups_loaded = false;
                                 self.tasks_loaded = false;
                             }
@@ -365,7 +351,7 @@ impl QuestApp {
                     }
                     "restore" => {
                         if ok {
-                            self.award_xp(30, "Tasks restored");
+                            self.push_toast(ToastKind::Success, "Tasks restored", "");
                             self.tasks_loaded = false;
                         } else {
                             failed(self, &summary);
@@ -374,14 +360,14 @@ impl QuestApp {
                     }
                     "commands" => {
                         if ok {
-                            self.award_xp(10, "Task commands generated");
+                            self.push_toast(ToastKind::Success, "Task commands generated", "");
                         } else {
                             failed(self, &summary);
                         }
                     }
                     "rollback" => {
                         if ok {
-                            self.award_xp(40, "Rollback complete");
+                            self.push_toast(ToastKind::Success, "Rollback complete", "");
                             self.sessions_loaded = false;
                             self.tasks_loaded = false;
                             self.backups_loaded = false;
@@ -398,7 +384,6 @@ impl QuestApp {
                     }
                     _ => {
                         if ok {
-                            self.add_xp(5);
                         } else {
                             failed(self, &summary);
                         }
@@ -426,14 +411,12 @@ impl QuestApp {
                     _ => ("WorkBuddy closed", "Running client processes were closed."),
                 };
                 if ok {
-                    self.push_toast(ToastKind::Success, title, detail, 0);
+                    self.push_toast(ToastKind::Success, title, detail);
                 } else {
                     self.push_toast(
                         ToastKind::Error,
                         format!("Could not {} WorkBuddy", action),
-                        truncate(&summary, 90),
-                        0,
-                    );
+                        truncate(&summary, 90));
                 }
                 // Give a freshly started process a moment before the next poll.
                 self.poll_processes();
@@ -457,12 +440,10 @@ impl QuestApp {
                         self.push_toast(
                             ToastKind::Info,
                             "Up to date",
-                            &format!("You are already running v{latest}."),
-                            0,
-                        );
+                            &format!("You are already running v{latest}."));
                     }
                 }
-                UpdateEvent::Available { info, manual } => {
+                UpdateEvent::Available { info, manual: _ } => {
                     self.update_busy = false;
                     self.update_status = format!(
                         "Update {} available (current v{})",
@@ -486,9 +467,7 @@ impl QuestApp {
                     self.push_toast(
                         ToastKind::Info,
                         &format!("Update v{latest} available"),
-                        toast_body,
-                        if manual { 0 } else { 7000 },
-                    );
+                        toast_body);
                 }
                 UpdateEvent::Downloading { version } => {
                     self.update_busy = true;
@@ -507,9 +486,7 @@ impl QuestApp {
                     self.push_toast(
                         ToastKind::Info,
                         &format!("Installing v{version}"),
-                        "The app will reopen automatically after installation.",
-                        0,
-                    );
+                        "The app will reopen automatically after installation.");
                 }
                 UpdateEvent::Failed { message, manual } => {
                     self.update_busy = false;
@@ -519,9 +496,7 @@ impl QuestApp {
                         self.push_toast(
                             ToastKind::Error,
                             "Update failed",
-                            &truncate(&message, 140),
-                            0,
-                        );
+                            &truncate(&message, 140));
                     }
                 }
             },
@@ -539,9 +514,7 @@ impl QuestApp {
                     self.push_toast(
                         ToastKind::Info,
                         "Custom directory selected",
-                        "Accounts and backups now load from that folder.",
-                        0,
-                    );
+                        "Accounts and backups now load from that folder.");
                 } else {
                     self.push_log("Folder picker closed without choosing a directory.");
                 }

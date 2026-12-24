@@ -1199,8 +1199,6 @@ pub fn empty_state(ui: &mut Ui, icon: Icon, accent: Color32, title: &str, body: 
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
-    Xp,
-    LevelUp,
     Success,
     Error,
     Info,
@@ -1211,7 +1209,6 @@ pub struct Toast {
     pub id: u64,
     pub title: String,
     pub detail: String,
-    pub xp: u64,
     pub kind: ToastKind,
     pub created: Instant,
 }
@@ -1237,8 +1234,6 @@ pub fn draw_toast(ui: &mut Ui, toast: &Toast) -> bool {
     }
     let draw_rect = Rect::from_min_size(Pos2::new(rect.left() + slide, rect.top()), Vec2::new(w, h));
     let (accent, icon) = match toast.kind {
-        ToastKind::Xp => (GREEN_LIGHT, Icon::Bolt),
-        ToastKind::LevelUp => (GOLD, Icon::Trophy),
         ToastKind::Success => (GREEN_LIGHT, Icon::Check),
         ToastKind::Error => (NORI_DANGER_TEXT, Icon::Warning),
         ToastKind::Info => (NORI_INFO, Icon::Info),
@@ -1286,22 +1281,13 @@ pub fn draw_toast(ui: &mut Ui, toast: &Toast) -> bool {
                 toast.detail.clone(),
                 font_regular(12.0),
                 fade(NORI_TEXT_MUTED),
-                w - 116.0,
+                w - 60.0,
             )
         });
         painter.galley(
             Pos2::new(draw_rect.left() + 42.0, draw_rect.top() + 30.0),
             galley,
             fade(NORI_TEXT_MUTED),
-        );
-    }
-    if toast.xp > 0 {
-        painter.text(
-            Pos2::new(draw_rect.right() - 14.0, draw_rect.center().y),
-            Align2::RIGHT_CENTER,
-            format!("+{} XP", toast.xp),
-            font_bold(12.5),
-            fade(GREEN_LIGHT),
         );
     }
     false

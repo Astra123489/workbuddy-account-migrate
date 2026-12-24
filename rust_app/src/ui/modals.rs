@@ -923,7 +923,7 @@ fn guide_modal(app: &mut QuestApp, ctx: &egui::Context) {
                 guide_section(
                     ui,
                     "A migration or rollback failed — what now?",
-                    "Open Quest Log to read the exact error, make sure WorkBuddy is closed, and retry. Every account merge, session migration and router handoff writes a safety backup first, so you can restore the previous state from Backups & Rollback. For session migrations, Precise rollback reverts only the files touched by that migration while Full rollback restores the whole database snapshot.",
+                    "Open the Activity Log to read the exact error, make sure WorkBuddy is closed, and retry. Every account merge, session migration and router switch writes a safety backup first, so you can restore the previous state from Backups & Rollback. For session migrations, Precise rollback reverts only the files touched by that migration while Full rollback restores the whole database snapshot.",
                 );
                 guide_section(
                     ui,
@@ -994,7 +994,7 @@ fn about_modal(app: &mut QuestApp, ctx: &egui::Context) {
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Black & green Night Quest edition — no mascot, no accounts in the cloud, no secrets in the log.")
+                RichText::new("Matte dark Nori UI theme — no accounts in the cloud, no secrets in the log.")
                     .font(font_bold(12.0))
                     .color(TEXT_SOFT),
             );
@@ -1010,7 +1010,7 @@ fn about_modal(app: &mut QuestApp, ctx: &egui::Context) {
                     (
                         Icon::Dashboard,
                         GREEN,
-                        "Usage Dashboard & Daily Quests",
+                        "Usage Dashboard",
                         "Approximate credits, tokens, savings and a 53-week activity heatmap from local transcripts. Paid credits come from recorded values; free calls are estimated with fitted DeepSeek-V4.1-Flash rates at 117 credits = $1.",
                     ),
                     (
@@ -1241,9 +1241,7 @@ fn about_modal(app: &mut QuestApp, ctx: &egui::Context) {
             app.push_toast(
                 ToastKind::Info,
                 "Release link copied",
-                "Paste it into your browser to open the release page.",
-                0,
-            );
+                "Paste it into your browser to open the release page.");
         }
     }
     if copy_repo {
@@ -1252,9 +1250,7 @@ fn about_modal(app: &mut QuestApp, ctx: &egui::Context) {
         app.push_toast(
             ToastKind::Info,
             "Repository link copied",
-            "Paste it into your browser to open the project page.",
-            0,
-        );
+            "Paste it into your browser to open the project page.");
     }
     if close {
         app.about_open = false;

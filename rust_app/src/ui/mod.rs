@@ -1,4 +1,4 @@
-//! WorkBuddy Quest — native, gamified desktop UI for the WorkBuddy toolkit.
+//! WorkBuddy Quest — native desktop UI for the WorkBuddy toolkit.
 //!
 //! The visual language lives in [`theme`] and [`widgets`].  State, background
 //! jobs, the shell and the six tool tabs are split across small child modules.
@@ -17,7 +17,7 @@ mod tab_router;
 mod tab_session;
 mod tab_tasks;
 
-use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate};
 use eframe::egui;
 use egui::{Color32, RichText, Ui};
 use serde_json::Value;
@@ -281,7 +281,6 @@ pub struct QuestApp {
     rx: Receiver<Msg>,
     logs: Vec<String>,
     busy: HashSet<String>,
-    xp: u64,
     toasts: Vec<Toast>,
     next_toast_id: u64,
     log_expanded: bool,
@@ -401,7 +400,6 @@ impl QuestApp {
             rx,
             logs: Vec::new(),
             busy: HashSet::new(),
-            xp: 0,
             toasts: Vec::new(),
             next_toast_id: 1,
             log_expanded: false,
@@ -484,7 +482,7 @@ impl QuestApp {
             update_busy: false,
             last_update_check: Instant::now(),
         };
-        app.push_log("WorkBuddy Quest started. Night Quest mode engaged.");
+        app.push_log("WorkBuddy Quest started.");
         app.poll_processes();
         app.last_process_check = Instant::now();
         app.refresh_diagnostics();
@@ -587,26 +585,16 @@ impl QuestApp {
         }
     }
 
-    fn current_level(&self) -> u64 {
-        1 + self.xp / 100
-    }
-
-    fn xp_in_level(&self) -> u64 {
-        self.xp % 100
-    }
-
     fn push_toast(
         &mut self,
         kind: ToastKind,
         title: impl Into<String>,
         detail: impl Into<String>,
-        xp: u64,
     ) {
         let toast = Toast {
             id: self.next_toast_id,
             title: title.into(),
             detail: detail.into(),
-            xp,
             kind,
             created: Instant::now(),
         };
@@ -615,47 +603,6 @@ impl QuestApp {
             self.toasts.remove(0);
         }
         self.toasts.push(toast);
-    }
-
-    /// Passive experience used by background data loads.
-    fn add_xp(&mut self, amount: u64) {
-        if amount == 0 {
-            return;
-        }
-        let before = self.current_level();
-        self.xp = self.xp.saturating_add(amount);
-        let after = self.current_level();
-        if after > before {
-            self.push_toast(
-                ToastKind::LevelUp,
-                format!("Level {after} unlocked!"),
-                "Your quest rank increased.",
-                0,
-            );
-        }
-    }
-
-    /// Experience for a completed player action, with an XP toast.
-    fn award_xp(&mut self, amount: u64, title: &str) {
-        let before = self.current_level();
-        self.xp = self.xp.saturating_add(amount);
-        let after = self.current_level();
-        if amount > 0 {
-            self.push_toast(
-                ToastKind::Xp,
-                title,
-                "Quest XP earned",
-                amount,
-            );
-        }
-        if after > before {
-            self.push_toast(
-                ToastKind::LevelUp,
-                format!("Level {after} unlocked!"),
-                "Your quest rank increased.",
-                0,
-            );
-        }
     }
 
     fn is_busy(&self, key: &str) -> bool {
@@ -778,31 +725,6 @@ impl QuestApp {
             }
         }
         self.process_names = names;
-    }
-
-    fn usage_streak(&self) -> i64 {
-        let Some(report) = &self.usage else {
-            return 0;
-        };
-        let today = usage::local_today();
-        let has_use = |day: NaiveDate| {
-            report
-                .days
-                .get(&day.format("%Y-%m-%d").to_string())
-                .map(|t| t.calls > 0)
-                .unwrap_or(false)
-        };
-        let mut day = if has_use(today) {
-            today
-        } else {
-            today - ChronoDuration::days(1)
-        };
-        let mut streak = 0i64;
-        while streak < 3650 && has_use(day) {
-            streak += 1;
-            day -= ChronoDuration::days(1);
-        }
-        streak
     }
 
     fn open_quick_switch(&mut self) {
@@ -941,9 +863,7 @@ impl QuestApp {
         self.push_toast(
             ToastKind::Info,
             "Refreshing all data",
-            "Accounts, quotas, sessions, backups and transcripts.",
-            0,
-        );
+            "Accounts, quotas, sessions, backups and transcripts.");
         self.last_process_check = Instant::now();
         self.poll_processes();
         self.refresh_diagnostics();

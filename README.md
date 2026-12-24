@@ -961,11 +961,12 @@ logs or the database.
 ### Native Rust desktop app (WorkBuddy Quest)
 
 A native Rust port of the desktop tool lives in `rust_app/` as the
-`workbuddy-quest` binary. It is a single black/green gamified eframe window
-(Duolingo-inspired, with a geometric diamond logo and no mascot) that covers
-the same feature set as the Python GUI while sharing the same local data
-(`saved_accounts/`, labels, router config/state/logs) and WorkBuddy data
-directories. The Python CLI, GUI and tests remain intact.
+`workbuddy-quest` binary. It is a single matte-dark **Nori UI** eframe window
+(leaf green `#6da34d`, Nunito 500–700, hairline borders, squircle radii, no
+mascot, no gamification) that covers the same feature set as the Python GUI
+while sharing the same local data (`saved_accounts/`, labels, router
+config/state/logs) and WorkBuddy data directories. The Python CLI, GUI and
+tests remain intact.
 
 ```bash
 cd rust_app
@@ -1123,6 +1124,18 @@ Notes:
   License 1.1. The license text ships in `rust_app/assets/fonts/OFL.txt`.
 
 ### Changelog
+
+#### WorkBuddy Quest 1.1.1 (2026-12-24)
+
+- **Removed gamification UI**: no more XP, levels, streaks, Daily Quests card,
+  quest rows, "Quest Path" or "Power-ups" wording. The top HUD is a compact
+  header with the brand and client status pills only; the sidebar sections are
+  **Tools** and **Quick Actions**; action completions show normal success
+  toasts instead of XP popups. Dashboard still shows usage, savings, live token
+  speed, heatmap and breakdowns.
+- Added `candidate.html` in the repo root: 24 selectable Nori UI design
+  candidates for the upcoming merged Accounts + Credits table (choose one before
+  the table merge is implemented).
 
 #### WorkBuddy Quest 1.1.0 (2026-12-24)
 
