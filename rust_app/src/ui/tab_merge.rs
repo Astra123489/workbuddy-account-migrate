@@ -665,7 +665,7 @@ impl QuestApp {
                     ui.add(
                         egui::Label::new(
                             RichText::new(format!(
-                                "Re-adopt groups and sessions that point to another owner into the target account {}. A safety backup is written first.",
+                                "Re-adopt groups and sessions that point to another owner into the target account {}, and merge same-name groups into a single group keeping all their sessions. A safety backup is written first.",
                                 truncate(&account_label(&self.merge_target), 48)
                             ))
                             .font(font_regular(12.2))
@@ -709,7 +709,7 @@ impl QuestApp {
                     let repair_label = if self.is_busy("repair") {
                         "Repairing..."
                     } else {
-                        "Repair Groups"
+                        "Repair & Merge Groups"
                     };
                     if btn_icon(
                         ui,
@@ -732,7 +732,7 @@ impl QuestApp {
                 if !accounts_for_combo.is_empty() {
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Repair Groups fixes group ownership after a merge. Select a target account first.")
+                        RichText::new("Repair & Merge Groups fixes group ownership after a merge and merges same-name groups into one. Select a target account first.")
                             .font(font_regular(11.5))
                             .color(MUTED),
                     );

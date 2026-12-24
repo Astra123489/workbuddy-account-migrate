@@ -178,10 +178,11 @@ class AccountTab(QWidget):
         self.btn_migrate.setMinimumHeight(32)
         self.btn_migrate.clicked.connect(self._on_start_migration)
 
-        self.btn_repair_groups = QPushButton("🧩 Repair Groups")
+        self.btn_repair_groups = QPushButton("🧩 Repair & Merge Groups")
         self.btn_repair_groups.setToolTip(
             "Re-attach Groups whose sessions were already merged but the Group itself "
-            "is still owned by the old account (fixes 'No tasks yet' / missing Groups)"
+            "is still owned by the old account, and merge same-name Groups into a "
+            "single Group keeping all their sessions"
         )
         self.btn_repair_groups.setMinimumHeight(32)
         self.btn_repair_groups.clicked.connect(self._on_repair_groups)
@@ -818,7 +819,8 @@ class AccountTab(QWidget):
             reply = QMessageBox.question(
                 self,
                 "Group Repair Complete",
-                "Groups left behind by previous migrations were re-attached to the target account.\n\n"
+                "Groups left behind by previous migrations were re-attached to the target account, "
+                "and same-name Groups were merged into single Groups with all their sessions.\n\n"
                 "⚠️ Restart WorkBuddy so the Groups and their tasks appear in the sidebar.\n\n"
                 "Would you like to restart WorkBuddy now?",
                 QMessageBox.Yes | QMessageBox.No,

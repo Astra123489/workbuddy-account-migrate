@@ -273,6 +273,368 @@ pub fn migrate_sessions(
     Ok(migrated)
 }
 
+#[derive(Debug, Clone)]
+struct SpaceRow {
+    id: String,
+    user_id: String,
+    name: String,
+    source_kind: String,
+    pinned: i64,
+    sort_order: Option<i64>,
+    primary_folder_path: String,
+    create_folder_path: String,
+    device_id: String,
+    status: String,
+    transport: String,
+    conversation_origin: String,
+    deleted_at: i64,
+    created_at: i64,
+    updated_at: i64,
+    last_activity_at: i64,
+}
+
+fn has_column(cols: &[String], name: &str) -> bool {
+    cols.iter().any(|c| c == name)
+}
+
+fn normalize_space_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn space_is_active(space: &SpaceRow) -> bool {
+    space.deleted_at < 0 && space.status != "deleted"
+}
+
+fn load_spaces(conn: &Connection) -> Vec<SpaceRow> {
+    let cols = db::table_columns(conn, "spaces");
+    if cols.is_empty() {
+        return Vec::new();
+    }
+    let text_expr = |name: &str, fallback: &str| -> String {
+        if has_column(&cols, name) {
+            format!("COALESCE({name}, {fallback})")
+        } else {
+            fallback.to_string()
+        }
+    };
+    let sort_expr = if has_column(&cols, "sort_order") {
+        "sort_order".to_string()
+    } else {
+        "NULL".to_string()
+    };
+    let sql = format!(
+        "SELECT COALESCE(id, ''), COALESCE(user_id, ''), COALESCE(name, ''), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM spaces",
+        text_expr("source_kind", "''"),
+        text_expr("pinned", "0"),
+        sort_expr,
+        text_expr("primary_folder_path", "''"),
+        text_expr("create_folder_path", "''"),
+        text_expr("device_id", "''"),
+        text_expr("status", "'active'"),
+        text_expr("transport", "''"),
+        text_expr("conversation_origin", "''"),
+        text_expr("deleted_at", "-1"),
+        text_expr("created_at", "0"),
+        text_expr("updated_at", "0"),
+        text_expr("last_activity_at", "0"),
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok(SpaceRow {
+            id: row.get(0)?,
+            user_id: row.get(1)?,
+            name: row.get(2)?,
+            source_kind: row.get(3)?,
+            pinned: row.get(4)?,
+            sort_order: row.get(5)?,
+            primary_folder_path: row.get(6)?,
+            create_folder_path: row.get(7)?,
+            device_id: row.get(8)?,
+            status: row.get(9)?,
+            transport: row.get(10)?,
+            conversation_origin: row.get(11)?,
+            deleted_at: row.get(12)?,
+            created_at: row.get(13)?,
+            updated_at: row.get(14)?,
+            last_activity_at: row.get(15)?,
+        })
+    }) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
+}
+
+fn session_counts_by_space(conn: &Connection) -> HashMap<String, i64> {
+    let mut counts = HashMap::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT space_id, COUNT(*) FROM sessions WHERE space_id IS NOT NULL GROUP BY space_id",
+    ) else {
+        return counts;
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+            row.get::<_, i64>(1)?,
+        ))
+    }) else {
+        return counts;
+    };
+    for (space_id, count) in rows.flatten() {
+        counts.insert(space_id, count);
+    }
+    counts
+}
+
+/// Rank same-name Groups: user-created beats auto-seeded, the target
+/// account's own Group beats the source's, then the most conversations, the
+/// most recent activity and finally the id as a deterministic tie-breaker.
+fn space_rank(
+    space: &SpaceRow,
+    target_uid: &str,
+    session_counts: &HashMap<String, i64>,
+) -> (i64, i64, i64, i64, String) {
+    let is_user = if space.source_kind == "seed" { 0 } else { 1 };
+    let is_target = if space.user_id == target_uid { 1 } else { 0 };
+    let ts = space.last_activity_at.max(space.updated_at);
+    (
+        is_user,
+        is_target,
+        *session_counts.get(&space.id).unwrap_or(&0),
+        ts,
+        space.id.clone(),
+    )
+}
+
+struct SpaceMergeStats {
+    survivor: SpaceRow,
+    removed: usize,
+    sessions_moved: usize,
+    automations_moved: usize,
+    folders_moved: usize,
+}
+
+fn merge_text_column(
+    conn: &Connection,
+    cols: &[String],
+    sid: &str,
+    col: &str,
+    dst: &mut String,
+    src: &str,
+) -> Result<(), String> {
+    if has_column(cols, col) && dst.is_empty() && !src.is_empty() {
+        conn.execute(
+            &format!("UPDATE spaces SET {col} = ?1 WHERE id = ?2"),
+            rusqlite::params![src, sid],
+        )
+        .map_err(|e| format!("Group merge failed: {e}"))?;
+        *dst = src.to_string();
+    }
+    Ok(())
+}
+
+fn merge_space_group(
+    conn: &Connection,
+    cols: &[String],
+    target_uid: &str,
+    members: &[SpaceRow],
+    session_counts: &HashMap<String, i64>,
+) -> Result<SpaceMergeStats, String> {
+    let survivor_ref = members
+        .iter()
+        .max_by_key(|s| space_rank(s, target_uid, session_counts))
+        .ok_or_else(|| "No Group to merge".to_string())?;
+    let mut survivor = survivor_ref.clone();
+    let sid = survivor.id.clone();
+    let mut stats = SpaceMergeStats {
+        survivor: survivor.clone(),
+        removed: 0,
+        sessions_moved: 0,
+        automations_moved: 0,
+        folders_moved: 0,
+    };
+    if members.len() <= 1 {
+        return Ok(stats);
+    }
+
+    let session_cols = db::table_columns(conn, "sessions");
+    let has_session_space = has_column(&session_cols, "space_id");
+    let automation_cols = db::table_columns(conn, "automations");
+    let move_automations = has_column(&automation_cols, "space_id");
+    let folder_cols = db::table_columns(conn, "space_folders");
+    let has_folders = has_column(&folder_cols, "space_id") && has_column(&folder_cols, "path");
+    let folder_has_sort = has_column(&folder_cols, "sort_order");
+
+    for dup in members {
+        if dup.id == sid {
+            continue;
+        }
+        let did = &dup.id;
+        if has_session_space {
+            let n = conn
+                .execute(
+                    "UPDATE sessions SET space_id = ?1 WHERE space_id = ?2",
+                    rusqlite::params![&sid, did],
+                )
+                .map_err(|e| format!("Group merge failed: {e}"))?;
+            stats.sessions_moved += n;
+        }
+        if move_automations {
+            let n = conn
+                .execute(
+                    "UPDATE automations SET space_id = ?1 WHERE space_id = ?2",
+                    rusqlite::params![&sid, did],
+                )
+                .map_err(|e| format!("Group merge failed: {e}"))?;
+            stats.automations_moved += n;
+        }
+        if has_folders {
+            let insert_sql = if folder_has_sort {
+                "INSERT OR IGNORE INTO space_folders (space_id, path, sort_order) \
+                 SELECT ?1, path, sort_order FROM space_folders WHERE space_id = ?2"
+            } else {
+                "INSERT OR IGNORE INTO space_folders (space_id, path) \
+                 SELECT ?1, path FROM space_folders WHERE space_id = ?2"
+            };
+            conn.execute(insert_sql, rusqlite::params![&sid, did])
+                .map_err(|e| format!("Group merge failed: {e}"))?;
+            let n = conn
+                .execute(
+                    "DELETE FROM space_folders WHERE space_id = ?1",
+                    rusqlite::params![did],
+                )
+                .map_err(|e| format!("Group merge failed: {e}"))?;
+            stats.folders_moved += n;
+        }
+
+        if has_column(cols, "pinned") {
+            let pinned = survivor.pinned.max(dup.pinned);
+            if pinned != survivor.pinned {
+                conn.execute(
+                    "UPDATE spaces SET pinned = ?1 WHERE id = ?2",
+                    rusqlite::params![pinned, &sid],
+                )
+                .map_err(|e| format!("Group merge failed: {e}"))?;
+                survivor.pinned = pinned;
+            }
+        }
+        merge_text_column(
+            conn, cols, &sid, "primary_folder_path",
+            &mut survivor.primary_folder_path, &dup.primary_folder_path,
+        )?;
+        merge_text_column(
+            conn, cols, &sid, "create_folder_path",
+            &mut survivor.create_folder_path, &dup.create_folder_path,
+        )?;
+        merge_text_column(
+            conn, cols, &sid, "device_id",
+            &mut survivor.device_id, &dup.device_id,
+        )?;
+        merge_text_column(
+            conn, cols, &sid, "transport",
+            &mut survivor.transport, &dup.transport,
+        )?;
+        merge_text_column(
+            conn, cols, &sid, "conversation_origin",
+            &mut survivor.conversation_origin, &dup.conversation_origin,
+        )?;
+        if has_column(cols, "source_kind")
+            && dup.source_kind == "user"
+            && survivor.source_kind == "seed"
+        {
+            conn.execute(
+                "UPDATE spaces SET source_kind = 'user' WHERE id = ?1",
+                rusqlite::params![&sid],
+            )
+            .map_err(|e| format!("Group merge failed: {e}"))?;
+            survivor.source_kind = "user".to_string();
+        }
+        if has_column(cols, "sort_order")
+            && survivor.sort_order.is_none()
+            && dup.sort_order.is_some()
+        {
+            conn.execute(
+                "UPDATE spaces SET sort_order = ?1 WHERE id = ?2",
+                rusqlite::params![dup.sort_order, &sid],
+            )
+            .map_err(|e| format!("Group merge failed: {e}"))?;
+            survivor.sort_order = dup.sort_order;
+        }
+        if has_column(cols, "created_at") {
+            let created = match (survivor.created_at, dup.created_at) {
+                (0, b) => b,
+                (a, 0) => a,
+                (a, b) => a.min(b),
+            };
+            if created != survivor.created_at {
+                conn.execute(
+                    "UPDATE spaces SET created_at = ?1 WHERE id = ?2",
+                    rusqlite::params![created, &sid],
+                )
+                .map_err(|e| format!("Group merge failed: {e}"))?;
+                survivor.created_at = created;
+            }
+        }
+        if has_column(cols, "updated_at") && dup.updated_at > survivor.updated_at {
+            conn.execute(
+                "UPDATE spaces SET updated_at = ?1 WHERE id = ?2",
+                rusqlite::params![dup.updated_at, &sid],
+            )
+            .map_err(|e| format!("Group merge failed: {e}"))?;
+            survivor.updated_at = dup.updated_at;
+        }
+        if has_column(cols, "last_activity_at")
+            && dup.last_activity_at > survivor.last_activity_at
+        {
+            conn.execute(
+                "UPDATE spaces SET last_activity_at = ?1 WHERE id = ?2",
+                rusqlite::params![dup.last_activity_at, &sid],
+            )
+            .map_err(|e| format!("Group merge failed: {e}"))?;
+            survivor.last_activity_at = dup.last_activity_at;
+        }
+        conn.execute("DELETE FROM spaces WHERE id = ?1", rusqlite::params![did])
+            .map_err(|e| format!("Group merge failed: {e}"))?;
+        stats.removed += 1;
+    }
+    stats.survivor = survivor;
+    Ok(stats)
+}
+
+fn log_merged_group(stats: &SpaceMergeStats, log: &mut dyn FnMut(&str)) {
+    let name = {
+        let trimmed = stats.survivor.name.trim();
+        if trimmed.is_empty() { "(unnamed)" } else { trimmed }
+    };
+    log(&format!(
+        "Merged {} Groups named '{}' into one Group ({}…): {} conversation(s) moved",
+        stats.removed + 1,
+        name,
+        short8(&stats.survivor.id),
+        stats.sessions_moved
+    ));
+}
+
+fn find_duplicate_groups(conn: &Connection, target_uid: &str) -> Vec<Vec<SpaceRow>> {
+    let mut grouped: std::collections::BTreeMap<String, Vec<SpaceRow>> =
+        std::collections::BTreeMap::new();
+    for space in load_spaces(conn) {
+        if space.user_id != target_uid || !space_is_active(&space) {
+            continue;
+        }
+        let key = normalize_space_name(&space.name);
+        if key.is_empty() {
+            continue;
+        }
+        grouped.entry(key).or_default().push(space);
+    }
+    grouped.into_values().filter(|m| m.len() > 1).collect()
+}
+
 pub fn migrate_spaces(
     ep: &EditionPaths,
     source_uid: &str,
@@ -296,12 +658,86 @@ pub fn migrate_spaces(
         log("Source account has no Groups; skipping.");
         return Ok(0);
     }
-    let migrated = conn
-        .execute(
-            "UPDATE spaces SET user_id = ?1 WHERE user_id = ?2",
-            rusqlite::params![target_uid, source_uid],
+
+    let cols = db::table_columns(&conn, "spaces");
+    let spaces = load_spaces(&conn);
+    let session_counts = session_counts_by_space(&conn);
+    let source_spaces: Vec<SpaceRow> = spaces
+        .iter()
+        .filter(|s| s.user_id == source_uid)
+        .cloned()
+        .collect();
+    let mut target_by_name: HashMap<String, Vec<SpaceRow>> = HashMap::new();
+    for space in &spaces {
+        if space.user_id != target_uid || !space_is_active(space) {
+            continue;
+        }
+        let key = normalize_space_name(&space.name);
+        if !key.is_empty() {
+            target_by_name.entry(key).or_default().push(space.clone());
+        }
+    }
+
+    let mut migrated = 0usize;
+    let mut merged_source = 0usize;
+    let mut consolidated_target = 0usize;
+    let mut moved_sessions = 0usize;
+    let mut handled: HashSet<String> = HashSet::new();
+
+    for space in &source_spaces {
+        let key = normalize_space_name(&space.name);
+        if key.is_empty() || !space_is_active(space) || handled.contains(&key) {
+            continue;
+        }
+        handled.insert(key.clone());
+        let source_members: Vec<SpaceRow> = source_spaces
+            .iter()
+            .filter(|s| space_is_active(s) && normalize_space_name(&s.name) == key)
+            .cloned()
+            .collect();
+        let target_members = target_by_name.get(&key).cloned().unwrap_or_default();
+        let mut members = target_members.clone();
+        members.extend(source_members.iter().cloned());
+        if members.len() == 1 {
+            let sid = &source_members[0].id;
+            conn.execute(
+                "UPDATE spaces SET user_id = ?1 WHERE id = ?2",
+                rusqlite::params![target_uid, sid],
+            )
+            .map_err(|e| format!("Groups migration failed: {e}"))?;
+            migrated += 1;
+            continue;
+        }
+        let stats = merge_space_group(&conn, &cols, target_uid, &members, &session_counts)?;
+        let survivor_id = stats.survivor.id.clone();
+        migrated += source_members.len();
+        merged_source += source_members.iter().filter(|s| s.id != survivor_id).count();
+        consolidated_target += target_members.iter().filter(|s| s.id != survivor_id).count();
+        moved_sessions += stats.sessions_moved;
+        log_merged_group(&stats, log);
+        if stats.survivor.user_id != target_uid {
+            conn.execute(
+                "UPDATE spaces SET user_id = ?1 WHERE id = ?2",
+                rusqlite::params![target_uid, &survivor_id],
+            )
+            .map_err(|e| format!("Groups migration failed: {e}"))?;
+        }
+    }
+
+    // Deleted or unnamed source Groups keep the old behaviour: just move them.
+    for space in &source_spaces {
+        let key = normalize_space_name(&space.name);
+        if !key.is_empty() && space_is_active(space) {
+            continue;
+        }
+        conn.execute(
+            "UPDATE spaces SET user_id = ?1 WHERE id = ?2",
+            rusqlite::params![target_uid, &space.id],
         )
         .map_err(|e| format!("Groups migration failed: {e}"))?;
+        migrated += 1;
+    }
+
     let checkpoint_after = checkpoint(&conn);
     let remaining: i64 = conn
         .query_row(
@@ -319,12 +755,100 @@ pub fn migrate_spaces(
     } else {
         log("Verified: all Groups of the source account were migrated.");
     }
+    if merged_source > 0 || consolidated_target > 0 {
+        let extra = if consolidated_target > 0 {
+            format!(", {consolidated_target} duplicate target Group(s) consolidated")
+        } else {
+            String::new()
+        };
+        log(&format!(
+            "Same-name Groups merged: {merged_source} source Group(s) merged by name{extra} ({moved_sessions} conversation(s) moved)."
+        ));
+    }
     log(&format!(
         "Migrated {migrated} Groups ({}… → {}…).",
         short_id(source_uid),
         short_id(target_uid)
     ));
     Ok(migrated)
+}
+
+pub fn merge_duplicate_groups(
+    ep: &EditionPaths,
+    target_uid: &str,
+    log: &mut dyn FnMut(&str),
+) -> Result<(usize, usize), String> {
+    if !ep.db.exists() {
+        return Ok((0, 0));
+    }
+    let duplicate_groups = {
+        let Ok(conn) = db::open_ro(&ep.db) else {
+            return Ok((0, 0));
+        };
+        if !db::table_exists(&conn, "spaces") {
+            return Ok((0, 0));
+        }
+        find_duplicate_groups(&conn, target_uid)
+    };
+    if duplicate_groups.is_empty() {
+        log("No duplicate-name Groups to merge.");
+        return Ok((0, 0));
+    }
+    log(&format!(
+        "Found {} duplicate-name Group set(s) in the target account:",
+        duplicate_groups.len()
+    ));
+    for members in &duplicate_groups {
+        let name = members
+            .first()
+            .map(|s| s.name.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(unnamed)");
+        log(&format!("  - {name}: {} Groups", members.len()));
+    }
+
+    let backup_tag = format!("{}_{}_groups_merge", timestamp_now(), short8(target_uid));
+    let backup_path = ep.backup_dir.join(&backup_tag);
+    if ep.db.exists() {
+        fs::create_dir_all(&backup_path)
+            .map_err(|e| format!("Cannot create backup directory: {e}"))?;
+        let dst_db = backup_path.join("workbuddy.db");
+        if backup_db(&ep.db, &dst_db) {
+            log(&format!("Database backed up → {}", dst_db.display()));
+        } else {
+            fs::copy(&ep.db, &dst_db).map_err(|e| format!("Backup failed: {e}"))?;
+            log("Online backup failed; fell back to a file copy.");
+        }
+        write_json(
+            &backup_path.join("meta.json"),
+            &json!({"timestamp": backup_tag, "target_uid": target_uid, "kind": "groups_merge"}),
+        )?;
+        log(&format!("Rollback tag: {backup_tag}"));
+    }
+
+    let conn = db::open_rw(&ep.db).map_err(|e| format!("Cannot open database: {e}"))?;
+    let checkpoint_ok = checkpoint(&conn);
+    let cols = db::table_columns(&conn, "spaces");
+    let session_counts = session_counts_by_space(&conn);
+    let mut removed = 0usize;
+    let mut moved_sessions = 0usize;
+    for members in &duplicate_groups {
+        let stats = merge_space_group(&conn, &cols, target_uid, members, &session_counts)?;
+        removed += stats.removed;
+        moved_sessions += stats.sessions_moved;
+        log_merged_group(&stats, log);
+    }
+    let checkpoint_after = checkpoint(&conn);
+    if checkpoint_ok && checkpoint_after {
+        log(&format!(
+            "Merged {} duplicate-name Group set(s): {removed} duplicate Group(s) removed, {moved_sessions} conversation(s) moved.",
+            duplicate_groups.len()
+        ));
+    } else {
+        log("Wrote the merged Groups, but the WAL checkpoint did not complete; close the client and check again.");
+    }
+    log("Restart WorkBuddy and the Groups will appear merged on the left.");
+    Ok((removed, moved_sessions))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,23 +904,49 @@ pub fn repair_groups(
     ep: &EditionPaths,
     target_uid: &str,
     log: &mut dyn FnMut(&str),
-) -> Result<(usize, usize), String> {
+) -> Result<(usize, usize, usize, usize), String> {
     let orphans = get_orphan_spaces(ep, target_uid);
-    if orphans.is_empty() {
-        log("No Groups need repair (no group belongs to another account).");
-        return Ok((0, 0));
+    let pre_duplicates = if ep.db.exists() {
+        match db::open_ro(&ep.db) {
+            Ok(conn) if db::table_exists(&conn, "spaces") => {
+                find_duplicate_groups(&conn, target_uid)
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    if orphans.is_empty() && pre_duplicates.is_empty() {
+        log("No Groups need repair (no group belongs to another account, and no duplicate-name Groups exist).");
+        return Ok((0, 0, 0, 0));
     }
-    log(&format!(
-        "Found {} Groups whose sessions already belong to the current account but the group still belongs to an old account:",
-        orphans.len()
-    ));
-    for o in &orphans {
+    if !orphans.is_empty() {
         log(&format!(
-            "  - {} (old account {}…, {} sessions in the group)",
-            o.name,
-            short_id(&o.owner),
-            o.session_count
+            "Found {} Groups whose sessions already belong to the current account but the group still belongs to an old account:",
+            orphans.len()
         ));
+        for o in &orphans {
+            log(&format!(
+                "  - {} (old account {}…, {} sessions in the group)",
+                o.name,
+                short_id(&o.owner),
+                o.session_count
+            ));
+        }
+    }
+    if !pre_duplicates.is_empty() {
+        log(&format!(
+            "Found {} duplicate-name Group set(s) in the current account:",
+            pre_duplicates.len()
+        ));
+        for members in &pre_duplicates {
+            let name = members
+                .first()
+                .map(|s| s.name.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("(unnamed)");
+            log(&format!("  - {name}: {} Groups", members.len()));
+        }
     }
     let backup_tag = format!("{}_{}_groups", timestamp_now(), short8(target_uid));
     let backup_path = ep.backup_dir.join(&backup_tag);
@@ -430,19 +980,37 @@ pub fn repair_groups(
         repaired += n;
         old_owners.insert(o.owner.clone());
     }
+    // Adoption can itself create same-name duplicates, so re-scan after it.
+    let cols = db::table_columns(&conn, "spaces");
+    let session_counts = session_counts_by_space(&conn);
+    let mut merged_sets = 0usize;
+    let mut merged_removed = 0usize;
+    let mut merged_sessions = 0usize;
+    for members in find_duplicate_groups(&conn, target_uid) {
+        let stats = merge_space_group(&conn, &cols, target_uid, &members, &session_counts)?;
+        merged_sets += 1;
+        merged_removed += stats.removed;
+        merged_sessions += stats.sessions_moved;
+        log_merged_group(&stats, log);
+    }
     let checkpoint_after = checkpoint(&conn);
     if checkpoint_ok && checkpoint_after {
         log(&format!(
             "Adopted {repaired} Groups (from {} old accounts) into the current account.",
             old_owners.len()
         ));
+        if merged_sets > 0 {
+            log(&format!(
+                "Merged {merged_sets} duplicate-name Group set(s): {merged_removed} duplicate Group(s) removed, {merged_sessions} conversation(s) moved."
+            ));
+        }
     } else {
         log(&format!(
             "Wrote {repaired} Groups, but the WAL checkpoint did not complete; close the client and check again."
         ));
     }
     log("Restart WorkBuddy and the Groups with their tasks will appear on the left.");
-    Ok((repaired, old_owners.len()))
+    Ok((repaired, old_owners.len(), merged_removed, merged_sessions))
 }
 
 /// Remove cloud channel mappings for the old account's edge-sync database(s).
@@ -1296,6 +1864,147 @@ mod tests {
         // Second run has nothing left to move.
         let again = migrate_sessions(&ep, "uid1", "uid2", &mut |_| {}).unwrap();
         assert_eq!(again, 0);
+    }
+
+    fn build_group_merge_db(ep: &EditionPaths) {
+        let conn = Connection::open(&ep.db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id TEXT, space_id TEXT, deleted_at INTEGER DEFAULT -1);
+             CREATE TABLE spaces (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL,
+               device_id TEXT, primary_folder_path TEXT, create_folder_path TEXT, pinned INTEGER DEFAULT 0,
+               sort_order INTEGER, status TEXT DEFAULT 'active', transport TEXT, conversation_origin TEXT,
+               deleted_at INTEGER DEFAULT -1, created_at INTEGER, updated_at INTEGER, source_kind TEXT, last_activity_at INTEGER);
+             CREATE TABLE space_folders (space_id TEXT NOT NULL, path TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (space_id, path));
+             CREATE TABLE automations (id TEXT PRIMARY KEY, space_id TEXT);
+             INSERT INTO spaces (id,user_id,name,source_kind,pinned,sort_order,created_at,updated_at,last_activity_at,primary_folder_path,create_folder_path,device_id,status) VALUES
+               ('t-user','dst','Macro Wheel','user',1,2,100,500,400,'G:/mw','C:/spaces/a','dev','active'),
+               ('t-dup','dst','macro  wheel','user',0,5,70,300,200,'G:/mw','C:/spaces/b','dev','active'),
+               ('t-only','dst','Dup','user',0,0,10,10,10,'G:/dup','C:/spaces/x','dev','active'),
+               ('t-only2','dst',' dup ','seed',0,NULL,20,20,20,NULL,'G:/dup','dev','active'),
+               ('s-user','src','macro wheel','user',1,1,80,1100,1050,'G:/mw','C:/spaces/c','dev3','active'),
+               ('s-seed','src','Macro Wheel','seed',0,NULL,60,1000,950,NULL,'G:/mw','dev2','active'),
+               ('s-only','src','Only Src','user',0,0,90,120,120,'G:/only','C:/spaces/d','dev','active'),
+               ('s-dead','src','Macro Wheel','seed',0,NULL,10,20,20,NULL,NULL,'dev','active');
+             UPDATE spaces SET deleted_at = 0 WHERE id = 's-dead';
+             INSERT INTO sessions (id,user_id,space_id) VALUES
+               ('a1','src','s-user'),('a2','src','s-seed'),('a3','src','s-only'),('a4','src','s-dead'),
+               ('b1','dst','t-user'),('b2','dst','t-dup'),('b3','dst','t-only'),('b4','dst','t-only2');
+             INSERT INTO space_folders (space_id,path,sort_order) VALUES
+               ('t-user','G:/mw',0),('s-user','G:/mw',0),('s-user','G:/extra',2),('s-only','G:/only',0);
+             INSERT INTO automations (id,space_id) VALUES ('au1','s-user');",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn migrate_spaces_merges_same_name_groups() {
+        let tmp = TempDir::new("migrate_group_merge");
+        let ep = fixture_edition(&tmp);
+        build_group_merge_db(&ep);
+        let mut logs: Vec<String> = Vec::new();
+        let moved = migrate_spaces(&ep, "src", "dst", &mut |l| logs.push(l.to_string())).unwrap();
+        assert_eq!(moved, 4);
+
+        let conn = Connection::open(&ep.db).unwrap();
+        let rows: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT id, user_id FROM spaces \
+                 WHERE deleted_at < 0 AND lower(trim(replace(name, '  ', ' '))) = 'macro wheel' \
+                 ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(rows, vec![("t-user".to_string(), "dst".to_string())]);
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE space_id = 't-user'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 4);
+        let dup_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM spaces WHERE id IN ('s-user','s-seed','t-dup')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dup_count, 0);
+        let (pinned, updated, created, kind): (i64, i64, i64, String) = conn
+            .query_row(
+                "SELECT pinned, updated_at, created_at, source_kind FROM spaces WHERE id = 't-user'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((pinned, updated, created, kind.as_str()), (1, 1100, 60, "user"));
+        let folders: Vec<String> = conn
+            .prepare("SELECT path FROM space_folders WHERE space_id = 't-user' ORDER BY path")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(folders, vec!["G:/extra".to_string(), "G:/mw".to_string()]);
+        let nf: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM space_folders WHERE space_id IN ('s-user','t-dup')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(nf, 0);
+        let au: String = conn
+            .query_row("SELECT space_id FROM automations WHERE id = 'au1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(au, "t-user");
+        let only_owner: String = conn
+            .query_row("SELECT user_id FROM spaces WHERE id = 's-only'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(only_owner, "dst");
+        let dead_owner: String = conn
+            .query_row("SELECT user_id FROM spaces WHERE id = 's-dead'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(dead_owner, "dst");
+        // Target-only duplicate-name groups are left alone by migration.
+        let dup_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM spaces WHERE deleted_at < 0 AND lower(trim(name)) = 'dup'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dup_rows, 2);
+
+        // Standalone duplicate merge consolidates them; the user-created group survives.
+        let (removed, moved_sessions) =
+            merge_duplicate_groups(&ep, "dst", &mut |l| logs.push(l.to_string())).unwrap();
+        assert_eq!((removed, moved_sessions), (1, 1));
+        let survivor: String = conn
+            .query_row(
+                "SELECT id FROM spaces WHERE deleted_at < 0 AND lower(trim(name)) = 'dup'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(survivor, "t-only");
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE space_id = 't-only'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 2);
+        drop(conn);
+        assert!(logs.iter().any(|l| l.contains("Same-name Groups merged")));
+        assert!(logs.iter().any(|l| l.contains("Merged 1 duplicate-name Group set(s)")));
     }
 
     #[test]

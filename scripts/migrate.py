@@ -506,6 +506,21 @@ def diagnose():
             print(f"\n   🧩 Detected {len(orphan_spaces)} Groups whose sessions already belong to the current account,"
                   f" but the group still belongs to an old account (leftover from an earlier migration)")
             print(f"        Fix: python3 migrate.py --repair-groups --target {current_uid}")
+        dup_groups = []
+        if DB_PATH.exists():
+            dconn = sqlite3.connect(str(DB_PATH))
+            dcur = dconn.cursor()
+            try:
+                if _table_exists(dcur, "spaces"):
+                    dup_groups = _find_duplicate_groups(dcur, current_uid)
+            finally:
+                dconn.close()
+        if dup_groups:
+            names = ", ".join(
+                f"{m[0].get('name') or '(unnamed)'} x{len(m)}" for m in dup_groups[:5]
+            )
+            print(f"\n   🔗 Detected {len(dup_groups)} duplicate-name Group set(s) in the current account ({names})")
+            print(f"        Fix: python3 migrate.py --merge-groups --target {current_uid}")
 
 
 def _backup_db(src: Path, dst: Path) -> bool:
@@ -658,18 +673,201 @@ def _table_exists(cur, table):
     return cur.fetchone() is not None
 
 
+_SPACE_OPTIONAL_COLUMNS = (
+    "source_kind", "pinned", "sort_order", "primary_folder_path",
+    "create_folder_path", "device_id", "status", "transport",
+    "conversation_origin", "deleted_at", "created_at", "updated_at",
+    "last_activity_at",
+)
+
+
+def _table_columns(cur, table):
+    """Column names of a table (empty set when the table does not exist)."""
+    try:
+        cur.execute(f"PRAGMA table_info({table})")
+    except sqlite3.OperationalError:
+        return set()
+    return {row[1] for row in cur.fetchall()}
+
+
+def _normalize_space_name(name):
+    """Group names match case-insensitively with collapsed whitespace."""
+    return " ".join(str(name or "").split()).casefold()
+
+
+def _space_is_active(space):
+    deleted = space.get("deleted_at")
+    if deleted is not None and int(deleted) >= 0:
+        return False
+    return str(space.get("status") or "active") != "deleted"
+
+
+def _load_spaces(cur, cols):
+    select = ["id", "user_id", "name"] + [
+        c for c in _SPACE_OPTIONAL_COLUMNS if c in cols
+    ]
+    cur.execute(f"SELECT {', '.join(select)} FROM spaces")
+    return [dict(zip(select, row)) for row in cur.fetchall()]
+
+
+def _session_counts_by_space(cur):
+    counts = {}
+    if not _table_exists(cur, "sessions"):
+        return counts
+    try:
+        cur.execute(
+            "SELECT space_id, COUNT(*) FROM sessions "
+            "WHERE space_id IS NOT NULL GROUP BY space_id"
+        )
+    except sqlite3.OperationalError:
+        return counts
+    for space_id, count in cur.fetchall():
+        counts[space_id] = count
+    return counts
+
+
+def _space_rank(space, target_uid, session_counts):
+    """Pick the canonical Group among same-name ones.
+
+    A user-created Group wins over auto-seeded ones, then the target account's
+    own Group, then the one holding the most conversations, then the most
+    recently active, with the id as a deterministic tie-breaker.
+    """
+    kind = str(space.get("source_kind") or "")
+    is_user = 0 if kind == "seed" else 1
+    is_target = 1 if space.get("user_id") == target_uid else 0
+    ts = max(
+        int(space.get("last_activity_at") or 0),
+        int(space.get("updated_at") or 0),
+    )
+    return (
+        is_user,
+        is_target,
+        session_counts.get(space["id"], 0),
+        ts,
+        str(space["id"]),
+    )
+
+
+def _merge_space_group(cur, cols, target_uid, members, session_counts):
+    """Merge every space in ``members`` into one canonical Group.
+
+    Conversations, automations and folder bindings of the absorbed Groups are
+    re-pointed at the survivor, useful metadata (pinned, folder paths,
+    timestamps) is merged, and the duplicate ``spaces`` rows are removed.
+    Returns a stats dict with the survivor and moved counts.
+    """
+    survivor = max(members, key=lambda s: _space_rank(s, target_uid, session_counts))
+    sid = survivor["id"]
+    stats = {"survivor": survivor, "removed": 0, "sessions_moved": 0,
+             "automations_moved": 0, "folders_moved": 0}
+    if len(members) <= 1:
+        return stats
+
+    has_space_id = "space_id" in _table_columns(cur, "sessions")
+    move_automations = "space_id" in _table_columns(cur, "automations")
+    folder_cols = _table_columns(cur, "space_folders")
+    has_folders = "path" in folder_cols and "space_id" in folder_cols
+
+    for dup in members:
+        did = dup["id"]
+        if did == sid:
+            continue
+        if has_space_id:
+            cur.execute("UPDATE sessions SET space_id = ? WHERE space_id = ?", (sid, did))
+            stats["sessions_moved"] += cur.rowcount
+        if move_automations:
+            cur.execute("UPDATE automations SET space_id = ? WHERE space_id = ?", (sid, did))
+            stats["automations_moved"] += cur.rowcount
+        if has_folders:
+            if "sort_order" in folder_cols:
+                cur.execute(
+                    "INSERT OR IGNORE INTO space_folders (space_id, path, sort_order) "
+                    "SELECT ?, path, sort_order FROM space_folders WHERE space_id = ?",
+                    (sid, did),
+                )
+            else:
+                cur.execute(
+                    "INSERT OR IGNORE INTO space_folders (space_id, path) "
+                    "SELECT ?, path FROM space_folders WHERE space_id = ?",
+                    (sid, did),
+                )
+            cur.execute("DELETE FROM space_folders WHERE space_id = ?", (did,))
+            stats["folders_moved"] += cur.rowcount
+
+        updates = {}
+        if "pinned" in cols:
+            updates["pinned"] = max(
+                int(survivor.get("pinned") or 0), int(dup.get("pinned") or 0)
+            )
+        for col in ("primary_folder_path", "create_folder_path",
+                    "device_id", "transport", "conversation_origin"):
+            if col in cols and not survivor.get(col) and dup.get(col):
+                updates[col] = dup[col]
+        if "source_kind" in cols:
+            if dup.get("source_kind") == "user" and survivor.get("source_kind") == "seed":
+                updates["source_kind"] = "user"
+        if "sort_order" in cols:
+            if survivor.get("sort_order") is None and dup.get("sort_order") is not None:
+                updates["sort_order"] = dup["sort_order"]
+        if "created_at" in cols:
+            vals = [int(v) for v in (survivor.get("created_at"), dup.get("created_at"))
+                    if v is not None]
+            if vals:
+                updates["created_at"] = min(vals)
+        for col in ("updated_at", "last_activity_at"):
+            if col in cols:
+                vals = [int(v) for v in (survivor.get(col), dup.get(col))
+                        if v is not None]
+                if vals:
+                    updates[col] = max(vals)
+        if updates:
+            set_sql = ", ".join(f"{col} = ?" for col in updates)
+            cur.execute(
+                f"UPDATE spaces SET {set_sql} WHERE id = ?",
+                list(updates.values()) + [sid],
+            )
+            survivor.update(updates)
+        cur.execute("DELETE FROM spaces WHERE id = ?", (did,))
+        stats["removed"] += 1
+    return stats
+
+
+def _find_duplicate_groups(cur, target_uid):
+    """Active Groups of target_uid that share a normalized name."""
+    cols = _table_columns(cur, "spaces")
+    if not cols:
+        return []
+    grouped = {}
+    for space in _load_spaces(cur, cols):
+        if space.get("user_id") != target_uid or not _space_is_active(space):
+            continue
+        key = _normalize_space_name(space.get("name"))
+        if not key:
+            continue
+        grouped.setdefault(key, []).append(space)
+    return [members for members in grouped.values() if len(members) > 1]
+
+
+def _log_merged_group(stats):
+    survivor = stats["survivor"]
+    name = survivor.get("name") or "(unnamed)"
+    print(
+        f"    🔗 Merged {stats['removed'] + 1} Groups named '{name}' into one Group "
+        f"({str(survivor['id'])[:8]}…): {stats['sessions_moved']} conversation(s) moved"
+    )
+
+
 def migrate_spaces(source_uid, target_uid):
-    """迁移 Groups (spaces 表)归属
+    """迁移 Groups (spaces 表)归属，并把同名组合并成一个组
 
     UI 左侧的 Groups 按 spaces.user_id 过滤，sessions.space_id 只是指向组的外键。
-    旧逻辑只 UPDATE sessions.user_id，结果: 
-      - 组仍属于旧账号 → 新账号侧栏里根本没有这些组；
-      - 组内会话虽然已经归到新账号，但父组不在新账号名下 → 组里显示
-        “No tasks yet”，这些对话只能散落在 Recent 中或完全看不到。
-    这里把源账号名下的 spaces 一并划过去。space_folders 以 space_id 为主键，
-    组迁走后目录绑定关系不需要改动。
+    这里把源账号名下的 spaces 一并划过去；如果目标账号已有同名组（忽略大小写
+    与多余空白），源账号的同名组会并入目标账号的组，会话/自动化/目录绑定都改
+    指向保留下来的那个组，重复的 spaces 行删除。目标账号内部已有的同名组也
+    会一并合并，最终同名组只剩一个。
 
-    返回迁移的组数。
+    返回处理的源账号组数（移动 + 合并）。
     """
     conn = sqlite3.connect(str(DB_PATH))
     cur = conn.cursor()
@@ -688,8 +886,60 @@ def migrate_spaces(source_uid, target_uid):
         conn.close()
         return 0
 
-    cur.execute("UPDATE spaces SET user_id = ? WHERE user_id = ?", (target_uid, source_uid))
-    migrated = cur.rowcount
+    cols = _table_columns(cur, "spaces")
+    spaces = _load_spaces(cur, cols)
+    session_counts = _session_counts_by_space(cur)
+    source_spaces = [s for s in spaces if s.get("user_id") == source_uid]
+    target_active = [
+        s for s in spaces
+        if s.get("user_id") == target_uid and _space_is_active(s)
+    ]
+    target_by_name = {}
+    for space in target_active:
+        key = _normalize_space_name(space.get("name"))
+        if key:
+            target_by_name.setdefault(key, []).append(space)
+
+    migrated = 0
+    merged_source = 0
+    consolidated_target = 0
+    moved_sessions = 0
+    handled_keys = set()
+
+    for space in source_spaces:
+        key = _normalize_space_name(space.get("name"))
+        if not key or not _space_is_active(space) or key in handled_keys:
+            continue
+        handled_keys.add(key)
+        source_members = [
+            s for s in source_spaces
+            if _normalize_space_name(s.get("name")) == key and _space_is_active(s)
+        ]
+        target_members = target_by_name.get(key, [])
+        members = target_members + source_members
+        if len(members) == 1:
+            sid = source_members[0]["id"]
+            cur.execute("UPDATE spaces SET user_id = ? WHERE id = ?", (target_uid, sid))
+            migrated += 1
+            continue
+        stats = _merge_space_group(cur, cols, target_uid, members, session_counts)
+        survivor = stats["survivor"]
+        migrated += len(source_members)
+        merged_source += len([s for s in source_members if s["id"] != survivor["id"]])
+        consolidated_target += len([s for s in target_members if s["id"] != survivor["id"]])
+        moved_sessions += stats["sessions_moved"]
+        _log_merged_group(stats)
+        if survivor.get("user_id") != target_uid:
+            cur.execute("UPDATE spaces SET user_id = ? WHERE id = ?", (target_uid, survivor["id"]))
+
+    # Deleted or unnamed source Groups keep the old behaviour: just move them.
+    for space in source_spaces:
+        key = _normalize_space_name(space.get("name"))
+        if key and _space_is_active(space):
+            continue
+        cur.execute("UPDATE spaces SET user_id = ? WHERE id = ?", (target_uid, space["id"]))
+        migrated += 1
+
     conn.commit()
 
     checkpoint_ok = _wal_checkpoint(cur, "After Groups migration ") and checkpoint_ok
@@ -705,6 +955,15 @@ def migrate_spaces(source_uid, target_uid):
 
     conn.close()
 
+    if merged_source or consolidated_target:
+        extra = (
+            f", {consolidated_target} duplicate target Group(s) consolidated"
+            if consolidated_target else ""
+        )
+        print(
+            f"    🔗 Same-name Groups merged: {merged_source} source Group(s) merged by name"
+            f"{extra} ({moved_sessions} conversation(s) moved)"
+        )
     print(f"    ✅ Migrated {migrated} Groups ({source_uid[:12]}... → {target_uid[:12]}...)")
     return migrated
 
@@ -742,23 +1001,9 @@ def get_orphan_spaces(target_uid):
     return orphans
 
 
-def repair_groups(target_uid):
-    """收编历史迁移遗留的 Groups (组内会话已全部归 target，组还挂在旧账号)
-
-    只处理能被[组内所有 session 都属于 target]证明归属的组，不碰空组或
-    混合组，避免误伤其他账号还没迁移的组。返回 (修复组数, 涉及旧账号数)。
-    """
-    orphans = get_orphan_spaces(target_uid)
-    if not orphans:
-        print("    ✅ No Groups need repair (no group belongs to another account)")
-        return 0, 0
-
-    print(f"   Found {len(orphans)} Groups whose sessions already belong to the current account but the group still belongs to an old account:")
-    for _sid, owner, name, n in orphans:
-        print(f"    - {name} (old account {owner[:12]}…, {n} sessions in the group)")
-
-    # 改 DB 前先备份，和正式迁移一样可回滚
-    backup_tag = f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{target_uid[:8]}_groups"
+def _backup_before_group_change(target_uid, kind, suffix):
+    """Back up the DB before a group repair/merge; returns the backup tag."""
+    backup_tag = f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{target_uid[:8]}_{suffix}"
     backup_path = BACKUP_DIR / backup_tag
     if DB_PATH.exists():
         if not BACKUP_DIR.exists():
@@ -772,8 +1017,99 @@ def repair_groups(target_uid):
             print(f"    ⚠️  Online backup failed; fell back to a file copy → {backup_path / 'workbuddy.db'}")
         with open(backup_path / "meta.json", "w", encoding="utf-8") as f:
             json.dump({"timestamp": backup_tag, "target_uid": target_uid,
-                       "kind": "groups_repair"}, f, indent=2)
+                       "kind": kind}, f, indent=2)
         print(f"    🔙 Rollback: python3 migrate.py --rollback {backup_tag} --yes")
+    return backup_tag
+
+
+def merge_duplicate_groups(target_uid):
+    """把目标账号内同名的多个 Groups 合并成一个组
+
+    会话 (sessions.space_id)、自动化 (automations.space_id) 和目录绑定
+    (space_folders) 都转到保留的那个组下，重复的 spaces 行删除。改 DB 前
+    先备份，可用 --rollback 还原。返回 (删除的重复组数, 移动的会话数)。
+    """
+    if not DB_PATH.exists():
+        return 0, 0
+    conn = sqlite3.connect(str(DB_PATH))
+    cur = conn.cursor()
+    try:
+        if not _table_exists(cur, "spaces"):
+            return 0, 0
+        duplicate_groups = _find_duplicate_groups(cur, target_uid)
+    finally:
+        conn.close()
+    if not duplicate_groups:
+        print("    ✅ No duplicate-name Groups to merge")
+        return 0, 0
+
+    print(f"   Found {len(duplicate_groups)} duplicate-name Group set(s) in the target account:")
+    for members in duplicate_groups:
+        name = members[0].get("name") or "(unnamed)"
+        print(f"    - {name}: {len(members)} Groups")
+
+    _backup_before_group_change(target_uid, "groups_merge", "groups_merge")
+
+    conn = sqlite3.connect(str(DB_PATH))
+    cur = conn.cursor()
+    checkpoint_ok = _wal_checkpoint(cur, "Before Group merge ")
+    cols = _table_columns(cur, "spaces")
+    session_counts = _session_counts_by_space(cur)
+    removed = 0
+    moved_sessions = 0
+    for members in duplicate_groups:
+        stats = _merge_space_group(cur, cols, target_uid, members, session_counts)
+        removed += stats["removed"]
+        moved_sessions += stats["sessions_moved"]
+        _log_merged_group(stats)
+    conn.commit()
+    checkpoint_ok = _wal_checkpoint(cur, "After Group merge ") and checkpoint_ok
+    conn.close()
+
+    if checkpoint_ok:
+        print(
+            f"    ✅ Merged {len(duplicate_groups)} duplicate-name Group set(s): "
+            f"{removed} duplicate Group(s) removed, {moved_sessions} conversation(s) moved"
+        )
+    else:
+        print("    ⚠️  Wrote the merged Groups, but the WAL checkpoint did not complete; close the client and check again")
+    print("    ℹ️  Restart WorkBuddy and the Groups will appear merged on the left")
+    return removed, moved_sessions
+
+
+def repair_groups(target_uid):
+    """收编历史迁移遗留的 Groups，并合并同名组
+
+    只处理能被[组内所有 session 都属于 target]证明归属的组，不碰空组或
+    混合组，避免误伤其他账号还没迁移的组。收编后如果目标账号内存在同名组
+    （包括收编后新产生的同名组），会把它们合并成一个组。
+    返回 (修复组数, 涉及旧账号数)。
+    """
+    orphans = get_orphan_spaces(target_uid)
+    duplicates = []
+    if DB_PATH.exists():
+        conn = sqlite3.connect(str(DB_PATH))
+        cur = conn.cursor()
+        try:
+            if _table_exists(cur, "spaces"):
+                duplicates = _find_duplicate_groups(cur, target_uid)
+        finally:
+            conn.close()
+    if not orphans and not duplicates:
+        print("    ✅ No Groups need repair (no group belongs to another account, and no duplicate-name Groups exist)")
+        return 0, 0
+
+    if orphans:
+        print(f"   Found {len(orphans)} Groups whose sessions already belong to the current account but the group still belongs to an old account:")
+        for _sid, owner, name, n in orphans:
+            print(f"    - {name} (old account {owner[:12]}…, {n} sessions in the group)")
+    if duplicates:
+        print(f"   Found {len(duplicates)} duplicate-name Group set(s) in the current account:")
+        for members in duplicates:
+            print(f"    - {members[0].get('name') or '(unnamed)'}: {len(members)} Groups")
+
+    # 改 DB 前先备份，和正式迁移一样可回滚
+    _backup_before_group_change(target_uid, "groups_repair", "groups")
 
     conn = sqlite3.connect(str(DB_PATH))
     cur = conn.cursor()
@@ -787,12 +1123,31 @@ def repair_groups(target_uid):
         )
         repaired += cur.rowcount
         old_owners.add(owner)
+
+    # Adoption can itself create same-name duplicates, so re-scan after it.
+    merged_sets = 0
+    merged_removed = 0
+    merged_sessions = 0
+    if _table_exists(cur, "spaces"):
+        cols = _table_columns(cur, "spaces")
+        session_counts = _session_counts_by_space(cur)
+        for members in _find_duplicate_groups(cur, target_uid):
+            stats = _merge_space_group(cur, cols, target_uid, members, session_counts)
+            merged_sets += 1
+            merged_removed += stats["removed"]
+            merged_sessions += stats["sessions_moved"]
+            _log_merged_group(stats)
     conn.commit()
     checkpoint_ok = _wal_checkpoint(cur, "After Group repair ") and checkpoint_ok
     conn.close()
 
     if checkpoint_ok:
         print(f"    ✅ Adopted {repaired} Groups (from {len(old_owners)} old accounts) into the current account")
+        if merged_sets:
+            print(
+                f"    🔗 Merged {merged_sets} duplicate-name Group set(s): "
+                f"{merged_removed} duplicate Group(s) removed, {merged_sessions} conversation(s) moved"
+            )
     else:
         print(f"    ⚠️  Wrote {repaired} Groups, but the WAL checkpoint did not complete; close the client and check again")
     print("    ℹ️  Restart WorkBuddy and the Groups with their tasks will appear on the left")
@@ -1710,7 +2065,9 @@ def main():
     parser.add_argument("--restore-tasks", action="store_true", help="Restore historical tasks into the current session")
     parser.add_argument("--list-tasks", action="store_true", help="List an overview of all historical tasks")
     parser.add_argument("--repair-groups", action="store_true",
-                        help="Repair Groups left over from earlier migrations (the sessions belong to the current account but the group still belongs to an old one)")
+                        help="Repair Groups left over from earlier migrations (adopt orphan Groups and merge same-name Groups into one)")
+    parser.add_argument("--merge-groups", action="store_true",
+                        help="Merge same-name Groups of the target account into a single Group (keeps all their sessions)")
     parser.add_argument("--session", type=str, help="Session ID whose tasks should be restored")
     parser.add_argument("--gui", "-g", action="store_true", help="Start the graphical interface (GUI)")
     parser.add_argument("--generate-commands", action="store_true", help="Print TaskCreate commands (used together with --restore-tasks)")
@@ -1737,26 +2094,36 @@ def main():
         _setup_paths("intl")
 
     # 互斥参数检查: 以前 --source 与 --rollback 一起给时 rollback 会静默优先
-    if args.rollback and (args.source or args.restore_tasks or args.list_tasks or args.repair_groups):
-        print("❌ --rollback cannot be combined with --source / --restore-tasks / --list-tasks / --repair-groups")
+    if args.rollback and (args.source or args.restore_tasks or args.list_tasks or args.repair_groups or args.merge_groups):
+        print("❌ --rollback cannot be combined with --source / --restore-tasks / --list-tasks / --repair-groups / --merge-groups")
         print("    Run it on its own, for example: python3 migrate.py --rollback <TAG> --yes")
         sys.exit(1)
 
-    if args.repair_groups and (args.source or args.restore_tasks or args.list_tasks):
-        print("❌ --repair-groups cannot be combined with --source / --restore-tasks / --list-tasks")
+    if (args.repair_groups or args.merge_groups) and (
+        args.source or args.restore_tasks or args.list_tasks or args.repair_groups and args.merge_groups
+    ):
+        print("❌ --repair-groups / --merge-groups cannot be combined with --source / --restore-tasks / --list-tasks or each other")
         sys.exit(1)
 
-    if args.repair_groups:
+    if args.repair_groups or args.merge_groups:
         target_uid = args.target or get_current_user_id()
         if not target_uid:
             print("❌ Cannot determine the target account user_id; pass --target")
             sys.exit(1)
-        print("=" * 70)
-        print("WorkBuddy Groups repair")
-        print("=" * 70)
-        print(f"\n   Target account: {target_uid}")
-        print("   Note: only Groups whose sessions already belong to the target account are adopted; data of other accounts is untouched\n")
-        repair_groups(target_uid)
+        if args.merge_groups:
+            print("=" * 70)
+            print("WorkBuddy duplicate-name Groups merge")
+            print("=" * 70)
+            print(f"\n   Target account: {target_uid}")
+            print("   Note: same-name Groups of the target account are merged into one Group; a safety backup is written first\n")
+            merge_duplicate_groups(target_uid)
+        else:
+            print("=" * 70)
+            print("WorkBuddy Groups repair")
+            print("=" * 70)
+            print(f"\n   Target account: {target_uid}")
+            print("   Note: only Groups whose sessions already belong to the target account are adopted, and same-name Groups are merged into one; data of other accounts is untouched\n")
+            repair_groups(target_uid)
         if args.restart:
             restart_client()
     elif args.diagnose:

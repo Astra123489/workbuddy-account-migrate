@@ -57,7 +57,8 @@ python3 scripts/migrate.py --rollback <TAG>        # 回滚到指定备份
 python3 scripts/migrate.py --source <UID> --yes --restart  # 迁移后自动重启客户端（macOS，会话列表立即刷新）
 python3 scripts/migrate.py --source <UID> --target <UID>   # 显式指定目标（登录态两来源不一致时必加）
 python3 scripts/migrate.py --source <UID> --keep-cloud-mapping  # 不重置 edge-sync 云端通道映射（默认会重置）
-python3 scripts/migrate.py --repair-groups --target <UID>   # 修复历史迁移遗留：组仍挂在旧账号（组内会话已迁到当前账号）
+python3 scripts/migrate.py --repair-groups --target <UID>   # 修复历史遗留：收编仍挂在旧账号的组，并合并同名组
+python3 scripts/migrate.py --merge-groups --target <UID>    # 只合并当前账号内同名的 Groups（会话全部保留在一个组里）
 
 python3 scripts/migrate_session.py --mode copy     # 迁移后保留源（默认 move 会删源）
 python3 scripts/migrate_session.py --dry-run       # 只预览不写盘
@@ -192,9 +193,10 @@ conn.close()
 "
 ```
 
-- 组迁移后 `space_folders`（`space_id → 目录`）无需改动，主键就是 `space_id`
-- 历史版本已经迁过的数据，用 `python3 scripts/migrate.py --repair-groups --target <uid>` 收编（只处理「组内会话已属于目标账号」的组）
-- 诊断命令会把 Groups 数量一起列出来
+- **同名组合并**：合并账号时，源账号与目标账号的同名组（忽略大小写与多余空白）会合并成一个组：会话 `sessions.space_id`、自动化 `automations.space_id`、目录绑定 `space_folders` 都转到保留的组下，重复的 `spaces` 行删除；目标账号内部已有的同名组也一并合并。优先保留用户创建的组（`source_kind` 非 `seed`），其次目标账号自己的组，再按会话数/最近活动排序。
+- 组迁移后 `space_folders`（`space_id → 目录`）会合并到保留的组；未合并的组无需改动，主键就是 `space_id`
+- 历史版本已经迁过的数据，用 `python3 scripts/migrate.py --repair-groups --target <uid>` 收编并合并同名组（只处理「组内会话已属于目标账号」的孤儿组）；只想合并重复组可用 `--merge-groups`
+- 诊断命令会把 Groups 数量和重复同名组一起列出来
 
 #### 3.2 Memory 迁移
 
@@ -360,7 +362,7 @@ for f in glob.glob(os.path.expanduser("~/.workbuddy/tasks/*/*.json")):
 | 坑 | 说明 | 解决 |
 |:---|:---|:---|
 | Session 查询按 user_id 过滤 | UI 层只展示当前 user_id 的 session | UPDATE sessions SET user_id 迁移 |
-| **Groups 没迁导致组内任务消失** | **侧边栏 Groups 来自 spaces.user_id；只迁 sessions.user_id 会让组留在旧账号，组内会话显示 “No tasks yet”** | **`migrate_spaces()` 同步迁移；老数据用 `--repair-groups`** |
+| **Groups 没迁导致组内任务消失** | **侧边栏 Groups 来自 spaces.user_id；只迁 sessions.user_id 会让组留在旧账号，组内会话显示 “No tasks yet”** | **`migrate_spaces()` 同步迁移并合并同名组；老数据用 `--repair-groups` / `--merge-groups`** |
 | Memory 按文件名隔离 | `{user_id}_memory.md` 命名绑定账号 | 合并内容到新文件 |
 | Connector 按目录隔离 | `connectors/{user_id}/mcp.json` | 深度合并 JSON |
 | automations 表无 user_id | 定时任务不按账号隔离，无需迁移 | 跳过 |
@@ -430,7 +432,7 @@ bash scripts/force-relogin.sh --restore  # 回滚（把最近一个 .disabled-* 
 | 数据 | 位置 | 迁移 | 说明 |
 |:---|:---|:---:|:---|
 | Session 对话记录 | `workbuddy.db` sessions 表 | ✅ | `UPDATE user_id` |
-| **Groups（侧边栏组）** | `workbuddy.db` spaces 表 | ✅ | `UPDATE spaces.user_id`；历史遗留用 `--repair-groups` |
+| **Groups（侧边栏组）** | `workbuddy.db` spaces 表 | ✅ | `migrate_spaces()` 迁移 `spaces.user_id` 并把同名组合并成一个组；历史遗留用 `--repair-groups` / `--merge-groups` |
 | 长期记忆 | `memory/{uid}_memory.md` | ✅ | 追加去重合并 |
 | MCP 连接器 | `connectors/{uid}/mcp.json` | ✅ | JSON 深度合并 |
 | **云端通道映射** | `edge-sync-mapping*.db` 的 `msg_channel` | ✅ **v1.6.3 起自动处理** | 不清理的话，对话在云端仍挂在**旧账号**的通道下，EdgeSync 认为"已同步过"不会重传 → 本机看得到，**换台设备登录新账号看不到** |

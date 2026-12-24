@@ -693,12 +693,12 @@ impl QuestApp {
                 let _ = tx.send(Msg::Log(line.to_string()));
             };
             match migrate::repair_groups(&ep, &target, &mut log) {
-                Ok((groups, sessions)) => {
+                Ok((groups, owners, merged_groups, merged_sessions)) => {
                     let _ = tx.send(Msg::TaskDone {
                         key: "repair".into(),
                         ok: true,
                         summary: format!(
-                            "Group repair completed: {groups} group(s), {sessions} session(s) re-adopted."
+                            "Group repair completed: {groups} group(s) adopted from {owners} account(s), {merged_groups} duplicate Group(s) merged ({merged_sessions} session(s) moved)."
                         ),
                     });
                 }

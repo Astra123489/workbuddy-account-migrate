@@ -705,23 +705,50 @@ def unit_tests(home):
         gc.execute("INSERT INTO spaces VALUES ('sp2', ?, 'Group B')", (gsrc,))
         gc.execute("INSERT INTO spaces VALUES ('sp3', ?, 'Orphan Group')", (gold,))
         gc.execute("INSERT INTO spaces VALUES ('sp4', ?, 'Untouched Empty Group')", (gold,))
+        # 同名组：源账号 'Shared Group' 与目标账号 'shared group' 应合并成一个组
+        gc.execute("INSERT INTO spaces VALUES ('sp5', ?, 'Shared Group')", (gsrc,))
+        gc.execute("INSERT INTO spaces VALUES ('sp6', ?, 'shared group')", (gdst,))
+        gc.execute("INSERT INTO spaces VALUES ('sp7', ?, 'Dup')", (gdst,))
+        gc.execute("INSERT INTO spaces VALUES ('sp8', ?, 'dup')", (gdst,))
         gc.execute("INSERT INTO space_folders (space_id, path) VALUES ('sp1', 'G:/proj')")
+        gc.execute("INSERT INTO space_folders (space_id, path) VALUES ('sp5', 'G:/shared')")
+        gc.execute("INSERT INTO space_folders (space_id, path) VALUES ('sp6', 'G:/shared2')")
         gc.execute("INSERT INTO sessions VALUES ('s1', ?, 'sp1')", (gsrc,))
         # 历史遗留：会话已属于 gdst，组 sp3 仍挂在 gold 名下
         gc.execute("INSERT INTO sessions VALUES ('s2', ?, 'sp3')", (gdst,))
+        gc.execute("INSERT INTO sessions VALUES ('s3', ?, 'sp5')", (gsrc,))
+        gc.execute("INSERT INTO sessions VALUES ('s4', ?, 'sp6')", (gdst,))
+        gc.execute("INSERT INTO sessions VALUES ('s5', ?, 'sp7')", (gdst,))
+        gc.execute("INSERT INTO sessions VALUES ('s6', ?, 'sp8')", (gdst,))
         gc.commit()
         gc.close()
         migrate.DB_PATH = gdb
 
-        check("Groups 按 user_id 统计", migrate.get_space_counts().get(gsrc) == 2,
+        check("Groups 按 user_id 统计", migrate.get_space_counts().get(gsrc) == 3,
               str(migrate.get_space_counts()))
         moved = migrate.migrate_spaces(gsrc, gdst)
-        check("Groups 随账号一起迁移", moved == 2 and migrate.get_space_counts().get(gsrc, 0) == 0,
+        check("Groups 随账号一起迁移", moved == 3 and migrate.get_space_counts().get(gsrc, 0) == 0,
               str(migrate.get_space_counts()))
         gc = sqlite3.connect(str(gdb))
         n_folders = gc.execute("SELECT COUNT(*) FROM space_folders WHERE space_id = 'sp1'").fetchone()[0]
-        gc.close()
         check("Groups 迁移后目录绑定关系保留", n_folders == 1)
+        shared_rows = gc.execute(
+            "SELECT id FROM spaces WHERE lower(trim(name)) = 'shared group'").fetchall()
+        shared_sessions = gc.execute(
+            "SELECT s.id FROM sessions s JOIN spaces sp ON sp.id = s.space_id "
+            "WHERE lower(trim(sp.name)) = 'shared group' ORDER BY s.id").fetchall()
+        shared_folders = gc.execute(
+            "SELECT path FROM space_folders WHERE space_id = ? ORDER BY path",
+            (shared_rows[0][0] if shared_rows else "",),
+        ).fetchall()
+        gc.close()
+        check("同名 Groups 合并成一个组且保留全部会话",
+              len(shared_rows) == 1
+              and [r[0] for r in shared_sessions] == ["s3", "s4"],
+              f"{shared_rows} {shared_sessions}")
+        check("同名 Groups 合并后目录绑定合并到保留的组",
+              [r[0] for r in shared_folders] == ["G:/shared", "G:/shared2"],
+              str(shared_folders))
 
         check("能识别会话已迁走但组留在旧账号的孤儿组",
               [r[0] for r in migrate.get_orphan_spaces(gdst)] == ["sp3"])
@@ -729,6 +756,33 @@ def unit_tests(home):
         check("repair_groups 收编孤儿组", repaired == 1 and owners == 1)
         check("没有会话的组不被误伤", migrate.get_space_counts().get(gold) == 1,
               str(migrate.get_space_counts()))
+        gc = sqlite3.connect(str(gdb))
+        dup_rows = gc.execute(
+            "SELECT id FROM spaces WHERE lower(trim(name)) = 'dup'").fetchall()
+        dup_sessions = gc.execute(
+            "SELECT s.id FROM sessions s JOIN spaces sp ON sp.id = s.space_id "
+            "WHERE lower(trim(sp.name)) = 'dup' ORDER BY s.id").fetchall()
+        gc.execute("INSERT INTO spaces VALUES ('sp9', ?, 'Extra')", (gdst,))
+        gc.execute("INSERT INTO spaces VALUES ('sp10', ?, ' extra ')", (gdst,))
+        gc.execute("INSERT INTO sessions VALUES ('s7', ?, 'sp9')", (gdst,))
+        gc.execute("INSERT INTO sessions VALUES ('s8', ?, 'sp10')", (gdst,))
+        gc.commit()
+        gc.close()
+        check("repair_groups 合并账号内同名组",
+              len(dup_rows) == 1 and [r[0] for r in dup_sessions] == ["s5", "s6"],
+              f"{dup_rows} {dup_sessions}")
+        removed, moved_sessions = migrate.merge_duplicate_groups(gdst)
+        gc = sqlite3.connect(str(gdb))
+        extra_rows = gc.execute(
+            "SELECT id FROM spaces WHERE lower(trim(name)) = 'extra'").fetchall()
+        extra_sessions = gc.execute(
+            "SELECT s.id FROM sessions s JOIN spaces sp ON sp.id = s.space_id "
+            "WHERE lower(trim(sp.name)) = 'extra' ORDER BY s.id").fetchall()
+        gc.close()
+        check("merge_duplicate_groups 合并重复组",
+              removed == 1 and moved_sessions == 1 and len(extra_rows) == 1
+              and [r[0] for r in extra_sessions] == ["s7", "s8"],
+              f"{removed} {moved_sessions} {extra_rows} {extra_sessions}")
 
         # --- 8) --rollback 与 --source 互斥；--rollback 支持 --yes ---
         env = dict(os.environ)

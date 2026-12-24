@@ -2171,14 +2171,14 @@ class Bridge:
             legacy_migrate._set_workbuddy_dir(target_path)
 
             if log_cb:
-                log_cb("🧩 Repairing Groups left behind by previous migrations...")
+                log_cb("🧩 Repairing and merging Groups...")
                 log_cb(f"   Data Directory: {target_path}")
                 log_cb(f"   Target Account: {target_uid}\n")
 
             legacy_migrate.repair_groups(target_uid)
             interceptor.flush()
             if log_cb:
-                log_cb("\n✨ Group repair completed!")
+                log_cb("\n✨ Group repair and merge completed!")
             return True
         except Exception as e:
             if log_cb:

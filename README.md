@@ -49,7 +49,7 @@ WorkBuddy 切换账号 / 重新登录 / 换了腾讯云身份后，**之前的�
 | ✅ 跨平台路径适配 | v1.4：storage.json 路径自动适配 macOS / Windows / Linux |
 | ✅ 国内版 / 国际版 | 交互式向导可选版本，或 `--intl` 参数指定国际版（`~/.workbuddy-ai`） |
 | ✅ Session 对话记录迁移 | 修改 SQLite 数据库中的 `user_id` 字段，对话记录全部回归 |
-| ✅ Groups（组）迁移 | 侧边栏 Groups 来自 `spaces` 表；迁移时同步改写 `spaces.user_id`，组和组内任务一起回到当前账号（历史遗留可用 `--repair-groups` 一键修复） |
+| ✅ Groups（组）迁移 | 侧边栏 Groups 来自 `spaces` 表；迁移时同步改写 `spaces.user_id`，**同名组合并成一个组**（会话、自动化、目录绑定全部合并，忽略大小写与多余空白）；历史遗留可用 `--repair-groups` / `--merge-groups` 一键修复与合并 |
 | ✅ Memory 长期记忆合并 | 追加式去重合并，不会丢失当前账号已有记忆 |
 | ✅ Connector MCP 连接器合并 | JSON 深度合并，目标账号已有配置保留不动 |
 | ✅ 自动备份 + 回滚 | 迁移前自动备份数据库、记忆、连接器，支持一键回滚 |
@@ -139,8 +139,11 @@ python3 scripts/migrate.py --dir ~/.workbuddy-ai
 # 回滚到指定备份
 python3 scripts/migrate.py --rollback <TAG>
 
-# 修复历史迁移遗留：Groups 的会话已迁到当前账号，但组仍挂在旧账号下
+# 修复历史迁移遗留：收编仍挂在旧账号下的 Groups，并合并同名组
 python3 scripts/migrate.py --repair-groups --target <USER_ID>
+
+# 只合并当前账号内同名的 Groups（会话全部保留在一个组里）
+python3 scripts/migrate.py --merge-groups --target <USER_ID>
 
 # 迁移完成后自动重启 WorkBuddy 客户端（macOS），会话列表立即刷新
 python3 scripts/migrate.py --source <USER_ID> --yes --restart
@@ -154,7 +157,7 @@ python3 scripts/migrate.py --source <USER_ID> --yes --restart
 | 数据类型 | 存储位置 | 隔离方式 | 是否迁移 | 迁移策略 |
 |:---|:---|:---|:---:|:---|
 | Session 对话记录 | `workbuddy.db` sessions 表 | `user_id` 字段 | ✅ | UPDATE user_id |
-| Groups（侧边栏分组） | `workbuddy.db` spaces 表（`sessions.space_id` 指向它） | `user_id` 字段 | ✅ | UPDATE spaces.user_id，组内会话随 `space_id` 一起恢复 |
+| Groups（侧边栏分组） | `workbuddy.db` spaces 表（`sessions.space_id` 指向它） | `user_id` 字段 | ✅ | 迁移 `spaces.user_id`；同名组（忽略大小写/多余空白）合并成一个组，会话/`automations.space_id`/`space_folders` 一并合并，重复的 spaces 行删除 |
 | 长期记忆 Memory | `~/.workbuddy/memory/{uid}_memory.md` | 按文件名 | ✅ | 追加去重合并 |
 | Connector 连接器配置 | `~/.workbuddy/connectors/{uid}/mcp.json` | 按子目录 | ✅ | JSON 深度合并 |
 | **云端通道映射** | `edge-sync-mapping*.db` 的 `msg_channel` | 按 `convmsg:{uid}` 记账 | ✅ **v1.6.3 新增** | 删除旧账号的映射行，让 EdgeSync 按新账号通道重传（回滚时从备份还原） |
@@ -397,7 +400,11 @@ A: Session 的 `user_id` 被改为新账号，所以在旧账号的 UI 下不可
 
 **Q: 迁移后对话都过来了，但左侧 Groups（组）不见了，组里显示 “No tasks yet”？**
 
-A: 这是旧版本只迁移了 `sessions.user_id`、没有迁移 `spaces.user_id` 导致的：会话已经归到新账号，但组本身还挂在旧账号下，侧栏按组所属账号过滤时就看不到。当前版本会在合并时一起迁移 Groups；已经迁过的数据可用 `python3 scripts/migrate.py --repair-groups --target <当前uid>`（或 GUI 里的 **🧩 Repair Groups** 按钮）一次性收编，然后重启 WorkBuddy。只会收编「组内会话已经属于目标账号」的组，不会误动其他账号还没迁移的组。
+A: 这是旧版本只迁移了 `sessions.user_id`、没有迁移 `spaces.user_id` 导致的：会话已经归到新账号，但组本身还挂在旧账号下，侧栏按组所属账号过滤时就看不到。当前版本会在合并时一起迁移 Groups，并把同名组合并成一个组；已经迁过的数据可用 `python3 scripts/migrate.py --repair-groups --target <当前uid>`（或 GUI 里的 **🧩 Repair & Merge Groups** 按钮）一次性收编并合并同名组，然后重启 WorkBuddy。只会收编「组内会话已经属于目标账号」的组，不会误动其他账号还没迁移的组。
+
+**Q: 合并账号后两个账号里同名的组变成了两个组？**
+
+A: 现在合并时会把同名的组合并成一个组（忽略大小写和多余空白）：两个组里的对话、自动化（`automations.space_id`）和目录绑定（`space_folders`）都会归到保留下来的那个组下，重复的组被删除；如果当前账号里已经存在同名的重复组，也会一并合并成一个。历史遗留的重复组可以用 `python3 scripts/migrate.py --merge-groups --target <当前uid>`（或 `--repair-groups`、GUI 的 **🧩 Repair & Merge Groups** / **Repair & Merge Groups** 按钮）合并，改动前会自动备份，可 `--rollback` 还原。合并结果需重启 WorkBuddy 后生效。
 
 **Q: 支持双向迁移吗？**
 
@@ -1113,6 +1120,26 @@ Notes:
   License 1.1. The license text ships in `rust_app/assets/fonts/OFL.txt`.
 
 ### Changelog
+
+#### WorkBuddy Quest 1.0.4 (2026-12-24)
+
+- **Merge same-name Groups during account merge**: when merging accounts, Groups
+  with the same name (matched case-insensitively with collapsed whitespace) are
+  now combined into one Group instead of creating two separate Groups. All
+  conversations (`sessions.space_id`), automations (`automations.space_id`) and
+  folder bindings (`space_folders`) are re-pointed to the surviving Group;
+  metadata such as pinned state, folder paths and timestamps are merged, and
+  the duplicate `spaces` rows are removed. A user-created Group is preferred as
+  the survivor over auto-seeded ones, then the target account's own Group, then
+  the one with the most conversations. Existing same-name duplicates inside the
+  target account are consolidated as well.
+- **Repair & merge Groups for existing duplicates**: `--repair-groups` (GUI /
+  Rust **Repair & Merge Groups**) now also merges same-name Groups after
+  adopting orphaned ones, and the new `--merge-groups` command (plus
+  `migrate::merge_duplicate_groups` / `merge_duplicate_groups`) merges
+  duplicate-name Groups on demand. Every group change writes a database backup
+  first, so it can be restored with `--rollback`. `--diagnose` now reports
+  duplicate-name Groups and the matching fix command.
 
 #### WorkBuddy Quest 1.0.3 (2026-12-24)
 
