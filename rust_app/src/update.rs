@@ -16,9 +16,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::paths;
 
-pub const GITHUB_REPO: &str = "xiaoliuzhuan666/workbuddy-account-migrate";
+pub const GITHUB_REPO: &str = "Astra123489/workbuddy-account-migrate";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const RELEASES_PAGE: &str = "https://github.com/xiaoliuzhuan666/workbuddy-account-migrate/releases";
+pub const RELEASES_PAGE: &str =
+    "https://github.com/Astra123489/workbuddy-account-migrate/releases";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]

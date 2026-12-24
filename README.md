@@ -955,8 +955,9 @@ workbuddy-quest --update                  # download, verify and install the lat
 
 #### Automatic updates from GitHub Releases
 
-WorkBuddy Quest checks the project's GitHub Releases for a newer semantic
-version and can update itself on every device without manual reinstalls. The
+WorkBuddy Quest checks the GitHub Releases in
+`Astra123489/workbuddy-account-migrate` for a newer semantic version and can
+update itself on every device without manual reinstalls. The
 check uses the GitHub Releases API first and falls back to the public
 `/releases/latest` redirect when the API is rate-limited. Release tags must
 match `rust_app/Cargo.toml` (for example `v1.2.0`); versions are compared

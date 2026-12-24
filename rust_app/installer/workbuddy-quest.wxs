@@ -16,7 +16,7 @@
                   DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/xiaoliuzhuan666/workbuddy-account-migrate" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Astra123489/workbuddy-account-migrate" />
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLDIR" />
 
     <Icon Id="WorkBuddyQuest.ico" SourceFile="assets\workbuddy-quest.ico" />

@@ -971,7 +971,7 @@ fn about_modal(app: &mut QuestApp, ctx: &egui::Context) {
     let mut copy_release = false;
     let mut do_check = false;
     let mut do_install = false;
-    let repo = "https://github.com/xiaoliuzhuan666/workbuddy-account-migrate";
+    let repo = "https://github.com/Astra123489/workbuddy-account-migrate";
 
     modal_area(ctx, "wb_modal_about", 660.0, |ui| {
         modal_header(
