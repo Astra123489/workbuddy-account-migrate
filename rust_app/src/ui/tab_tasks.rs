@@ -378,9 +378,7 @@ impl QuestApp {
                 self.push_toast(
                     ToastKind::Success,
                     "Copied to clipboard",
-                    format!("{} TaskCreate command(s) copied.", self.task_commands.len()),
-                    0,
-                );
+                    format!("{} TaskCreate command(s) copied.", self.task_commands.len()));
             }
             if clear_clicked {
                 self.task_commands.clear();
