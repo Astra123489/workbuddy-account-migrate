@@ -316,6 +316,7 @@ impl QuestApp {
                             self.backups_loaded = false;
                             self.tasks_loaded = false;
                             self.credits_loaded = false;
+                            self.refresh_credits(false);
                         } else {
                             failed(self, &summary);
                         }

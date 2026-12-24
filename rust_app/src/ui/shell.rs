@@ -71,8 +71,71 @@ fn quest_nav_node(ui: &mut Ui, tab: Tab, selected: bool, _is_last: bool) -> bool
 }
 
 impl QuestApp {
+    /// Current account email, formatted credit balance and availability.
+    fn current_account_summary(&self) -> (String, String, Option<bool>) {
+        let mut uid = String::new();
+        let mut email = String::new();
+        if let Some(diag) = &self.diag {
+            if let Some(acc) = diag
+                .accounts
+                .iter()
+                .find(|a| a.is_current)
+                .or_else(|| {
+                    diag.accounts
+                        .iter()
+                        .find(|a| !diag.client_login_uid.is_empty() && a.user_id == diag.client_login_uid)
+                })
+            {
+                uid = acc.user_id.clone();
+                email = acc.email.clone();
+            }
+            if uid.is_empty() {
+                uid = diag.client_login_uid.clone();
+            }
+            if email.is_empty() && !diag.client_nickname.is_empty() {
+                email = diag.client_nickname.clone();
+            }
+        }
+        if uid.is_empty() || email.is_empty() {
+            if let Some(decision) = &self.router_decision {
+                if uid.is_empty() {
+                    uid = json_text(decision, "current_uid");
+                }
+                if email.is_empty() {
+                    email = json_text(decision, "current_email");
+                }
+            }
+        }
+        if email.is_empty() {
+            email = uid.clone();
+        }
+        let credit = self.credits.iter().find(|c| c.uid == uid);
+        let available = credit.and_then(|c| {
+            if !c.balance_ok {
+                return None;
+            }
+            let cleaned: String = c
+                .balance
+                .chars()
+                .filter(|ch| ch.is_ascii_digit() || *ch == '.')
+                .collect();
+            cleaned.parse::<f64>().ok().map(|value| value > 0.0)
+        });
+        let balance_text = match credit {
+            Some(c) if c.balance_ok && !c.balance.trim().is_empty() => {
+                format!("{} credits left", c.balance.trim())
+            }
+            Some(c) if !c.balance_ok && !c.balance_error.trim().is_empty() => {
+                "Credits unavailable".to_string()
+            }
+            _ => "Credits loading…".to_string(),
+        };
+        (email, balance_text, available)
+    }
+
     // ------------------------------------------------------------- top HUD
     fn top_hud(&mut self, root: &mut Ui) {
+        let (account_email, balance_text, available) = self.current_account_summary();
         egui::Panel::top("wb_top_hud")
             .resizable(false)
             .exact_size(60.0)
@@ -100,6 +163,41 @@ impl QuestApp {
                     });
                     ui.add_space(10.0);
                     ui.separator();
+                    ui.add_space(4.0);
+                    if account_email.is_empty() {
+                        ui.label(
+                            RichText::new("No active account detected")
+                                .font(font_regular(12.0))
+                                .color(MUTED),
+                        );
+                    } else {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(truncate(&account_email, 34))
+                                        .font(font_bold(12.5))
+                                        .color(NORI_TEXT_STRONG),
+                                )
+                                .on_hover_text(&account_email);
+                                let (state_label, state_color, state_icon) = match available {
+                                    Some(true) => ("Available", GREEN, Icon::Check),
+                                    Some(false) => ("Exhausted", DANGER, Icon::Warning),
+                                    None => ("Unknown", MUTED, Icon::Info),
+                                };
+                                let _ = pill_icon(ui, state_icon, state_label, state_color);
+                            });
+                            ui.label(
+                                RichText::new(&balance_text)
+                                    .font(font_regular(11.0))
+                                    .color(match available {
+                                        Some(true) => NORI_ACCENT_SOFT,
+                                        Some(false) => NORI_DANGER_TEXT,
+                                        None => MUTED,
+                                    }),
+                            );
+                        });
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (status, color) = if !self.process_checked {
                             ("Client unknown", MUTED)

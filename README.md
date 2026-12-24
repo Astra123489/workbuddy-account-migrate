@@ -1125,6 +1125,13 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.1.2 (2026-12-24)
+
+- **Top bar shows the current account**: email, remaining paid credits and an
+  Available / Exhausted / Unknown badge, refreshed on startup, credit refresh
+  and after an account switch. The balance line turns accent green when credits
+  remain and danger red when the balance is zero or below.
+
 #### WorkBuddy Quest 1.1.1 (2026-12-24)
 
 - **Removed gamification UI**: no more XP, levels, streaks, Daily Quests card,
