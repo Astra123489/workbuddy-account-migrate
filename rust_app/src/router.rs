@@ -228,17 +228,18 @@ impl RouterConfig {
         Self::from_dict(&data)
     }
 
-    pub fn save(&self) {
-        self.save_to(&paths::router_config_file());
+    pub fn save(&self) -> Result<(), String> {
+        self.save_to(&paths::router_config_file())
     }
 
-    pub fn save_to(&self, path: &Path) {
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::write(path, text);
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("could not encode router settings: {e}"))?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
         }
+        fs::write(path, text).map_err(|e| format!("could not write {}: {e}", path.display()))
     }
 }
 
@@ -333,11 +334,11 @@ impl RouterState {
         }
     }
 
-    pub fn save(&self) {
-        self.save_to(&paths::router_state_file());
+    pub fn save(&self) -> Result<(), String> {
+        self.save_to(&paths::router_state_file())
     }
 
-    pub fn save_to(&self, path: &Path) {
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
         let start = self.history.len().saturating_sub(200);
         let payload = json!({
             "last_switch": self.last_switch,
@@ -346,12 +347,13 @@ impl RouterState {
             "credit_exhausted": self.credit_exhausted,
             "using_free": self.using_free,
         });
-        if let Ok(text) = serde_json::to_string_pretty(&payload) {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::write(path, text);
+        let text = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("could not encode router state: {e}"))?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
         }
+        fs::write(path, text).map_err(|e| format!("could not write {}: {e}", path.display()))
     }
 
     /// Number of switches since local midnight.
@@ -927,9 +929,15 @@ impl AccountRouter {
             .map(|c| c.quota.credit_exhausted)
             .unwrap_or(false);
 
-        // A credit fallback is only meaningful while the free quota is still
-        // exhausted.  Once the free quota resets, allow a future fallback.
-        if self.state.using_credit.contains_key(&current_uid) && !free_needs_switch {
+        // In free-quota routing a credit fallback is only meaningful while the
+        // free quota is still exhausted; once it resets, allow a future
+        // fallback.  In credit routing the mark means the account runs the
+        // paid model, so keep it until the balance recovers or another account
+        // takes over.
+        if !credit_mode
+            && self.state.using_credit.contains_key(&current_uid)
+            && !free_needs_switch
+        {
             self.state.using_credit.remove(&current_uid);
             self.save_state();
         }
@@ -964,13 +972,15 @@ impl AccountRouter {
 
         // Live credit balances are consulted only when credits decide the
         // outcome: credit routing, an active paid-credit fallback, an opted-in
-        // fallback, or a free quota that is exhausted on every account.
+        // fallback, a free quota that is exhausted on every account, or a
+        // credit-exhausted 429 on the tracked model.
         let wants_credit_balance = credit_mode
             || using_credit
-            || (free_needs_switch
-                && paid_id.is_some()
-                && (self.config.uses_credits_for(&current_uid)
-                    || free_candidates.is_empty()));
+            || (paid_id.is_some()
+                && (current_credit_exhausted
+                    || (free_needs_switch
+                        && (self.config.uses_credits_for(&current_uid)
+                            || free_candidates.is_empty()))));
         let live_balances = if wants_credit_balance && !current_uid.is_empty() {
             self.live_credit_balances()
         } else {
@@ -1229,7 +1239,13 @@ impl AccountRouter {
                 }
             }
         } else {
-            if !free_needs_switch {
+            // In free-quota routing the client can still be refused for the
+            // tracked model when it falls back to paid credits and the
+            // account's balance is empty: the log then carries a
+            // `quota_balance_exhausted` 429 instead of a free-quota error.
+            // Treat that as an exhausted account too, so the router rotates.
+            let credit_blocked = !using_credit && current_credit_exhausted;
+            if !free_needs_switch && !credit_blocked {
                 let reason = if let Some(rem) = remaining {
                     format!("{model_name} still has {rem} request(s) left.")
                 } else {
@@ -1355,6 +1371,10 @@ impl AccountRouter {
                         format!(
                             "{model_name} free quota is exhausted on {current_email}; no conversation was found to switch to {fallback_name}, rotating accounts."
                         )
+                    } else if credit_blocked {
+                        format!(
+                            "{model_name} was refused on {current_email} because its paid credits are exhausted; rotating accounts."
+                        )
                     } else if capped {
                         let mut r =
                             format!("{model_name} reported a quota error on {current_email}");
@@ -1421,6 +1441,10 @@ impl AccountRouter {
                             format!(
                                 "{model_name} free quota is exhausted on every saved account; no conversation was found to switch to {pname} on {current_email}, switching to another funded account."
                             )
+                        } else if credit_blocked && !free_needs_switch {
+                            format!(
+                                "{model_name} was refused on {current_email} because its paid credits are exhausted; switching to a funded account for {pname}."
+                            )
                         } else if current_below_min {
                             format!(
                                 "{model_name} free quota is exhausted on every saved account; {current_email} has fewer than {min_credit_text} credits, switching to a funded account for {pname}."
@@ -1437,13 +1461,16 @@ impl AccountRouter {
                         skipped = credit_skipped;
                         credit_trigger_event = None;
                     } else {
-                        set_stay(
-                            &mut base,
-                            "none",
+                        let reason = if credit_blocked && !free_needs_switch {
+                            format!(
+                                "{model_name} was refused on {current_email} because its paid credits are exhausted and no saved account has at least {min_credit_text} credits."
+                            )
+                        } else {
                             format!(
                                 "{model_name} free quota is exhausted on every saved account and no account has at least {min_credit_text} credits."
-                            ),
-                        );
+                            )
+                        };
+                        set_stay(&mut base, "none", reason);
                         base["skipped"] = json!(credit_skipped);
                         return base;
                     }
@@ -1620,7 +1647,7 @@ impl AccountRouter {
                 "session_id": sid,
                 "ok": ok,
             }));
-            state.save();
+            let _ = state.save();
         });
     }
 
@@ -1728,7 +1755,7 @@ impl AccountRouter {
             "session_id": session_id,
             "to_model": target_model,
         }));
-        self.state.save();
+        let _ = self.state.save();
 
         if launched && self.config.restart_app && can_continue {
             self.start_continue_worker(session_id, self.config.debug_port);
@@ -1845,7 +1872,7 @@ impl AccountRouter {
             "session_id": session_id,
             "to_model": target_model,
         }));
-        self.state.save();
+        let _ = self.state.save();
 
         if launched && self.config.restart_app && can_continue {
             self.start_continue_worker(session_id, self.config.debug_port);
@@ -2084,7 +2111,7 @@ impl AccountRouter {
             "full_merge": merge_completed,
             "merge": merge_msg,
         }));
-        self.state.save();
+        let _ = self.state.save();
 
         if launched && self.config.restart_app && can_continue && !session_id.is_empty() {
             let port = self.config.debug_port;
@@ -2203,7 +2230,7 @@ impl AccountRouter {
                     } else {
                         self.state.using_credit.remove(&target_uid);
                     }
-                    self.state.save();
+                    let _ = self.state.save();
                 }
                 decision["switch_ok"] = json!(ok);
                 decision["switch_message"] = json!(msg);
@@ -2453,7 +2480,7 @@ mod tests {
         cfg.safety_margin = 2;
         cfg.max_switches_per_day = 4;
         cfg.dry_run = true;
-        cfg.save_to(&path);
+        cfg.save_to(&path).unwrap();
         let loaded = RouterConfig::load_from(&path);
         assert_eq!(loaded, cfg);
         assert_eq!(
@@ -2483,7 +2510,7 @@ mod tests {
         assert_eq!(state.switch_count_today(), 3);
         assert_eq!(state.switch_count_last_day(), 3);
 
-        state.save_to(&path);
+        state.save_to(&path).unwrap();
         let loaded = RouterState::load_from(&path);
         assert_eq!(loaded.history.len(), 6);
         assert!((loaded.last_switch["uid1"] - now).abs() < 1e-6);
@@ -2494,7 +2521,7 @@ mod tests {
         credit_state.using_credit.insert("uid1".to_string(), now);
         credit_state.credit_exhausted.insert("uid2".to_string(), now);
         credit_state.using_free.insert("uid3".to_string(), now);
-        credit_state.save_to(&path);
+        credit_state.save_to(&path).unwrap();
         let loaded = RouterState::load_from(&path);
         assert_eq!(loaded.using_credit.get("uid1"), Some(&now));
         assert_eq!(loaded.credit_exhausted.get("uid2"), Some(&now));
@@ -2503,7 +2530,7 @@ mod tests {
         // History is capped at 200 entries when saved.
         let mut big = RouterState::default();
         big.history = (0..250).map(|i| json!({"ts": i, "to": "x"})).collect();
-        big.save_to(&path);
+        big.save_to(&path).unwrap();
         let capped = RouterState::load_from(&path);
         assert_eq!(capped.history.len(), 200);
         assert_eq!(capped.history[0]["ts"], json!(50));
@@ -2918,6 +2945,71 @@ mod tests {
         assert_eq!(decision["target_model"], json!("deepseek-v4.1-flash"));
         assert!(decision["reason"].as_str().unwrap().contains("balance 0"));
         assert!(router.state.credit_exhausted.contains_key("cur"));
+    }
+
+    #[test]
+    fn free_mode_credit_429_on_tracked_model_rotates_accounts() {
+        // The client fell back to paid credits for the tracked free model and
+        // was refused with quota_balance_exhausted (no free-quota cap file was
+        // written), so the snapshot still looks available.
+        let accounts = vec![
+            test_snapshot("cur", false, true),
+            test_snapshot("other", false, false),
+        ];
+        let credits = vec![
+            test_credit("cur", "0", true),
+            test_credit("other", "40", true),
+        ];
+        let (mut router, _) = test_router(MODE_FREE_QUOTA, accounts, credits);
+
+        let decision = router.evaluate();
+        assert_eq!(decision["action"], json!("switch"));
+        assert_eq!(decision["trigger"], json!("free_quota"));
+        assert_eq!(decision["target_uid"], json!("other"));
+        assert_eq!(decision["target_model"], json!("deepseek-v4.1-flash"));
+        assert!(decision["reason"]
+            .as_str()
+            .unwrap()
+            .contains("paid credits are exhausted"));
+    }
+
+    #[test]
+    fn free_mode_credit_429_without_free_candidates_switches_to_funded_account() {
+        let accounts = vec![
+            test_snapshot("cur", false, true),
+            test_snapshot("rich", true, false),
+        ];
+        let credits = vec![
+            test_credit("cur", "0", true),
+            test_credit("rich", "40", true),
+        ];
+        let (mut router, _) = test_router(MODE_FREE_QUOTA, accounts, credits);
+
+        let decision = router.evaluate();
+        assert_eq!(decision["action"], json!("switch"));
+        assert_eq!(decision["trigger"], json!("free_quota"));
+        assert_eq!(decision["target_uid"], json!("rich"));
+        assert_eq!(decision["target_model"], json!("deepseek-v4.1-flash-sg"));
+        assert_eq!(decision["credit_target"], json!(true));
+    }
+
+    #[test]
+    fn credit_mode_keeps_using_credit_mark_when_free_quota_is_available() {
+        let accounts = vec![
+            test_snapshot("cur", false, false),
+            test_snapshot("rich", false, false),
+        ];
+        let credits = vec![
+            test_credit("cur", "50", true),
+            test_credit("rich", "40", true),
+        ];
+        let (mut router, _) = test_router(MODE_CREDIT, accounts, credits);
+        router.state.using_credit.insert("cur".to_string(), now_secs());
+
+        let decision = router.evaluate();
+        assert_eq!(decision["action"], json!("stay"));
+        assert_eq!(decision["using_credit"], json!(true));
+        assert!(router.state.using_credit.contains_key("cur"));
     }
 
     #[test]

@@ -48,7 +48,17 @@ impl QuestApp {
     fn persist_router_config(&mut self) {
         self.router_cfg.edition = self.edition.as_str().to_string();
         self.router_cfg.custom_dir = self.custom_dir_opt().unwrap_or_default();
-        self.router_cfg.save();
+        if let Err(e) = self.router_cfg.save() {
+            // Never fail silently: an unwritable app folder used to drop the
+            // routing mode and monitor setting on every launch.
+            let msg = format!(
+                "Router settings could not be saved ({e}). Changes apply to this session only."
+            );
+            if self.router_error.as_deref() != Some(msg.as_str()) {
+                self.router_error = Some(msg.clone());
+                self.push_log(&msg);
+            }
+        }
         if let Ok(mut shared) = self.shared_cfg.lock() {
             *shared = self.router_cfg.clone();
         }

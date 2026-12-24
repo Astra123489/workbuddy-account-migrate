@@ -1156,6 +1156,58 @@ def router_tests(check, root):
               str({k: decision.get(k) for k in
                    ("action", "trigger", "target_uid", "target_model", "skipped")}))
 
+        # Credit routing keeps the "using paid model" mark even while the free
+        # quota is available (the mark tracks the paid model, not a fallback).
+        credit_acc_list[0] = mk_model_acc("cur", remaining=None, credit_exhausted=False)
+        credit_router.state.credit_exhausted = {}
+        credit_router.state.using_credit = {"cur": time.time()}
+        credit_router._credit_provider = lambda saved: [
+            mk_credit("cur", "50"), mk_credit("dead", "0"), mk_credit("other", "40"),
+        ]
+        credit_router.invalidate_credit_cache()
+        decision = credit_router.evaluate()
+        check("credit mode keeps using_credit mark when free quota is available",
+              decision.get("action") == "stay"
+              and decision.get("using_credit") is True
+              and "cur" in credit_router.state.using_credit,
+              str({k: decision.get(k) for k in ("action", "using_credit", "reason")}))
+        credit_router._credit_provider = None
+        credit_router.invalidate_credit_cache()
+        credit_router.state.using_credit = {}
+
+        # Free-quota routing: a credit-exhausted 429 on the tracked model (the
+        # client fell back to paid credits and the balance is empty) must also
+        # rotate even though the free-quota snapshot still looks available.
+        fb_cfg = ar.RouterConfig(
+            model="deepseek-v4.1-flash", mode="free_quota",
+            custom_dir=credit_tmp_str, resume_session=False, dry_run=True,
+        )
+        fb_router = ar.AccountRouter(fb_cfg)
+        fb_router.state.save = lambda *a, **k: None  # type: ignore[assignment]
+        fb_router.current_account = lambda: ("cur", "cur@x")  # type: ignore[assignment]
+        fb_acc = [
+            mk_model_acc("cur", remaining=None, credit_exhausted=True),
+            mk_model_acc("other", remaining=None, credit_exhausted=False),
+        ]
+        fb_router.accounts = lambda: fb_acc  # type: ignore[assignment]
+        fb_router.state.history = []
+        fb_router.state.last_switch = {}
+        fb_router.state.using_credit = {}
+        fb_router.state.credit_exhausted = {}
+        fb_router._credit_provider = lambda saved: [
+            mk_credit("cur", "0"), mk_credit("other", "40"),
+        ]
+        decision = fb_router.evaluate()
+        check("free mode credit 429 on tracked model rotates accounts",
+              decision.get("action") == "switch"
+              and decision.get("trigger") == "free_quota"
+              and decision.get("target_uid") == "other"
+              and decision.get("target_model") == "deepseek-v4.1-flash"
+              and "paid credits are exhausted" in decision.get("reason", ""),
+              str({k: decision.get(k) for k in
+                   ("action", "trigger", "target_uid", "target_model", "reason")}))
+        fb_router._credit_provider = None
+
         # Live credit balance: a zero balance is an exhaustion signal even
         # without a 429 in the client log, and zero-balance candidates are
         # skipped instead of being rotated onto.

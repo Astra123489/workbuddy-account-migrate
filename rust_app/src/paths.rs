@@ -127,11 +127,30 @@ pub fn app_root() -> PathBuf {
 }
 
 fn looks_like_project_root(path: &Path) -> bool {
-    path.join("gui_app").is_dir()
-        || path.join("scripts").is_dir()
-        || path.join("saved_accounts").is_dir()
-        || (path.join("auto_router_config.json").is_file()
-            && path.join("account_labels.json").is_file())
+    // A drive root (`C:\`, `D:\`) is never the toolkit checkout.  Machines
+    // commonly have folders like `C:\Scripts` or `C:\saved_accounts` at the
+    // root; matching those used to hijack `app_root()` for the installed app
+    // (its working directory is under the user profile), which sent the router
+    // config/state to an unwritable drive root and made routing mode reset to
+    // free-quota on every launch.
+    if path.parent().is_none() {
+        return false;
+    }
+    let gui = path.join("gui_app").is_dir();
+    let scripts = path.join("scripts").is_dir();
+    let rust = path.join("rust_app").is_dir();
+    let saved = path.join("saved_accounts").is_dir();
+    // A real checkout carries the Python GUI plus the scripts or Rust app; a
+    // bare folder with a similar name at the drive root does not.
+    if gui && (scripts || rust) {
+        return true;
+    }
+    if saved && scripts && path.join("gui_app").is_dir() {
+        return true;
+    }
+    // A previously saved app directory (config + labels side by side).
+    path.join("auto_router_config.json").is_file()
+        && path.join("account_labels.json").is_file()
 }
 
 /// User home, overridable with `WORKBUDDY_MIGRATE_HOME` (used by fixtures).
@@ -538,5 +557,32 @@ mod tests {
         assert_eq!(roots.len(), 2);
         assert!(roots[0].ends_with(".workbuddy-ai/projects")
             || roots[0].ends_with(".workbuddy-ai\\projects"));
+    }
+
+    #[test]
+    fn project_root_requires_the_toolkit_checkout_not_a_drive_root() {
+        // Folders like C:\Scripts or C:\saved_accounts at a drive root must
+        // never be mistaken for the toolkit checkout.
+        let drive_like = TempDir::new("paths_drive_like");
+        std::fs::create_dir_all(drive_like.join("scripts")).unwrap();
+        std::fs::create_dir_all(drive_like.join("saved_accounts")).unwrap();
+        assert!(!looks_like_project_root(drive_like.path()));
+
+        // A real checkout has the Python GUI plus scripts or the Rust app.
+        let checkout = TempDir::new("paths_checkout");
+        std::fs::create_dir_all(checkout.join("gui_app")).unwrap();
+        std::fs::create_dir_all(checkout.join("scripts")).unwrap();
+        assert!(looks_like_project_root(checkout.path()));
+
+        let rust_checkout = TempDir::new("paths_rust_checkout");
+        std::fs::create_dir_all(rust_checkout.join("gui_app")).unwrap();
+        std::fs::create_dir_all(rust_checkout.join("rust_app")).unwrap();
+        assert!(looks_like_project_root(rust_checkout.path()));
+
+        // A previously saved app directory (config + labels) also qualifies.
+        let app_dir = TempDir::new("paths_app_dir");
+        std::fs::write(app_dir.join("auto_router_config.json"), "{}").unwrap();
+        std::fs::write(app_dir.join("account_labels.json"), "{}").unwrap();
+        assert!(looks_like_project_root(app_dir.path()));
     }
 }

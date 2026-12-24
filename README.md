@@ -1125,6 +1125,29 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.1.4 (2026-12-24)
+
+- **Fixed "Auto router on credit" never sticking / never switching**: the
+  installed app resolved its app root to `C://` whenever its working directory
+  was under the user profile, because `C://Scripts` and `C://saved_accounts`
+  matched the loose project-root probe. Router config and state were then read
+  from / written to the drive root (`C://auto_router_config.json`), where
+  saving silently failed — so the routing mode fell back to free-quota on every
+  launch and the monitor did not auto-resume. Project-root detection now
+  requires the real checkout layout (`gui_app` + `scripts`/`rust_app`, or a
+  saved app folder with config + labels) and never accepts a drive root; the
+  installed app uses its own folder (`%LOCALAPPDATA%\WorkBuddy Quest`) for
+  config, state, labels, saved accounts and logs. Config/state save failures
+  are reported in the Router tab instead of being swallowed.
+- **Free-quota routing now reacts to a credit-exhausted 429 on the tracked
+  model**: when the client falls back to paid credits for the tracked free
+  model and the balance is empty (a `quota_balance_exhausted` 429 with no
+  free-quota cap file), the account is treated as exhausted and the router
+  rotates to another free-quota account or a funded account instead of staying.
+- **Credit routing keeps the "using paid model" mark** while the free quota is
+  available, so the paid-model window is tracked from the switch time until the
+  balance recovers or another account takes over.
+
 #### WorkBuddy Quest 1.1.3 (2026-12-24)
 
 - **Merged Accounts & Credits table** (candidate 02 — Grouped two-tier header):

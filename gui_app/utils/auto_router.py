@@ -916,9 +916,16 @@ class AccountRouter:
             (current or {}).get("quota", {}).get("credit_exhausted")
         )
 
-        # A credit fallback is only meaningful while the free quota is still
-        # exhausted.  Once the free quota resets, allow a future fallback.
-        if current_uid in self.state.using_credit and not free_needs_switch:
+        # In free-quota routing a credit fallback is only meaningful while the
+        # free quota is still exhausted; once it resets, allow a future
+        # fallback.  In credit routing the mark means the account runs the
+        # paid model, so keep it until the balance recovers or another account
+        # takes over.
+        if (
+            not credit_mode
+            and current_uid in self.state.using_credit
+            and not free_needs_switch
+        ):
             self.state.using_credit.pop(current_uid, None)
             self.state.save()
         using_credit = current_uid in self.state.using_credit
@@ -944,14 +951,23 @@ class AccountRouter:
 
         # Live credit balances are consulted only when credits decide the
         # outcome: credit routing, an active paid-credit fallback, an opted-in
-        # fallback, or a free quota that is exhausted on every account.
+        # fallback, a free quota that is exhausted on every account, or a
+        # credit-exhausted 429 on the tracked model.
         wants_credit_balance = bool(
             credit_mode
             or using_credit
             or (
-                free_needs_switch
-                and paid_id
-                and (self.config.uses_credits_for(current_uid) or not free_candidates)
+                paid_id
+                and (
+                    current_credit_exhausted
+                    or (
+                        free_needs_switch
+                        and (
+                            self.config.uses_credits_for(current_uid)
+                            or not free_candidates
+                        )
+                    )
+                )
             )
         )
         live_balances: Dict[str, Dict[str, Any]] = {}
@@ -1164,7 +1180,13 @@ class AccountRouter:
                         "skipped": credit_skipped,
                     }
         else:
-            if not free_needs_switch:
+            # In free-quota routing the client can still be refused for the
+            # tracked model when it falls back to paid credits and the
+            # account's balance is empty: the log then carries a
+            # ``quota_balance_exhausted`` 429 instead of a free-quota error.
+            # Treat that as an exhausted account too, so the router rotates.
+            credit_blocked = (not using_credit) and current_credit_exhausted
+            if not free_needs_switch and not credit_blocked:
                 if remaining is not None:
                     reason = f"{model_name} still has {remaining} request(s) left."
                 else:
@@ -1269,6 +1291,11 @@ class AccountRouter:
                             f"{model_name} free quota is exhausted on {current_email}; "
                             f"no conversation was found to switch to {fallback_name}, rotating accounts."
                         )
+                    elif credit_blocked:
+                        reason = (
+                            f"{model_name} was refused on {current_email} because its "
+                            "paid credits are exhausted; rotating accounts."
+                        )
                     elif capped:
                         reason = f"{model_name} reported a quota error on {current_email}"
                         reset = current_state.get("reset_friendly")
@@ -1329,6 +1356,11 @@ class AccountRouter:
                                 f"no conversation was found to switch to {pname} on {current_email}, "
                                 "switching to another funded account."
                             )
+                        elif credit_blocked and not free_needs_switch:
+                            reason = (
+                                f"{model_name} was refused on {current_email} because its "
+                                f"paid credits are exhausted; switching to a funded account for {pname}."
+                            )
                         elif current_below_min:
                             reason = (
                                 f"{model_name} free quota is exhausted on every saved account; "
@@ -1348,13 +1380,21 @@ class AccountRouter:
                         skipped = credit_skipped
                         credit_trigger_event = None
                     else:
+                        if credit_blocked and not free_needs_switch:
+                            reason = (
+                                f"{model_name} was refused on {current_email} because its "
+                                f"paid credits are exhausted and no saved account has at "
+                                f"least {min_credit_text} credits."
+                            )
+                        else:
+                            reason = (
+                                f"{model_name} free quota is exhausted on every saved account "
+                                f"and no account has at least {min_credit_text} credits."
+                            )
                         return {
                             **base,
                             "action": "none",
-                            "reason": (
-                                f"{model_name} free quota is exhausted on every saved account "
-                                f"and no account has at least {min_credit_text} credits."
-                            ),
+                            "reason": reason,
                             "skipped": credit_skipped,
                         }
 
