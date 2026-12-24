@@ -1125,6 +1125,23 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.1.3 (2026-12-24)
+
+- **Merged Accounts & Credits table** (candidate 02 — Grouped two-tier header):
+  the separate "Saved Accounts & Quota" and "Daily Credits & Check-in" tables in
+  the Auto Account Router tab are now one table with a two-tier header —
+  **Identity** (Account, Active), **Free quota** (State, Remaining, Resets,
+  Evidence), **Paid credits** (Balance, Plan) and **Daily check-in** (Checked in
+  today, Check-in state, Streak, Daily credit) plus a Detail column. Each
+  account appears once with its free-quota state, paid balance and check-in
+  status side by side; the active account row is accent-tinted and rows show a
+  soft hover wash, hairline separators, avatars and Nori badges. The table
+  scrolls horizontally when the window is narrow.
+- **Total credits summary**: a stat strip above the table shows the sum of all
+  known paid credit balances across saved accounts ("Total credits", e.g.
+  `3,890.69 cr`), plus how many accounts have free quota available for the
+  tracked model and how many checked in today.
+
 #### WorkBuddy Quest 1.1.2 (2026-12-24)
 
 - **Top bar shows the current account**: email, remaining paid credits and an

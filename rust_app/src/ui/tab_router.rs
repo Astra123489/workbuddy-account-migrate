@@ -1,5 +1,5 @@
-//! Auto Account Router & Credits tab: settings, live quota decision status,
-//! account snapshots and daily credit check-in table.
+//! Auto Account Router & Credits tab: settings, live quota decision status and
+//! the merged Accounts & Credits table (free quota + paid credits + check-in).
 
 use super::*;
 
@@ -18,6 +18,584 @@ fn drag_f64(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>) 
             .speed(0.5)
             .max_decimals(2),
     );
+}
+
+// ---------------------------------------------------------------------------
+// Merged Accounts & Credits table (grouped two-tier header)
+// ---------------------------------------------------------------------------
+
+const TBL_GROUP_H: f32 = 28.0;
+const TBL_HEAD_H: f32 = 32.0;
+const TBL_ROW_H: f32 = 38.0;
+const TBL_CELL_PAD: f32 = 10.0;
+
+/// Fixed column widths for the 13 merged columns.
+const TBL_COLS: [f32; 13] = [
+    210.0, // Account
+    80.0,  // Active
+    90.0,  // State
+    84.0,  // Remaining
+    144.0, // Resets
+    104.0, // Evidence
+    90.0,  // Balance
+    96.0,  // Plan
+    110.0, // Checked in today
+    136.0, // Check-in state
+    58.0,  // Streak
+    84.0,  // Daily credit
+    140.0, // Detail
+];
+
+const TBL_HEADERS: [&str; 13] = [
+    "Account",
+    "Active",
+    "State",
+    "Remaining",
+    "Resets",
+    "Evidence",
+    "Balance",
+    "Plan",
+    "Checked in today",
+    "Check-in state",
+    "Streak",
+    "Daily credit",
+    "Detail",
+];
+
+/// (first column, column count, label) for the two-tier header's top row.
+const TBL_GROUPS: [(usize, usize, &str); 5] = [
+    (0, 2, "Identity"),
+    (2, 4, "Free quota"),
+    (6, 2, "Paid credits"),
+    (8, 4, "Daily check-in"),
+    (12, 1, ""),
+];
+
+/// One row of the merged table: an account plus its free-quota snapshot and
+/// its paid-credit / check-in record (either side may be missing).
+struct MergedAccountRow {
+    uid: String,
+    email: String,
+    is_current: bool,
+    quota: Option<quota::ModelQuota>,
+    credit: Option<AccountCredit>,
+}
+
+fn tbl_total_width() -> f32 {
+    TBL_COLS.iter().sum()
+}
+
+fn tbl_col_left(index: usize) -> f32 {
+    TBL_COLS[..index].iter().sum()
+}
+
+/// Run a closure inside a fixed cell rect with horizontal padding and clipping.
+fn tbl_cell<R>(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    salt: (usize, usize),
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let inner = rect.shrink2(egui::Vec2::new(TBL_CELL_PAD, 0.0));
+    let clip = ui.clip_rect().intersect(inner);
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .id_salt(("wb_tbl_cell", salt.0, salt.1))
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.set_clip_rect(clip);
+            add(ui)
+        },
+    )
+    .inner
+}
+
+fn tbl_dash(ui: &mut Ui) {
+    ui.label(RichText::new("-").font(font_regular(12.0)).color(MUTED));
+}
+
+/// 22px rounded avatar tile showing the first letter of the account email.
+fn account_avatar(ui: &mut Ui, name: &str, accent: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(22.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let radius = egui::CornerRadius::same(RADIUS_SM);
+        painter.rect_filled(rect, radius, tint_bg(accent));
+        painter.rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(1.0, tint_border(accent)),
+            egui::StrokeKind::Inside,
+        );
+        let initial = name
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .unwrap_or('?')
+            .to_uppercase()
+            .next()
+            .unwrap_or('?');
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            initial.to_string(),
+            font_bold(10.0),
+            tone_fg(accent),
+        );
+    }
+    ui.add_space(8.0);
+}
+
+/// Free-quota state label and colour for the tracked model.
+fn quota_state_info(s: &quota::ModelQuota) -> (String, Color32) {
+    if s.is_capped || s.status == "exhausted" {
+        ("Exhausted".to_string(), DANGER)
+    } else if s.remaining.is_some() || s.status_str.trim().is_empty() {
+        ("Available".to_string(), GREEN_LIGHT)
+    } else {
+        (s.status_str.clone(), GREEN_LIGHT)
+    }
+}
+
+/// Total credits with thousands separators and up to two decimals.
+fn format_total_credits(value: f64) -> String {
+    let cents_total = if value.is_finite() {
+        (value.max(0.0) * 100.0).round() as i64
+    } else {
+        0
+    };
+    let whole = cents_total / 100;
+    let cents = cents_total % 100;
+    let digits = whole.to_string();
+    let mut grouped = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    if cents > 0 {
+        format!("{grouped}.{cents:02}")
+    } else {
+        grouped
+    }
+}
+
+/// Compact Nori stat tile used by the credits summary strip.
+fn credit_stat(
+    ui: &mut Ui,
+    width: f32,
+    label: &str,
+    value: &str,
+    value_color: Color32,
+    sub: &str,
+) {
+    const HEIGHT: f32 = 74.0;
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(width, HEIGHT), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(rect);
+    let radius = egui::CornerRadius::same(RADIUS_LG);
+    painter.rect_filled(rect, radius, CARD);
+    painter.rect_stroke(
+        rect,
+        radius,
+        egui::Stroke::new(1.0, BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let left = rect.left() + 14.0;
+    painter.text(
+        egui::Pos2::new(left, rect.top() + 10.0),
+        egui::Align2::LEFT_TOP,
+        label,
+        font_bold(11.0),
+        MUTED,
+    );
+    painter.text(
+        egui::Pos2::new(left, rect.top() + 27.0),
+        egui::Align2::LEFT_TOP,
+        value,
+        font_bold(20.0),
+        value_color,
+    );
+    painter.text(
+        egui::Pos2::new(left, rect.top() + 53.0),
+        egui::Align2::LEFT_TOP,
+        sub,
+        font_regular(10.8),
+        MUTED,
+    );
+}
+
+/// Paint the table chrome (rounded container, two-tier header, row
+/// backgrounds and hairlines) and then lay the cell widgets on top.
+fn draw_merged_table(ui: &mut Ui, rows: &[MergedAccountRow], total_w: f32) {
+    let body_h = rows.len() as f32 * TBL_ROW_H;
+    let table_h = TBL_GROUP_H + TBL_HEAD_H + body_h;
+    let (table_rect, _) =
+        ui.allocate_exact_size(egui::Vec2::new(total_w, table_h), egui::Sense::hover());
+    let painter = ui.painter().clone();
+    let radius = egui::CornerRadius::same(RADIUS_LG);
+
+    // Container surface + hairline border.
+    painter.rect_filled(table_rect, radius, CARD);
+    painter.rect_stroke(
+        table_rect,
+        radius,
+        egui::Stroke::new(1.0, BORDER),
+        egui::StrokeKind::Inside,
+    );
+
+    // Top tier: column groups, centered across their spans.
+    let group_rect =
+        egui::Rect::from_min_size(table_rect.min, egui::Vec2::new(total_w, TBL_GROUP_H));
+    painter.rect_filled(
+        group_rect,
+        egui::CornerRadius {
+            nw: RADIUS_LG,
+            ne: RADIUS_LG,
+            sw: 0,
+            se: 0,
+        },
+        CARD,
+    );
+    for (first, count, label) in TBL_GROUPS {
+        if label.is_empty() {
+            continue;
+        }
+        let x0 = group_rect.left() + tbl_col_left(first);
+        let w: f32 = TBL_COLS[first..first + count].iter().sum();
+        painter.text(
+            egui::Pos2::new(x0 + w / 2.0, group_rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            label,
+            font_bold(11.0),
+            NORI_TEXT_STRONG,
+        );
+    }
+    painter.hline(
+        group_rect.x_range(),
+        group_rect.bottom(),
+        egui::Stroke::new(1.0, BORDER),
+    );
+
+    // Second tier: column labels.
+    let head_rect = egui::Rect::from_min_size(
+        egui::Pos2::new(table_rect.left(), group_rect.bottom()),
+        egui::Vec2::new(total_w, TBL_HEAD_H),
+    );
+    painter.rect_filled(head_rect, egui::CornerRadius::ZERO, PANEL);
+    for (i, label) in TBL_HEADERS.iter().enumerate() {
+        painter.text(
+            egui::Pos2::new(
+                head_rect.left() + tbl_col_left(i) + TBL_CELL_PAD,
+                head_rect.center().y,
+            ),
+            egui::Align2::LEFT_CENTER,
+            *label,
+            font_bold(11.0),
+            MUTED,
+        );
+    }
+    painter.hline(
+        head_rect.x_range(),
+        head_rect.bottom(),
+        egui::Stroke::new(1.0, BORDER),
+    );
+
+    // Row backgrounds: accent tint for the active account, soft hover wash,
+    // and a hairline separator between rows.
+    let rows_top = head_rect.bottom();
+    let hover_bg = mix(CARD, Color32::WHITE, 0.03);
+    let current_bg = mix(CARD, GREEN, 0.08);
+    for (idx, row) in rows.iter().enumerate() {
+        let top = rows_top + idx as f32 * TBL_ROW_H;
+        let rect = egui::Rect::from_min_size(
+            egui::Pos2::new(table_rect.left(), top),
+            egui::Vec2::new(total_w, TBL_ROW_H),
+        );
+        let last = idx + 1 == rows.len();
+        let hovered = ui.rect_contains_pointer(rect);
+        let bg = if row.is_current {
+            current_bg
+        } else if hovered {
+            hover_bg
+        } else {
+            CARD
+        };
+        let row_radius = if last {
+            egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: RADIUS_LG,
+                se: RADIUS_LG,
+            }
+        } else {
+            egui::CornerRadius::ZERO
+        };
+        painter.rect_filled(rect, row_radius, bg);
+        if !last {
+            painter.hline(
+                rect.x_range(),
+                rect.bottom(),
+                egui::Stroke::new(1.0, NORI_BORDER_SUBTLE),
+            );
+        }
+    }
+
+    // Cell widgets (pills, labels, tooltips) drawn on top of the chrome.
+    for (idx, row) in rows.iter().enumerate() {
+        let top = rows_top + idx as f32 * TBL_ROW_H;
+        let left = table_rect.left();
+        let cell_rect = |i: usize| {
+            egui::Rect::from_min_size(
+                egui::Pos2::new(left + tbl_col_left(i), top),
+                egui::Vec2::new(TBL_COLS[i], TBL_ROW_H),
+            )
+        };
+
+        // 0 — Account (avatar + email)
+        tbl_cell(ui, cell_rect(0), (idx, 0), |ui| {
+            let accent = if row.is_current { GREEN_LIGHT } else { MUTED };
+            account_avatar(ui, &row.email, accent);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&row.email)
+                        .font(if row.is_current {
+                            font_xbold(12.0)
+                        } else {
+                            font_bold(12.0)
+                        })
+                        .color(if row.is_current {
+                            NORI_TEXT_STRONG
+                        } else {
+                            TEXT
+                        }),
+                )
+                .truncate(),
+            )
+            .on_hover_text(format!("{}\nAccount ID: {}", row.email, row.uid));
+        });
+
+        // 1 — Active
+        tbl_cell(ui, cell_rect(1), (idx, 1), |ui| {
+            if row.is_current {
+                let _ = pill_solid(ui, "Current", GREEN);
+            } else {
+                tbl_dash(ui);
+            }
+        });
+
+        // 2 — Free-quota state
+        tbl_cell(ui, cell_rect(2), (idx, 2), |ui| match &row.quota {
+            Some(s) => {
+                let (text, color) = quota_state_info(s);
+                let _ = pill(ui, &text, color);
+            }
+            None => {
+                let _ = pill(ui, "No data", MUTED);
+            }
+        });
+
+        // 3 — Remaining
+        tbl_cell(ui, cell_rect(3), (idx, 3), |ui| {
+            match row.quota.as_ref().and_then(|s| s.remaining) {
+                Some(n) => {
+                    ui.label(
+                        RichText::new(format!("{n} left"))
+                            .font(font_bold(12.0))
+                            .color(TEXT),
+                    );
+                }
+                None => tbl_dash(ui),
+            }
+        });
+
+        // 4 — Resets
+        tbl_cell(ui, cell_rect(4), (idx, 4), |ui| {
+            let text = row
+                .quota
+                .as_ref()
+                .and_then(|s| s.reset_friendly.clone().or_else(|| s.reset_dt_str.clone()));
+            match text {
+                Some(t) => {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&t).font(font_regular(11.3)).color(TEXT_SOFT),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(t);
+                }
+                None => tbl_dash(ui),
+            }
+        });
+
+        // 5 — Evidence
+        tbl_cell(ui, cell_rect(5), (idx, 5), |ui| {
+            let ev = row
+                .quota
+                .as_ref()
+                .map(|s| s.evidence.trim().to_string())
+                .unwrap_or_default();
+            if ev.is_empty() || ev == "none" {
+                tbl_dash(ui);
+            } else {
+                let _ = pill(ui, &truncate(&ev, 12), GOLD).on_hover_text(ev.clone());
+            }
+        });
+
+        // 6 — Balance
+        tbl_cell(ui, cell_rect(6), (idx, 6), |ui| match &row.credit {
+            Some(c) if c.balance_ok && !c.balance.trim().is_empty() => {
+                let text = c.balance.trim();
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{text} cr"))
+                            .font(font_xbold(12.0))
+                            .color(GOLD),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(format!("{text} credits"));
+            }
+            Some(c) => {
+                let tip = if c.balance_error.is_empty() {
+                    "Balance could not be read.".to_string()
+                } else {
+                    c.balance_error.clone()
+                };
+                let _ = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new("unavailable")
+                                .font(font_bold(11.5))
+                                .color(DANGER),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(tip);
+            }
+            None => tbl_dash(ui),
+        });
+
+        // 7 — Plan
+        tbl_cell(ui, cell_rect(7), (idx, 7), |ui| match &row.credit {
+            Some(c) => {
+                let plan = match c.is_paid {
+                    Some(true) => "Paid",
+                    Some(false) => "Free",
+                    None => "-",
+                };
+                let text = if c.subscription.is_empty() {
+                    plan.to_string()
+                } else {
+                    format!("{plan} ({})", c.subscription)
+                };
+                let _ = pill(
+                    ui,
+                    &truncate(&text, 13),
+                    if c.is_paid == Some(true) {
+                        GREEN_LIGHT
+                    } else {
+                        MUTED
+                    },
+                )
+                .on_hover_text(text);
+            }
+            None => tbl_dash(ui),
+        });
+
+        // 8 — Checked in today
+        tbl_cell(ui, cell_rect(8), (idx, 8), |ui| {
+            match row.credit.as_ref().and_then(|c| c.checked_in_today) {
+                Some(true) => {
+                    let _ = pill_solid(ui, "Yes", GREEN);
+                }
+                Some(false) => {
+                    let _ = pill(ui, "No", GOLD);
+                }
+                None => tbl_dash(ui),
+            }
+        });
+
+        // 9 — Check-in state
+        tbl_cell(ui, cell_rect(9), (idx, 9), |ui| match &row.credit {
+            Some(c) => {
+                let (label, color) = checkin_state_info(c);
+                if label == "-" {
+                    tbl_dash(ui);
+                } else {
+                    let _ = pill(ui, &label, color);
+                }
+            }
+            None => tbl_dash(ui),
+        });
+
+        // 10 — Streak
+        tbl_cell(ui, cell_rect(10), (idx, 10), |ui| {
+            match row.credit.as_ref().and_then(|c| c.streak_days) {
+                Some(d) => {
+                    ui.label(
+                        RichText::new(format!("{d} d"))
+                            .font(font_bold(12.0))
+                            .color(GOLD),
+                    );
+                }
+                None => tbl_dash(ui),
+            }
+        });
+
+        // 11 — Daily credit
+        tbl_cell(ui, cell_rect(11), (idx, 11), |ui| {
+            match row
+                .credit
+                .as_ref()
+                .and_then(|c| c.daily_credit.as_ref())
+                .filter(|v| !v.is_empty())
+            {
+                Some(v) => {
+                    ui.label(
+                        RichText::new(format!("{v} cr"))
+                            .font(font_bold(12.0))
+                            .color(TEXT),
+                    );
+                }
+                None => tbl_dash(ui),
+            }
+        });
+
+        // 12 — Detail
+        tbl_cell(ui, cell_rect(12), (idx, 12), |ui| match &row.credit {
+            Some(c) => {
+                let detail = if !c.balance_error.is_empty() {
+                    c.balance_error.clone()
+                } else if !c.checkin_message.is_empty() {
+                    c.checkin_message.clone()
+                } else if !c.checkin_state.is_empty() && c.checkin_state != "not_run" {
+                    c.checkin_state.clone()
+                } else {
+                    String::new()
+                };
+                if detail.is_empty() || detail == "-" {
+                    tbl_dash(ui);
+                } else {
+                    let danger = !c.balance_error.is_empty();
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&detail)
+                                .font(font_regular(10.8))
+                                .color(if danger { NORI_DANGER_TEXT } else { MUTED }),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(detail);
+                }
+            }
+            None => tbl_dash(ui),
+        });
+    }
 }
 
 impl QuestApp {
@@ -623,159 +1201,107 @@ impl QuestApp {
         });
         ui.add_space(14.0);
 
-        // ----------------------------------------------------------- accounts
+        // ----------------------------------------------- accounts & credits
         let accounts = self.router_accounts.clone();
-        let model_key = self.router_cfg.model.clone();
-        card(ui, |ui| {
-            card_header_row(
-                ui,
-                Icon::Shield,
-                GREEN_LIGHT,
-                "Saved Accounts & Quota",
-                &format!(
-                    "{} account(s) tracked for {}",
-                    accounts.len(),
-                    quota::display_name_for(
-                        &model_key,
-                        self.router_cfg.edition_value(),
-                        self.router_cfg.custom_dir_opt()
-                    )
-                ),
-                |ui| {
-                    let _ = pill_icon(ui, Icon::Sparkle, "Free models", GREEN_LIGHT);
-                },
-            );
-            ui.add_space(6.0);
-            if accounts.is_empty() {
-                empty_state(
-                    ui,
-                    Icon::Shield,
-                    GREEN_LIGHT,
-                    "No saved accounts or quota snapshots yet",
-                    "Click Refresh Quota to read saved logins and their free-model quota state.",
-                );
-            } else {
-                table_viewport(ui, "router_accounts_scroll", accounts.len(), 300.0, |ui| {
-                        egui::Grid::new("wb_router_accounts_grid")
-                            .num_columns(6)
-                            .spacing([9.0, 7.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for h in [
-                                    "Account",
-                                    "Active",
-                                    "State",
-                                    "Remaining",
-                                    "Resets",
-                                    "Evidence",
-                                ] {
-                                    ui.label(RichText::new(h).font(font_xbold(10.5)).color(MUTED));
-                                }
-                                ui.end_row();
-                                for acc in &accounts {
-                                    ui.label(
-                                        RichText::new(truncate(
-                                            &account_display_name(&acc.email, &acc.uid),
-                                            31,
-                                        ))
-                                        .font(if acc.is_current {
-                                            font_xbold(12.0)
-                                        } else {
-                                            font_bold(12.0)
-                                        })
-                                        .color(if acc.is_current { GREEN } else { TEXT }),
-                                    )
-                                    .on_hover_text(format!("{}\nAccount ID: {}", acc.email, acc.uid));
-                                    if acc.is_current {
-                                        let _ = pill_solid(ui, "Current", GREEN);
-                                    } else {
-                                        ui.label(RichText::new("-").color(MUTED).size(12.0));
-                                    }
-                                    match acc.model_state(&model_key) {
-                                        Some(s) => {
-                                            let (text, color) = if s.is_capped
-                                                || s.status == "exhausted"
-                                            {
-                                                ("Exhausted".to_string(), DANGER)
-                                            } else if s.remaining.is_some() {
-                                                ("Available".to_string(), GREEN_LIGHT)
-                                            } else if s.status_str.trim().is_empty() {
-                                                ("Available".to_string(), GREEN_LIGHT)
-                                            } else {
-                                                (s.status_str.clone(), GREEN_LIGHT)
-                                            };
-                                            let _ = pill(ui, &text, color);
-                                            ui.label(
-                                                RichText::new(match s.remaining {
-                                                    Some(n) => format!("{n} left"),
-                                                    None => "-".to_string(),
-                                                })
-                                                .font(font_bold(12.0))
-                                                .color(TEXT),
-                                            );
-                                            let reset_text = s
-                                                .reset_friendly
-                                                .clone()
-                                                .or_else(|| s.reset_dt_str.clone())
-                                                .unwrap_or_else(|| "-".to_string());
-                                            ui.label(
-                                                RichText::new(truncate(&reset_text, 22))
-                                                    .font(font_regular(11.3))
-                                                    .color(GOLD),
-                                            )
-                                            .on_hover_text(reset_text);
-                                            ui.label(
-                                                RichText::new(if s.evidence.is_empty() {
-                                                    "-".to_string()
-                                                } else {
-                                                    truncate(&s.evidence, 22)
-                                                })
-                                                .font(font_mono(10.2))
-                                                .color(MUTED),
-                                            )
-                                            .on_hover_text(s.evidence.clone());
-                                        }
-                                        None => {
-                                            ui.label(
-                                                RichText::new("No data")
-                                                    .font(font_bold(12.0))
-                                                    .color(MUTED),
-                                            );
-                                            for _ in 0..4 {
-                                                ui.label(
-                                                    RichText::new("-")
-                                                        .font(font_regular(12.0))
-                                                        .color(MUTED),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-                });
-            }
-        });
-        ui.add_space(14.0);
-
-        // ------------------------------------------------------------ credits
         let credits = self.credits.clone();
+        let model_key = self.router_cfg.model.clone();
+        let model_display = quota::display_name_for(
+            &model_key,
+            self.router_cfg.edition_value(),
+            self.router_cfg.custom_dir_opt(),
+        );
+        let mut rows: Vec<MergedAccountRow> = Vec::with_capacity(accounts.len().max(credits.len()));
+        for acc in &accounts {
+            rows.push(MergedAccountRow {
+                uid: acc.uid.clone(),
+                email: account_display_name(&acc.email, &acc.uid),
+                is_current: acc.is_current,
+                quota: acc.model_state(&model_key).cloned(),
+                credit: credits.iter().find(|c| c.uid == acc.uid).cloned(),
+            });
+        }
+        for c in &credits {
+            if rows.iter().any(|r| r.uid == c.uid) {
+                continue;
+            }
+            rows.push(MergedAccountRow {
+                uid: c.uid.clone(),
+                email: account_display_name(&c.email, &c.uid),
+                is_current: false,
+                quota: None,
+                credit: Some(c.clone()),
+            });
+        }
+
+        let total_credits: f64 = credits
+            .iter()
+            .filter_map(crate::credits::balance_value)
+            .sum();
+        let known_balances = credits
+            .iter()
+            .filter(|c| crate::credits::balance_value(c).is_some())
+            .count();
+        let unavailable_balances = credits.len().saturating_sub(known_balances);
+        let free_available = rows
+            .iter()
+            .filter(|r| {
+                r.quota
+                    .as_ref()
+                    .map(|q| quota_state_info(q).0 == "Available")
+                    .unwrap_or(false)
+            })
+            .count();
+        let claimed = credits
+            .iter()
+            .filter(|c| matches!(c.checkin_state.as_str(), "claimed" | "claimed_delayed"))
+            .count();
+        let already = credits
+            .iter()
+            .filter(|c| c.checkin_state == "already_checked_in")
+            .count();
+        let failed = credits
+            .iter()
+            .filter(|c| c.checkin_state == "failed")
+            .count();
+        let checked_today = claimed + already;
+
+        let total_sub = if credits.is_empty() {
+            "No balances loaded yet".to_string()
+        } else if unavailable_balances > 0 {
+            format!("across {known_balances} account(s) · {unavailable_balances} unavailable")
+        } else {
+            format!("across {known_balances} account(s)")
+        };
+        let checkin_sub = if credits.is_empty() {
+            "No check-in data yet".to_string()
+        } else if failed > 0 {
+            format!("{claimed} claimed · {already} already in · {failed} failed")
+        } else {
+            format!("{claimed} claimed · {already} already in")
+        };
+
         let mut refresh_credits_clicked = false;
         let mut checkin_clicked = false;
         let checkin_busy = self.is_busy("checkin");
         let credits_busy = self.is_busy("credits");
+        let checkin_summary_available = self.checkin_summary.is_some();
+        let credits_loaded = self.credits_loaded;
         card(ui, |ui| {
             card_header_row(
                 ui,
                 Icon::Gem,
                 GOLD,
-                "Daily Credits & Check-in",
-                "Balances come from the WorkBuddy billing API using saved credentials; daily check-in claims today's credit where available.",
+                "Accounts & Credits",
+                "Free-model quota, paid credit balance and daily check-in for every saved account.",
                 |ui| {
                     if btn_icon(
                         ui,
                         Icon::Gem,
-                        if checkin_busy { "Checking in..." } else { "Daily Check-in" },
+                        if checkin_busy {
+                            "Checking in..."
+                        } else {
+                            "Daily Check-in"
+                        },
                         ButtonKind::Primary,
                         !checkin_busy && !credits_busy,
                     )
@@ -786,7 +1312,11 @@ impl QuestApp {
                     if btn_small_icon(
                         ui,
                         Icon::Refresh,
-                        if credits_busy { "Refreshing..." } else { "Refresh Credits" },
+                        if credits_busy {
+                            "Refreshing..."
+                        } else {
+                            "Refresh Credits"
+                        },
                         ButtonKind::Secondary,
                         !credits_busy && !checkin_busy,
                     )
@@ -794,186 +1324,98 @@ impl QuestApp {
                     {
                         refresh_credits_clicked = true;
                     }
+                    if checkin_summary_available
+                        && btn_small(ui, "View Summary", ButtonKind::Secondary, true).clicked()
+                    {
+                        self.close_all_other_modals(ModalKind::Checkin);
+                        self.checkin_open = true;
+                    }
                 },
             );
-            ui.add_space(6.0);
-            if credits.is_empty() {
-                if self.credits_loaded {
+            ui.add_space(8.0);
+            if rows.is_empty() {
+                if credits_loaded {
                     empty_state(
                         ui,
                         Icon::Gem,
                         GOLD,
-                        "No saved accounts for credit checks",
-                        "Log into WorkBuddy at least once so a saved login exists for this edition.",
+                        "No saved accounts for quota or credit checks",
+                        "Log into WorkBuddy at least once so a saved login exists for this edition, then click Refresh Quota.",
                     );
                 } else {
                     empty_state(
                         ui,
                         Icon::Gem,
                         GOLD,
-                        "No credit data loaded yet",
-                        "Click Refresh Credits to fetch balances and check-in status for every saved account.",
+                        "No saved accounts or credit data yet",
+                        "Click Refresh Quota or Refresh Credits to read saved logins, their free-model quota state and paid balances.",
                     );
                 }
             } else {
+                // Summary strip: total credits across accounts + at-a-glance counters.
+                let stat_w = ((ui.available_width() - 16.0) / 3.0).clamp(140.0, 320.0);
                 ui.horizontal_wrapped(|ui| {
-                    let ok_count = credits.iter().filter(|c| c.balance_ok).count();
-                    let claimed = credits
-                        .iter()
-                        .filter(|c| matches!(c.checkin_state.as_str(), "claimed" | "claimed_delayed"))
-                        .count();
-                    let already = credits
-                        .iter()
-                        .filter(|c| c.checkin_state == "already_checked_in")
-                        .count();
-                    let failed = credits
-                        .iter()
-                        .filter(|c| c.checkin_state == "failed")
-                        .count();
-                    let _ = pill_icon(
+                    credit_stat(
                         ui,
-                        Icon::Gem,
-                        &format!("{ok_count}/{} balances loaded", credits.len()),
+                        stat_w,
+                        "Total credits",
+                        &format!("{} cr", format_total_credits(total_credits)),
                         GOLD,
+                        &total_sub,
                     );
-                    if claimed > 0 {
-                        let _ = pill(ui, &format!("{claimed} claimed"), GREEN_LIGHT);
-                    }
-                    if already > 0 {
-                        let _ = pill(ui, &format!("{already} already checked in"), BLUE);
-                    }
-                    if failed > 0 {
-                        let _ = pill(ui, &format!("{failed} failed"), DANGER);
-                    }
-                    if self.checkin_summary.is_some() {
-                        if btn_small(ui, "View Summary", ButtonKind::Secondary, true).clicked() {
-                            self.close_all_other_modals(ModalKind::Checkin);
-                            self.checkin_open = true;
-                        }
-                    }
+                    credit_stat(
+                        ui,
+                        stat_w,
+                        "Free quota available",
+                        &format!("{free_available} / {}", rows.len()),
+                        GREEN_LIGHT,
+                        &format!("accounts for {}", truncate(&model_display, 26)),
+                    );
+                    credit_stat(
+                        ui,
+                        stat_w,
+                        "Checked in today",
+                        &format!("{checked_today} / {}", credits.len()),
+                        BLUE,
+                        &checkin_sub,
+                    );
                 });
-                ui.add_space(6.0);
-                table_viewport(ui, "wb_credits_scroll", credits.len(), 290.0, |ui| {
-                        egui::Grid::new("wb_credits_grid")
-                            .num_columns(8)
-                            .spacing([8.0, 7.0])
-                            .striped(true)
+                ui.add_space(10.0);
+
+                if credits.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        let _ = pill(ui, "No credit data loaded yet", GOLD);
+                        ui.label(
+                            RichText::new(
+                                "Click Refresh Credits to fetch paid balances and check-in status.",
+                            )
+                            .font(font_regular(11.3))
+                            .color(MUTED),
+                        );
+                    });
+                    ui.add_space(6.0);
+                }
+
+                let total_w = tbl_total_width();
+                let body_h = rows.len() as f32 * TBL_ROW_H;
+                let table_h = TBL_GROUP_H + TBL_HEAD_H + body_h;
+                let wanted = table_h
+                    .min(452.0)
+                    .max(TBL_GROUP_H + TBL_HEAD_H + TBL_ROW_H);
+                let viewport_w = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    egui::Vec2::new(viewport_w, wanted),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::ScrollArea::both()
+                            .id_salt("wb_accounts_credits_scroll")
+                            .max_height(wanted)
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                for h in [
-                                    "Account",
-                                    "Balance",
-                                    "Plan",
-                                    "Checked in today",
-                                    "Check-in state",
-                                    "Streak",
-                                    "Daily credit",
-                                    "Detail",
-                                ] {
-                                    ui.label(RichText::new(h).font(font_xbold(10.5)).color(MUTED));
-                                }
-                                ui.end_row();
-                                for c in &credits {
-                                    ui.label(
-                                        RichText::new(truncate(
-                                            &account_display_name(&c.email, &c.uid),
-                                            27,
-                                        ))
-                                        .font(font_bold(12.0))
-                                        .color(TEXT),
-                                    )
-                                    .on_hover_text(format!("{}\nAccount ID: {}", c.email, c.uid));
-                                    if c.balance_ok {
-                                        ui.label(
-                                            RichText::new(format!("{} cr", c.balance))
-                                                .font(font_xbold(12.0))
-                                                .color(GOLD),
-                                        )
-                                        .on_hover_text(format!("{} credits", c.balance));
-                                    } else {
-                                        ui.label(
-                                            RichText::new("unavailable")
-                                                .font(font_bold(12.0))
-                                                .color(DANGER),
-                                        )
-                                        .on_hover_text(if c.balance_error.is_empty() {
-                                            "Balance could not be read.".to_string()
-                                        } else {
-                                            c.balance_error.clone()
-                                        });
-                                    }
-                                    let plan = match c.is_paid {
-                                        Some(true) => "Paid".to_string(),
-                                        Some(false) => "Free".to_string(),
-                                        None => "-".to_string(),
-                                    };
-                                    let plan_text = if c.subscription.is_empty() {
-                                        plan
-                                    } else {
-                                        format!("{plan} ({})", c.subscription)
-                                    };
-                                    let _ = pill(
-                                        ui,
-                                        &truncate(&plan_text, 16),
-                                        if c.is_paid == Some(true) { GREEN_LIGHT } else { MUTED },
-                                    );
-                                    match c.checked_in_today {
-                                        Some(true) => {
-                                            let _ = pill_solid(ui, "Yes", GREEN);
-                                        }
-                                        Some(false) => {
-                                            let _ = pill(ui, "No", GOLD);
-                                        }
-                                        None => {
-                                            ui.label(
-                                                RichText::new("-")
-                                                    .font(font_regular(12.0))
-                                                    .color(MUTED),
-                                            );
-                                        }
-                                    }
-                                    let (state_label, state_color) = checkin_state_info(c);
-                                    let _ = pill(ui, &state_label, state_color);
-                                    ui.label(
-                                        RichText::new(match c.streak_days {
-                                            Some(d) => format!("{d} d"),
-                                            None => "-".to_string(),
-                                        })
-                                        .font(font_bold(12.0))
-                                        .color(GOLD),
-                                    );
-                                    ui.label(
-                                        RichText::new(match &c.daily_credit {
-                                            Some(v) if !v.is_empty() => format!("{v} cr"),
-                                            _ => "-".to_string(),
-                                        })
-                                        .font(font_bold(12.0))
-                                        .color(TEXT),
-                                    );
-                                    let detail = if !c.balance_error.is_empty() {
-                                        c.balance_error.clone()
-                                    } else if !c.checkin_message.is_empty() {
-                                        c.checkin_message.clone()
-                                    } else if !c.checkin_state.is_empty()
-                                        && c.checkin_state != "not_run"
-                                    {
-                                        c.checkin_state.clone()
-                                    } else {
-                                        "-".to_string()
-                                    };
-                                    ui.label(
-                                        RichText::new(truncate(&detail, 23))
-                                            .font(font_regular(10.8))
-                                            .color(if !c.balance_error.is_empty() {
-                                                DANGER
-                                            } else {
-                                                MUTED
-                                            }),
-                                    )
-                                    .on_hover_text(detail);
-                                    ui.end_row();
-                                }
+                                draw_merged_table(ui, &rows, total_w);
                             });
-                });
+                    },
+                );
             }
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
@@ -995,5 +1437,32 @@ impl QuestApp {
         if refresh_credits_clicked {
             self.refresh_credits(false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn total_credits_formatting_groups_thousands_and_keeps_cents() {
+        assert_eq!(format_total_credits(0.0), "0");
+        assert_eq!(format_total_credits(340.0), "340");
+        assert_eq!(format_total_credits(3890.69), "3,890.69");
+        assert_eq!(format_total_credits(1234.5), "1,234.50");
+        assert_eq!(format_total_credits(1234567.891), "1,234,567.89");
+        assert_eq!(format_total_credits(f64::NAN), "0");
+    }
+
+    #[test]
+    fn merged_table_columns_and_groups_line_up() {
+        assert_eq!(TBL_HEADERS.len(), TBL_COLS.len());
+        let mut covered = 0usize;
+        for (first, count, _) in TBL_GROUPS {
+            assert_eq!(first, covered, "groups must be contiguous");
+            covered += count;
+        }
+        assert_eq!(covered, TBL_COLS.len());
+        assert!(tbl_total_width() > 1000.0);
     }
 }
