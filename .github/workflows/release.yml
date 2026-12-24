@@ -70,8 +70,17 @@ jobs:
       - name: Smoke-test version command
         shell: pwsh
         run: |
-          $output = & "./rust_app/target/release/workbuddy-quest.exe" --version
+          $outFile = Join-Path $env:RUNNER_TEMP "version.txt"
+          $errFile = Join-Path $env:RUNNER_TEMP "version.err"
+          $exe = (Resolve-Path "./rust_app/target/release/workbuddy-quest.exe").Path
+          $proc = Start-Process -FilePath $exe -ArgumentList "--version" -Wait -PassThru `
+            -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+          $output = if (Test-Path $outFile) { Get-Content $outFile -Raw } else { "" }
           Write-Host $output
+          if ($proc.ExitCode -ne 0) {
+            $err = if (Test-Path $errFile) { Get-Content $errFile -Raw } else { "" }
+            throw "Version command exited with $($proc.ExitCode): $err"
+          }
           if (-not ($output -match [regex]::Escape($env:VERSION))) {
             throw "Version output did not contain $env:VERSION"
           }
