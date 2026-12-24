@@ -96,8 +96,24 @@ impl QuestApp {
         });
     }
 
+    /// Push the current UI router settings to the running monitor thread.
+    /// Returns true when something changed (the monitor re-checks at once).
+    pub(super) fn sync_shared_router_config(&mut self) -> bool {
+        let cfg = self.router_config_for_run();
+        if let Ok(mut shared) = self.shared_cfg.lock() {
+            if *shared != cfg {
+                *shared = cfg;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Run one full router cycle (may switch accounts unless dry-run is on).
     pub(super) fn check_now(&mut self) {
+        // The monitor thread keeps its own config copy; make sure a manual
+        // check uses the model/mode currently selected in the UI.
+        self.sync_shared_router_config();
         if self.monitor_running {
             if let Some(cmd) = &self.monitor_cmd {
                 let _ = cmd.send(MonitorCmd::CheckNow);

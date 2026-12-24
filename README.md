@@ -1125,6 +1125,21 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.1.5 (2026-12-24)
+
+- **Fixed the false "Account switch failed" toast**: the Router tab's 10-second
+  status refresh only *evaluates* the router (it never switches). When the
+  decision was "switch ready" the UI treated the missing `switch_ok` field as a
+  failed switch and popped an error toast on every refresh and every Check Now
+  while a switch was pending. Toasts now appear only for real switch attempts
+  (`switch_ok` present); a ready-to-switch status shows as "Switch ready" in
+  the Router Status card. Real failures are also written to the Activity Log.
+- **Settings changes reach the running monitor immediately**: selecting a
+  different tracked model or routing mode in the Router tab now pushes the new
+  config to the monitor thread (and refreshes the status card) right away,
+  instead of waiting for Save Settings — previously the monitor kept watching
+  the old model while the status card used the new one.
+
 #### WorkBuddy Quest 1.1.4 (2026-12-24)
 
 - **Fixed "Auto router on credit" never sticking / never switching**: the

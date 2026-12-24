@@ -600,6 +600,11 @@ fn draw_merged_table(ui: &mut Ui, rows: &[MergedAccountRow], total_w: f32) {
 
 impl QuestApp {
     pub(super) fn router_tab(&mut self, ui: &mut Ui) {
+        // Dropdown / field changes apply immediately: push them to the running
+        // monitor thread and refresh the status card with the new model/mode.
+        if self.sync_shared_router_config() {
+            self.refresh_router_status();
+        }
         tab_header(
             ui,
             Icon::Router,
@@ -944,7 +949,7 @@ impl QuestApp {
             if self.monitor_running {
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("The monitor is running in the background. Settings changes are picked up on the next poll or after Save Settings.")
+                    RichText::new("The monitor is running in the background. Settings changes apply immediately; Save Settings also keeps them for the next launch.")
                         .font(font_regular(11.3))
                         .color(MUTED),
                 );

@@ -200,11 +200,11 @@ impl QuestApp {
                 } else {
                     self.router_error = None;
                 }
-                if action == "switch" || action == "use_credit" || action == "use_free" {
-                    let switch_ok = decision
-                        .get("switch_ok")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                // Only a real router cycle (`run_once`) records `switch_ok`. A
+                // read-only status refresh (`evaluate`) also reports action
+                // "switch" when a switch is merely ready — that must not be
+                // toasted as a failed switch.
+                if let Some(switch_ok) = switch_outcome(&decision) {
                     let switch_msg = decision
                         .get("switch_message")
                         .and_then(Value::as_str)
@@ -223,6 +223,9 @@ impl QuestApp {
                         }
                         self.refresh_diagnostics();
                     } else {
+                        if !switch_msg.is_empty() {
+                            self.push_log(format!("Account switch failed: {switch_msg}"));
+                        }
                         self.push_toast(
                             ToastKind::Error,
                             if action == "use_credit" {
@@ -521,5 +524,45 @@ impl QuestApp {
                 }
             }
         }
+    }
+}
+
+/// Outcome of a router decision for UI toasts:
+/// - `None`: not a switch decision, or a read-only status evaluation that only
+///   reports a switch as ready (no `switch_ok` field).
+/// - `Some(true)`: a switch / credit fallback was performed.
+/// - `Some(false)`: a switch / credit fallback was attempted and failed.
+fn switch_outcome(decision: &Value) -> Option<bool> {
+    let action = decision
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !matches!(action, "switch" | "use_credit" | "use_free") {
+        return None;
+    }
+    decision.get("switch_ok").and_then(Value::as_bool)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn status_refresh_switch_ready_is_not_a_failed_switch() {
+        let ready = json!({"action": "switch", "reason": "Kimi quota exhausted"});
+        assert_eq!(switch_outcome(&ready), None);
+
+        let ok = json!({"action": "switch", "switch_ok": true, "switch_message": "Switched"});
+        assert_eq!(switch_outcome(&ok), Some(true));
+
+        let failed = json!({"action": "switch", "switch_ok": false, "switch_message": "boom"});
+        assert_eq!(switch_outcome(&failed), Some(false));
+
+        let credit = json!({"action": "use_credit", "switch_ok": true});
+        assert_eq!(switch_outcome(&credit), Some(true));
+
+        let stay = json!({"action": "stay"});
+        assert_eq!(switch_outcome(&stay), None);
     }
 }
