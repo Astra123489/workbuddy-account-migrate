@@ -256,6 +256,34 @@ impl QuestApp {
                 }
                 self.router_error = Some(err);
             }
+            Msg::QuotaSync(result) => {
+                self.set_busy("quota_sync", false);
+                match result {
+                    Ok(outcome) => {
+                        if !outcome.gist_id.is_empty() {
+                            self.quota_sync.gist_id = outcome.gist_id.clone();
+                        }
+                        if outcome.synced_at_ms > 0.0 {
+                            self.quota_sync.last_sync_ms = outcome.synced_at_ms;
+                            self.quota_sync.last_error.clear();
+                            self.save_quota_sync_settings();
+                        }
+                        if !outcome.message.is_empty() {
+                            self.push_log(&outcome.message);
+                        }
+                        // Re-evaluate with the merged caps so the table and the
+                        // router pick up accounts exhausted on another machine.
+                        self.refresh_router_status();
+                    }
+                    Err(err) => {
+                        self.quota_sync.last_error = err.clone();
+                        self.save_quota_sync_settings();
+                        if self.router_error.as_deref() != Some(err.as_str()) {
+                            self.push_log(format!("Quota sync failed: {err}"));
+                        }
+                    }
+                }
+            }
             Msg::MonitorState => {
                 let stopping = self
                     .monitor_stop

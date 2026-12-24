@@ -1125,6 +1125,25 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.2.0 (2026-12-25)
+
+- **Cross-device quota sync through a private GitHub Gist**: WorkBuddy only
+  learns that a free model is exhausted on the machine that hit the 429 (it
+  writes the reset instant to a local `model-rate-limit-cap` file; the client
+  has no quota-status API — only paid credit balances come from the server).
+  Quest now merges its local cap files with a small JSON document stored in a
+  private GitHub Gist (`workbuddy-quota-caps.json`), using the `gh` CLI login:
+  it pulls the gist, merges the newest reset per account + model, publishes
+  new local caps, and treats synced future resets as exhaustion evidence
+  (`synced`) in the Accounts & Credits table and in the router's decisions.
+  The first sync creates the secret gist; another PC signed in to the same
+  GitHub account reuses it automatically. New **Cross-device quota sync** card
+  in the Auto Router tab (toggle, Sync now, gist id, last sync time, errors).
+  Syncs on startup, on demand, and every 5 minutes while the monitor runs.
+  Settings live in `quota_sync.json`, the last merged caps in
+  `quota_sync_cache.json` (app folder). Requires the GitHub CLI (`gh`) to be
+  installed and authenticated (`gh auth login`) on each machine.
+
 #### WorkBuddy Quest 1.1.7 (2026-12-24)
 
 - **Fixed exhausted models showing as "Available"**: a `model-rate-limit-cap`

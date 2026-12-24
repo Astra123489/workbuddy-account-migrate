@@ -34,6 +34,7 @@ use crate::migrate;
 use crate::paths::{self, Edition};
 use crate::process;
 use crate::quota;
+use crate::quota_sync;
 use crate::router::{AccountRouter, AccountSnapshot, RouterConfig, RouterState};
 use crate::session;
 use crate::update::{self, UpdateEvent, UpdateInfo, UpdateSettings};
@@ -148,6 +149,7 @@ pub(super) enum Msg {
     #[allow(dead_code)]
     RouterError(String),
     MonitorState,
+    QuotaSync(Result<quota_sync::SyncOutcome, String>),
     TaskCommands(Vec<Value>),
     TaskDone {
         key: String,
@@ -351,6 +353,7 @@ pub struct QuestApp {
     last_router_refresh: Instant,
     checkin_summary: Option<Vec<AccountCredit>>,
     checkin_open: bool,
+    quota_sync: quota_sync::SyncSettings,
 
     // Process card
     process_running: bool,
@@ -460,6 +463,7 @@ impl QuestApp {
             last_router_refresh: Instant::now(),
             checkin_summary: None,
             checkin_open: false,
+            quota_sync: quota_sync::SyncSettings::load(),
             process_running: false,
             process_count: 0,
             process_names: Vec::new(),
@@ -483,12 +487,17 @@ impl QuestApp {
             last_update_check: Instant::now(),
         };
         app.push_log("WorkBuddy Quest started.");
+        // Use the caps synced on the previous run before the first evaluation.
+        quota_sync::load_cache_into_memory();
         app.poll_processes();
         app.last_process_check = Instant::now();
         app.refresh_diagnostics();
         app.refresh_usage(true);
         app.refresh_router_status();
         app.refresh_credits(false);
+        if app.quota_sync.enabled {
+            app.refresh_quota_sync(false);
+        }
         if app.router_cfg.resume_monitor {
             app.start_monitor();
         }

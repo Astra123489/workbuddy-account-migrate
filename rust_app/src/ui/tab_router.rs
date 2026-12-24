@@ -2,6 +2,7 @@
 //! the merged Accounts & Credits table (free quota + paid credits + check-in).
 
 use super::*;
+use chrono::TimeZone;
 
 fn drag_u64(ui: &mut Ui, value: &mut u64, range: std::ops::RangeInclusive<u64>) {
     ui.add(egui::DragValue::new(value).range(range).speed(1.0));
@@ -1435,12 +1436,96 @@ impl QuestApp {
                 );
             });
         });
+        ui.add_space(14.0);
+
+        // ------------------------------------------------ cross-device sync
+        let mut sync_now_clicked = false;
+        let mut sync_toggled = false;
+        let sync_busy = self.is_busy("quota_sync");
+        card(ui, |ui| {
+            card_header_row(
+                ui,
+                Icon::Link,
+                BLUE,
+                "Cross-device quota sync",
+                "Share exhausted-account reset times between your PC and laptop through a private GitHub Gist (uses the gh CLI login).",
+                |ui| {
+                    if btn_small_icon(
+                        ui,
+                        Icon::Refresh,
+                        if sync_busy { "Syncing..." } else { "Sync now" },
+                        ButtonKind::Secondary,
+                        !sync_busy,
+                    )
+                    .clicked()
+                    {
+                        sync_now_clicked = true;
+                    }
+                },
+            );
+            ui.add_space(6.0);
+            let mut enabled = self.quota_sync.enabled;
+            if check_row(ui, &mut enabled, "Sync quota caps through GitHub Gist") {
+                self.quota_sync.enabled = enabled;
+                sync_toggled = true;
+                if enabled {
+                    sync_now_clicked = true;
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if self.quota_sync.gist_id.trim().is_empty() {
+                    let _ = pill(ui, "Not connected", MUTED);
+                    ui.label(
+                        RichText::new("Sync now creates a private gist in your GitHub account; another PC reuses it automatically when gh is signed in to the same account.")
+                            .font(font_regular(11.3))
+                            .color(MUTED),
+                    );
+                } else {
+                    let _ = pill_icon(ui, Icon::Check, "Gist connected", GREEN_LIGHT);
+                    ui.label(
+                        RichText::new(format!("gist {}", self.quota_sync.gist_id))
+                            .font(font_regular(11.3))
+                            .color(MUTED),
+                    );
+                }
+                if self.quota_sync.last_sync_ms > 0.0 {
+                    let when = Local
+                        .timestamp_millis_opt(self.quota_sync.last_sync_ms as i64)
+                        .single()
+                        .map(|dt| dt.format("%H:%M:%S").to_string())
+                        .unwrap_or_else(|| "-".to_string());
+                    ui.label(
+                        RichText::new(format!("Last sync: {when}"))
+                            .font(font_regular(11.3))
+                            .color(TEXT_SOFT),
+                    );
+                }
+            });
+            if !self.quota_sync.last_error.trim().is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let _ = pill_icon(ui, Icon::Warning, "Sync error", DANGER);
+                    ui.label(
+                        RichText::new(&self.quota_sync.last_error)
+                            .font(font_regular(11.3))
+                            .color(NORI_DANGER_TEXT),
+                    );
+                });
+            }
+        });
 
         if checkin_clicked {
             self.refresh_credits(true);
         }
         if refresh_credits_clicked {
             self.refresh_credits(false);
+        }
+        if sync_toggled {
+            self.save_quota_sync_settings();
+        }
+        if sync_now_clicked {
+            self.refresh_quota_sync(true);
         }
     }
 }

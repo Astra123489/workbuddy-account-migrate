@@ -172,6 +172,7 @@ impl QuestApp {
             let mut router = AccountRouter::new(cfg);
             let mut last_key = String::new();
             let mut last_check = Instant::now() - Duration::from_secs(3600);
+            let mut last_sync = Instant::now() - Duration::from_secs(3600);
             let mut pending_check = true;
             while !stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
                 if let Ok(shared_cfg) = shared.lock() {
@@ -194,6 +195,26 @@ impl QuestApp {
                 }
                 if stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
+                }
+                if last_sync.elapsed() >= Duration::from_secs(300) {
+                    last_sync = Instant::now();
+                    let mut sync_settings = quota_sync::SyncSettings::load();
+                    if sync_settings.enabled {
+                        let edition = router.config.edition_value();
+                        let custom = router.config.custom_dir_opt().map(str::to_string);
+                        match quota_sync::sync_once(edition, custom.as_deref(), &mut sync_settings)
+                        {
+                            Ok(outcome) => {
+                                let _ = sync_settings.save();
+                                let _ = tx.send(Msg::QuotaSync(Ok(outcome)));
+                            }
+                            Err(err) => {
+                                sync_settings.last_error = err.clone();
+                                let _ = sync_settings.save();
+                                let _ = tx.send(Msg::QuotaSync(Err(err)));
+                            }
+                        }
+                    }
                 }
                 let key = router.watch_key().unwrap_or_default();
                 let key_changed = router.config.instant_trigger && key != last_key;
@@ -279,6 +300,42 @@ impl QuestApp {
                 client.fetch_balances(&saved)
             };
             let _ = tx.send(Msg::Credits(results));
+        });
+    }
+
+    /// Persist the cross-device quota sync settings.
+    pub(super) fn save_quota_sync_settings(&mut self) {
+        if let Err(e) = self.quota_sync.save() {
+            let msg = format!("Could not save quota sync settings: {e}");
+            self.push_log(&msg);
+            self.router_error = Some(msg);
+        }
+    }
+
+    /// Merge local quota caps with the shared GitHub Gist (network + gh CLI).
+    pub(super) fn refresh_quota_sync(&mut self, manual: bool) {
+        if self.is_busy("quota_sync") {
+            return;
+        }
+        if !self.quota_sync.enabled && !manual {
+            return;
+        }
+        self.set_busy("quota_sync", true);
+        let edition = self.edition;
+        let custom = self.custom_dir_opt();
+        let mut settings = self.quota_sync.clone();
+        self.spawn(move |tx| {
+            let result = quota_sync::sync_once(edition, custom.as_deref(), &mut settings);
+            match &result {
+                Ok(_) => {
+                    let _ = settings.save();
+                }
+                Err(err) => {
+                    settings.last_error = err.clone();
+                    let _ = settings.save();
+                }
+            }
+            let _ = tx.send(Msg::QuotaSync(result));
         });
     }
 

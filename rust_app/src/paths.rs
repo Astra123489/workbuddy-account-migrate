@@ -351,6 +351,16 @@ pub fn router_log_dir() -> PathBuf {
     app_root().join("auto_router_logs")
 }
 
+/// Cross-device quota sync settings (GitHub Gist id, enable flag).
+pub fn quota_sync_settings_file() -> PathBuf {
+    app_root().join("quota_sync.json")
+}
+
+/// Last merged quota caps pulled from the sync gist.
+pub fn quota_sync_cache_file() -> PathBuf {
+    app_root().join("quota_sync_cache.json")
+}
+
 pub fn exe_cache_file() -> PathBuf {
     app_root().join(".workbuddy_exe_path")
 }

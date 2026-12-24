@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::paths::{self, Edition};
@@ -40,6 +40,30 @@ pub const PAID_MODEL_FALLBACKS: [(&str, &str, &str); 3] = [
 
 pub const QUOTA_KIND_FREE: &str = "free_quota";
 pub const QUOTA_KIND_CREDIT: &str = "credit";
+
+/// Caps shared from other machines through the GitHub Gist quota sync:
+/// uid -> model key -> reset instant (epoch ms).
+static SYNCED_CAPS: OnceLock<RwLock<HashMap<String, HashMap<String, f64>>>> = OnceLock::new();
+
+fn synced_caps_lock() -> &'static RwLock<HashMap<String, HashMap<String, f64>>> {
+    SYNCED_CAPS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Replace the caps shared from other machines (quota sync cache).
+pub fn set_synced_caps(caps: HashMap<String, HashMap<String, f64>>) {
+    if let Ok(mut guard) = synced_caps_lock().write() {
+        *guard = caps;
+    }
+}
+
+/// Caps shared for one account (empty when none).
+pub fn synced_caps_for(uid: &str) -> HashMap<String, f64> {
+    synced_caps_lock()
+        .read()
+        .ok()
+        .and_then(|guard| guard.get(uid).cloned())
+        .unwrap_or_default()
+}
 
 /// One free model discovered from WorkBuddy's product config.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1352,6 +1376,38 @@ pub fn get_account_quota(
         }
     }
 
+    // Caps shared from other machines through the GitHub Gist quota sync.
+    // A future reset instant from another device counts as exhaustion evidence
+    // too, so an account exhausted on one PC shows as exhausted on every PC.
+    for (key, shared_reset) in synced_caps_for(uid) {
+        if !shared_reset.is_finite() || shared_reset <= now_ms {
+            continue;
+        }
+        let Some(model) = tracked.get_mut(&key) else {
+            continue;
+        };
+        let local_future = model.reset_at.filter(|r| *r > now_ms);
+        if model.is_capped && local_future.map(|r| r >= shared_reset).unwrap_or(false) {
+            continue;
+        }
+        let reset_dt = Local.timestamp_millis_opt(shared_reset as i64).single();
+        let was_capped = model.is_capped;
+        model.is_capped = true;
+        model.status = "exhausted".to_string();
+        model.status_str = match reset_dt {
+            Some(dt) => format!("Exhausted (resets {})", dt.format("%H:%M")),
+            None => "Exhausted".to_string(),
+        };
+        model.reset_at = Some(shared_reset);
+        model.reset_friendly = friendly_reset(Some(shared_reset));
+        model.reset_dt_str = reset_dt.map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string());
+        model.cap_present = true;
+        if !was_capped {
+            model.evidence = "synced".to_string();
+            model.evidence_ts_ms = None;
+        }
+    }
+
     let hy = tracked.get("hy4-flash").cloned().unwrap_or_else(|| ModelQuota::available("HY4-Flash"));
     AccountQuota {
         uid: uid.to_string(),
@@ -1750,6 +1806,36 @@ mod tests {
         assert!(!unknown.is_capped);
         assert_eq!(unknown.models.len(), 5);
         assert!(unknown.models.values().all(|m| !m.is_capped));
+    }
+
+    #[test]
+    fn synced_caps_mark_account_exhausted_until_reset() {
+        let tmp = TempDir::new("quota_synced_caps");
+        let custom = tmp.path().to_string_lossy().into_owned();
+        let uid = "uid-sync-test";
+        let future = now_ms() + 3_600_000.0;
+        let empty_events: HashMap<String, Vec<QuotaEvent>> = HashMap::new();
+
+        set_synced_caps(HashMap::from([(
+            uid.to_string(),
+            HashMap::from([("deepseek-v4.1-flash".to_string(), future)]),
+        )]));
+        let quota = get_account_quota(uid, Edition::Intl, Some(&custom), Some(&empty_events));
+        let model = &quota.models["deepseek-v4.1-flash"];
+        assert!(model.is_capped);
+        assert_eq!(model.evidence, "synced");
+        assert_eq!(model.reset_at, Some(future));
+        assert_eq!(model.status, "exhausted");
+
+        // Expired shared caps are ignored.
+        set_synced_caps(HashMap::from([(
+            uid.to_string(),
+            HashMap::from([("deepseek-v4.1-flash".to_string(), now_ms() - 1_000.0)]),
+        )]));
+        let quota = get_account_quota(uid, Edition::Intl, Some(&custom), Some(&empty_events));
+        assert!(!quota.models["deepseek-v4.1-flash"].is_capped);
+
+        set_synced_caps(HashMap::new());
     }
 
     #[test]
