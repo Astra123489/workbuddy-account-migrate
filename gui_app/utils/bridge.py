@@ -1097,7 +1097,26 @@ class Bridge:
                 continue
             if best_delta is None or delta < best_delta:
                 best, best_delta = event, delta
-        return best
+        if best is not None:
+            return best
+        # The client can rewrite the cap file later (for example when the
+        # account is signed in again), moving the file mtime minutes away from
+        # the 429 that produced it while ``resetAt`` still points at the same
+        # reset instant.  Fall back to the newest event from that reset window
+        # that happened before the cap file was last written.
+        if not reset_at:
+            return None
+        fallback: Optional[Dict[str, Any]] = None
+        for event in events:
+            event_ts = event.get("ts_ms")
+            if not event_ts or event_ts > cap_mtime_ms + CAP_EVENT_WINDOW_MS:
+                continue
+            event_reset = event.get("reset_at")
+            if not event_reset or abs(event_reset - reset_at) > RESET_MATCH_WINDOW_MS:
+                continue
+            if fallback is None or event_ts > (fallback.get("ts_ms") or 0):
+                fallback = event
+        return fallback
 
     @classmethod
     def get_account_quota(

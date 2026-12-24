@@ -1098,7 +1098,34 @@ pub fn match_cap_event<'a>(
             best_delta = Some(delta);
         }
     }
-    best
+    if best.is_some() {
+        return best;
+    }
+    // The client can rewrite the cap file later (for example when the account
+    // is signed in again), moving the file mtime minutes away from the 429
+    // that produced it while `resetAt` still points at the same reset instant.
+    // Fall back to the newest event from that reset window that happened
+    // before the cap file was last written.
+    let want_reset = reset_at?;
+    let mut fallback: Option<&QuotaEvent> = None;
+    for event in events {
+        if event.ts_ms > cap_mtime_ms + CAP_EVENT_WINDOW_MS {
+            continue;
+        }
+        let Some(found_reset) = event.reset_at else {
+            continue;
+        };
+        if (found_reset - want_reset).abs() > RESET_MATCH_WINDOW_MS {
+            continue;
+        }
+        if fallback
+            .map(|current| event.ts_ms > current.ts_ms)
+            .unwrap_or(true)
+        {
+            fallback = Some(event);
+        }
+    }
+    fallback
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1604,6 +1631,47 @@ mod tests {
         assert!(match_cap_event(&events, Some(101_000.0), Some(1_000_000.0)).is_none());
         assert!(match_cap_event(&events, None, None).is_none());
         assert!(match_cap_event(&[], Some(100_000.0), None).is_none());
+    }
+
+    #[test]
+    fn match_cap_event_falls_back_to_reset_when_cap_file_was_rewritten() {
+        let mk = |ts: f64, reset: Option<f64>| QuotaEvent {
+            ts_ms: ts,
+            model: "kimi-k3.2-flash".to_string(),
+            model_id: "kimi-k3.2-flash".to_string(),
+            kind: QUOTA_KIND_FREE.to_string(),
+            subcategory: None,
+            conversation_id: "c".to_string(),
+            reset_at: reset,
+            reset_friendly: None,
+            file: "f".to_string(),
+        };
+        // 429 at t=100s with reset at 500s; the client rewrites the cap file
+        // 6 minutes later (mtime 460s) keeping the same resetAt.
+        let event = mk(100_000.0, Some(500_000.0));
+        let found = match_cap_event(
+            std::slice::from_ref(&event),
+            Some(460_000.0),
+            Some(500_000.0),
+        );
+        assert_eq!(found.unwrap().ts_ms, 100_000.0);
+
+        // A different reset window must not match.
+        assert!(match_cap_event(
+            std::slice::from_ref(&event),
+            Some(460_000.0),
+            Some(900_000.0)
+        )
+        .is_none());
+
+        // An event logged after the cap file was last written is not used.
+        let later = mk(700_000.0, Some(500_000.0));
+        assert!(match_cap_event(
+            std::slice::from_ref(&later),
+            Some(460_000.0),
+            Some(500_000.0)
+        )
+        .is_none());
     }
 
     #[test]

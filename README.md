@@ -1125,6 +1125,19 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.1.7 (2026-12-24)
+
+- **Fixed exhausted models showing as "Available"**: a `model-rate-limit-cap`
+  entry that only carries a future `resetAt` (Kimi-K3.2-Flash does this) is
+  matched against the 429 log event that produced it. The match required the
+  cap file's modification time to be within 10 seconds of the 429, but the
+  WorkBuddy client can rewrite the cap file minutes later (e.g. when the
+  account signs in again), so the cap was ignored and every account showed
+  Kimi as available. Matching now falls back to the newest 429 from the same
+  reset instant that happened before the cap file was last written; the reset
+  must still agree, so inherited/stale caps are still ignored. Python bridge
+  mirrors the same rule.
+
 #### WorkBuddy Quest 1.1.6 (2026-12-24)
 
 - **Fixed tracked-model selection reverting to DeepSeek on some accounts**:
