@@ -10,6 +10,7 @@
 """
 
 import json
+import os
 import shutil
 import sqlite3
 import sys
@@ -49,6 +50,56 @@ def router_tests(check, root):
     check("Unknown model maps to None",
           Bridge._free_model_key("gpt-5", "intl", fallback_dir_str) is None)
     shutil.rmtree(str(fallback_dir), ignore_errors=True)
+
+    # --- 1b) WorkBuddy 5.13+ relocated auth directories ---
+    with tempfile.TemporaryDirectory(prefix="wb-auth-dirs-") as td:
+        tmp = Path(td)
+        home = tmp / "home"
+        local = tmp / "local"
+        saved = tmp / "saved_accounts"
+        labels_file = tmp / "labels.json"
+        (home / ".workbuddy-ai" / "auth").mkdir(parents=True)
+        (home / ".workbuddy" / "auth").mkdir(parents=True)
+        (local / "CodeBuddyExtension" / "Data" / "Public" / "auth").mkdir(parents=True)
+
+        def _info(uid, nick):
+            return json.dumps({"account": {"uid": uid, "nickname": nick, "uin": "1"}})
+
+        (home / ".workbuddy-ai" / "auth" / "workbuddy-desktop-ai.info").write_text(
+            _info("u-new-active", "new@example.com"), encoding="utf-8")
+        (home / ".workbuddy" / "auth" / "workbuddy-desktop-ai.2026-12-23T10-00-00Z.1.abc.info").write_text(
+            _info("u-new-snap", "snap@example.com"), encoding="utf-8")
+        (local / "CodeBuddyExtension" / "Data" / "Public" / "auth" / "workbuddy-desktop-ai.info").write_text(
+            _info("u-legacy", "legacy@example.com"), encoding="utf-8")
+        env = {"WORKBUDDY_MIGRATE_HOME": str(home), "LOCALAPPDATA": str(local)}
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(Bridge, "SAVED_ACCOUNTS_DIR", saved), \
+                mock.patch.object(Bridge, "LABELS_FILE", labels_file):
+            dirs = Bridge.get_auth_dirs("intl", None)
+            check("WorkBuddy 5.13 auth dirs come first",
+                  dirs[0] == home / ".workbuddy-ai" / "auth"
+                  and dirs[1] == home / ".workbuddy" / "auth"
+                  and dirs[-1] == local / "CodeBuddyExtension" / "Data" / "Public" / "auth",
+                  str(dirs))
+            accounts = Bridge.get_saved_accounts("intl", None)
+            check("saved logins include relocated and legacy auth dirs",
+                  set(accounts) == {"u-new-active", "u-new-snap", "u-legacy"},
+                  str(sorted(accounts)))
+            active_dir = Bridge.get_active_auth_dir("intl", None)
+            check("active auth dir follows the 5.13 relocated login",
+                  active_dir == home / ".workbuddy-ai" / "auth", str(active_dir))
+            logout_marker = active_dir / "workbuddy-desktop-ai.info.logged-out"
+            logout_marker.write_text("1", encoding="utf-8")
+            ok, _msg, _email = Bridge.activate_account_files("u-new-snap", "intl", None)
+            written = json.loads(
+                (active_dir / "workbuddy-desktop-ai.info").read_text(encoding="utf-8"))
+            legacy_written = json.loads(
+                (local / "CodeBuddyExtension" / "Data" / "Public" / "auth"
+                 / "workbuddy-desktop-ai.info").read_text(encoding="utf-8"))
+            check("account activation writes to the relocated auth dir",
+                  ok and written["account"]["uid"] == "u-new-snap"
+                  and not logout_marker.exists()
+                  and legacy_written["account"]["uid"] == "u-legacy")
 
     # --- 2) 配置加载会纠正非法值 ---
     cfg = ar.RouterConfig.from_dict({
@@ -97,7 +148,6 @@ def router_tests(check, root):
           and ar.RouterConfig.from_dict({"resume_monitor": True}).resume_monitor is True)
 
     from gui_app.utils import client_control
-    import os
     os.environ["WORKBUDDY_DEEPLINK_SCHEME"] = "workbuddy-ai"
     check("intl deep link targets the chat route",
           client_control.chat_deep_link("abc def", "intl")

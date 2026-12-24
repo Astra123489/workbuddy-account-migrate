@@ -120,7 +120,7 @@ class Bridge:
 
     @classmethod
     def get_auth_dir(cls) -> Path:
-        """Get the platform-specific directory where WorkBuddy stores auth credentials."""
+        """Legacy platform directory where WorkBuddy <= 5.12 stores credentials."""
         if sys.platform == "darwin":
             return Path.home() / "Library" / "Application Support" / "CodeBuddyExtension" / "Data" / "Public" / "auth"
         elif sys.platform == "win32":
@@ -131,11 +131,67 @@ class Bridge:
             return Path.home() / ".local" / "share" / "CodeBuddyExtension" / "Data" / "Public" / "auth"
 
     @classmethod
+    def _auth_dir_override(cls) -> Optional[Path]:
+        override = (os.environ.get("WORKBUDDY_AUTH_DIR") or "").strip()
+        return Path(override) if override else None
+
+    @classmethod
+    def get_relocated_auth_dirs(cls, edition: str = "intl", custom_dir: Optional[str] = None) -> List[Path]:
+        """WorkBuddy 5.13+ credential directories (data dir's auth/ folder)."""
+        override = cls._auth_dir_override()
+        if override is not None:
+            return [override]
+        dirs: List[Path] = []
+
+        def add(path: Path) -> None:
+            if path not in dirs:
+                dirs.append(path)
+
+        if custom_dir and Path(custom_dir).exists():
+            add(Path(custom_dir).resolve() / "auth")
+        home = cls.get_home()
+        if edition == "domestic":
+            add(home / ".workbuddy" / "auth")
+            add(home / ".workbuddy-ai" / "auth")
+        else:
+            add(home / ".workbuddy-ai" / "auth")
+            add(home / ".workbuddy" / "auth")
+        return dirs
+
+    @classmethod
+    def get_auth_dirs(cls, edition: str = "intl", custom_dir: Optional[str] = None) -> List[Path]:
+        """All directories that may hold saved login files, newest layout first."""
+        override = cls._auth_dir_override()
+        if override is not None:
+            return [override]
+        dirs = cls.get_relocated_auth_dirs(edition, custom_dir)
+        legacy = cls.get_auth_dir()
+        if legacy not in dirs:
+            dirs.append(legacy)
+        return dirs
+
+    @classmethod
+    def get_active_auth_dir(cls, edition: str = "intl", custom_dir: Optional[str] = None) -> Path:
+        """Directory WorkBuddy currently reads/writes credentials from for an edition."""
+        override = cls._auth_dir_override()
+        if override is not None:
+            return override
+        auth_filename = "workbuddy-desktop-ai.info" if edition == "intl" else "workbuddy-desktop.info"
+        for directory in cls.get_relocated_auth_dirs(edition, custom_dir):
+            if (
+                (directory / auth_filename).exists()
+                or (directory / f"{auth_filename}.logged-out").exists()
+                or (directory / f"{auth_filename}.migrated").exists()
+            ):
+                return directory
+        return cls.get_auth_dir()
+
+    @classmethod
     def get_saved_accounts(cls, edition: str = "intl", custom_dir: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
         """Discover, archive, and sync all saved account credentials."""
         cls.SAVED_ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
         labels = cls.get_account_labels(edition, custom_dir)
-        auth_dir = cls.get_auth_dir()
+        auth_dirs = cls.get_auth_dirs(edition, custom_dir)
 
         saved: Dict[str, Dict[str, Any]] = {}
 
@@ -156,8 +212,11 @@ class Bridge:
             except Exception:
                 pass
 
-        # 2. Sync from CodeBuddyExtension/Data/Public/auth
-        if auth_dir.exists():
+        # 2. Sync from every auth directory (WorkBuddy 5.13+ relocated dirs and
+        # the legacy CodeBuddyExtension directory).
+        for auth_dir in auth_dirs:
+            if not auth_dir.exists():
+                continue
             for f in auth_dir.glob("*.info"):
                 try:
                     data = json.loads(f.read_text(encoding="utf-8"))
@@ -1360,8 +1419,9 @@ class Bridge:
         labels = cls.get_account_labels(edition, custom_dir)
         target_email = labels.get(target_uid, target_acc.get("nickname", target_uid))
 
-        # Determine auth filename and active auth file
-        auth_dir = cls.get_auth_dir()
+        # Determine auth filename and active auth directory (WorkBuddy 5.13+
+        # relocated auth dir or legacy CodeBuddyExtension dir).
+        auth_dir = cls.get_active_auth_dir(edition, custom_dir)
         auth_dir.mkdir(parents=True, exist_ok=True)
         auth_filename = "workbuddy-desktop-ai.info" if edition == "intl" else "workbuddy-desktop.info"
         active_auth_file = auth_dir / auth_filename

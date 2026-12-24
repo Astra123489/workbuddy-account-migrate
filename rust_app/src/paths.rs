@@ -187,8 +187,12 @@ pub fn resolve_workbuddy_dir(edition: Edition, custom_dir: Option<&str>) -> Path
     resolve_edition_with_custom(edition, custom_dir).root
 }
 
-/// Platform-specific directory where WorkBuddy stores active auth credentials.
+/// Legacy platform directory where WorkBuddy <= 5.12 stores auth credentials.
 pub fn auth_dir() -> PathBuf {
+    legacy_auth_dir()
+}
+
+pub fn legacy_auth_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         let base = std::env::var_os("LOCALAPPDATA")
@@ -221,6 +225,87 @@ pub fn auth_dir() -> PathBuf {
             .join("Public")
             .join("auth")
     }
+}
+
+fn relocated_auth_dirs_from(
+    home_dir: &Path,
+    edition: Edition,
+    custom_dir: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    if let Some(custom) = custom_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(custom);
+        if p.exists() {
+            let root = std::fs::canonicalize(&p).unwrap_or(p);
+            push(root.join("auth"));
+        }
+    }
+    // WorkBuddy 5.13+ moved credentials into the data directory's auth/
+    // folder. Both editions share ~/.workbuddy/auth in some builds, so keep
+    // the other edition directory as a fallback for dual installs.
+    push(home_dir.join(edition.dir_name()).join("auth"));
+    for e in Edition::all() {
+        push(home_dir.join(e.dir_name()).join("auth"));
+    }
+    dirs
+}
+
+/// All relocated (WorkBuddy 5.13+) credential directories in priority order.
+pub fn relocated_auth_dirs(edition: Edition, custom_dir: Option<&str>) -> Vec<PathBuf> {
+    relocated_auth_dirs_from(&home(), edition, custom_dir)
+}
+
+/// Every directory that may hold saved login files, newest layout first.
+pub fn auth_dirs(edition: Edition, custom_dir: Option<&str>) -> Vec<PathBuf> {
+    if let Some(explicit) = std::env::var_os("WORKBUDDY_AUTH_DIR") {
+        if !explicit.is_empty() {
+            return vec![PathBuf::from(explicit)];
+        }
+    }
+    let mut dirs = relocated_auth_dirs(edition, custom_dir);
+    let legacy = legacy_auth_dir();
+    if !dirs.contains(&legacy) {
+        dirs.push(legacy);
+    }
+    dirs
+}
+
+fn active_auth_dir_from(
+    home_dir: &Path,
+    edition: Edition,
+    custom_dir: Option<&str>,
+    legacy: &Path,
+) -> PathBuf {
+    let active = match edition {
+        Edition::Intl => "workbuddy-desktop-ai.info",
+        Edition::Domestic => "workbuddy-desktop.info",
+    };
+    let logout = format!("{active}.logged-out");
+    let migrated = format!("{active}.migrated");
+    for dir in relocated_auth_dirs_from(home_dir, edition, custom_dir) {
+        if dir.join(active).exists()
+            || dir.join(&logout).exists()
+            || dir.join(&migrated).exists()
+        {
+            return dir;
+        }
+    }
+    legacy.to_path_buf()
+}
+
+/// Directory WorkBuddy currently reads/writes credentials from for an edition.
+pub fn active_auth_dir(edition: Edition, custom_dir: Option<&str>) -> PathBuf {
+    if let Some(explicit) = std::env::var_os("WORKBUDDY_AUTH_DIR") {
+        if !explicit.is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    active_auth_dir_from(&home(), edition, custom_dir, &legacy_auth_dir())
 }
 
 pub fn saved_accounts_dir() -> PathBuf {
@@ -383,6 +468,60 @@ mod tests {
         assert_eq!(fallback.root, home().join(".workbuddy-ai"));
         let missing = resolve_edition_with_custom(Edition::Intl, Some("Z:/definitely/not/here"));
         assert_eq!(missing.root, home().join(".workbuddy-ai"));
+    }
+
+    #[test]
+    fn relocated_auth_dirs_follow_workbuddy_migration() {
+        let tmp = TempDir::new("paths_auth_dirs");
+        let home_dir = tmp.join("home");
+        let legacy = tmp.join("legacy-auth");
+
+        let intl_dirs = relocated_auth_dirs_from(&home_dir, Edition::Intl, None);
+        assert_eq!(
+            intl_dirs,
+            vec![
+                home_dir.join(".workbuddy-ai").join("auth"),
+                home_dir.join(".workbuddy").join("auth"),
+            ]
+        );
+        let domestic_dirs = relocated_auth_dirs_from(&home_dir, Edition::Domestic, None);
+        assert_eq!(
+            domestic_dirs,
+            vec![
+                home_dir.join(".workbuddy").join("auth"),
+                home_dir.join(".workbuddy-ai").join("auth"),
+            ]
+        );
+
+        // Before migration the legacy CodeBuddyExtension directory is active.
+        assert_eq!(
+            active_auth_dir_from(&home_dir, Edition::Domestic, None, &legacy),
+            legacy
+        );
+
+        // A migrated/logged-out/new-login marker in the new shared dir switches
+        // both discovery and switching to ~/.workbuddy/auth.
+        let shared = home_dir.join(".workbuddy").join("auth");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("workbuddy-desktop.info.migrated"), "{}").unwrap();
+        assert_eq!(
+            active_auth_dir_from(&home_dir, Edition::Domestic, None, &legacy),
+            shared
+        );
+        // The international build also writes its active file into the shared dir.
+        std::fs::write(shared.join("workbuddy-desktop-ai.info"), "{}").unwrap();
+        assert_eq!(
+            active_auth_dir_from(&home_dir, Edition::Intl, None, &legacy),
+            shared
+        );
+        // An AI-edition login in ~/.workbuddy-ai/auth takes priority for Intl.
+        let intl_auth = home_dir.join(".workbuddy-ai").join("auth");
+        std::fs::create_dir_all(&intl_auth).unwrap();
+        std::fs::write(intl_auth.join("workbuddy-desktop-ai.info"), "{}").unwrap();
+        assert_eq!(
+            active_auth_dir_from(&home_dir, Edition::Intl, None, &legacy),
+            intl_auth
+        );
     }
 
     #[test]

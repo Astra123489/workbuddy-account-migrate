@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "",
     [string]$WixPath = $env:WIX,
     [switch]$SkipCargoBuild
 )
@@ -9,6 +9,13 @@ $ErrorActionPreference = "Stop"
 
 $installerDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $appDir = Split-Path -Parent $installerDir
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $cargoToml = Join-Path $appDir "Cargo.toml"
+    $match = Select-String -Path $cargoToml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+    if (-not $match) { throw "Could not read version from $cargoToml" }
+    $Version = $match.Matches[0].Groups[1].Value
+}
 
 function Invoke-Native {
     param([scriptblock]$Command)

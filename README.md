@@ -932,7 +932,7 @@ directories. The Python CLI, GUI and tests remain intact.
 ```bash
 cd rust_app
 cargo run --release          # build and launch the desktop app
-cargo test                   # 57 offline unit tests
+cargo test                   # 59 offline unit tests
 ```
 
 Requirements: a recent stable Rust toolchain (tested with `rustc 1.98.1`,
@@ -1015,8 +1015,8 @@ intermediates (`build/`) and the MSI (`output/`) are git-ignored.
 Silent install/uninstall for testing:
 
 ```powershell
-msiexec /i WorkBuddyQuest-1.0.0-x64.msi /qn /norestart
-msiexec /x WorkBuddyQuest-1.0.0-x64.msi /qn /norestart
+msiexec /i WorkBuddyQuest-1.0.1-x64.msi /qn /norestart
+msiexec /x WorkBuddyQuest-1.0.1-x64.msi /qn /norestart
 ```
 
 **Release automation.** `.github/workflows/release.yml` runs when a `v*` tag is
@@ -1072,6 +1072,13 @@ Notes:
 - `WORKBUDDY_MIGRATE_ROOT` and `WORKBUDDY_MIGRATE_HOME` environment variables
   can point the app at a custom project root or WorkBuddy home (used for
   fixtures and tests).
+- Saved logins are discovered from both the WorkBuddy 5.13+ relocated auth
+  directories (`~/.workbuddy/auth` and `~/.workbuddy-ai/auth`) and the legacy
+  platform `CodeBuddyExtension/Data/Public/auth` directory. Account switching
+  writes to whichever directory the installed WorkBuddy build actually uses,
+  detected via its active `.info`, `.logged-out` or `.migrated` markers.
+  `WORKBUDDY_AUTH_DIR` can override the credential directory for portable or
+  test setups.
 - The interface embeds **Nunito** (Regular, Bold, ExtraBold and Black, each
   with an extended subset), Copyright 2014 The Nunito Project Authors
   (<https://github.com/googlefonts/nunito>), licensed under the SIL Open Font
@@ -1081,6 +1088,13 @@ Notes:
 
 #### Unreleased
 
+- **WorkBuddy 5.13+ saved-login discovery fix**: saved logins are now read from
+  the relocated `~/.workbuddy/auth` and `~/.workbuddy-ai/auth` directories as
+  well as the legacy `CodeBuddyExtension/Data/Public/auth` folder, and account
+  switching writes to the directory the installed WorkBuddy build actually
+  reads (new layout when active login, logout or `.migrated` markers are
+  present, legacy directory otherwise). Fixes fresh installs showing only one
+  saved login on machines updated to WorkBuddy 5.13+.
 - **Paid-credit continuation and routing modes**: added per-account paid-credit
   fallback after free-quota exhaustion and explicit **Auto router on free
   quota** / **Auto router on credit** modes in the Python and Rust UIs, CLI

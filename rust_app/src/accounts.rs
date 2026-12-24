@@ -93,7 +93,7 @@ fn path_mtime_ns(path: &Path) -> u128 {
 }
 
 pub fn auth_dir() -> PathBuf {
-    paths::auth_dir()
+    paths::legacy_auth_dir()
 }
 
 pub fn active_auth_filename(edition: Edition) -> &'static str {
@@ -299,12 +299,19 @@ fn parse_info_file(path: &Path) -> Option<(String, String, String)> {
 pub fn get_saved_accounts(edition: Edition, custom_dir: Option<&str>) -> Vec<SavedAccount> {
     let saved_dir = saved_dir();
     let labels = get_account_labels(edition, custom_dir);
-    let auth_dir = auth_dir();
+    collect_saved_accounts(&saved_dir, &labels, &paths::auth_dirs(edition, custom_dir))
+}
 
+fn collect_saved_accounts(
+    saved_dir: &Path,
+    labels: &HashMap<String, String>,
+    auth_dirs: &[PathBuf],
+) -> Vec<SavedAccount> {
+    let _ = fs::create_dir_all(saved_dir);
     let mut saved: HashMap<String, SavedAccount> = HashMap::new();
 
     // 1. Existing saved accounts.
-    if let Ok(entries) = fs::read_dir(&saved_dir) {
+    if let Ok(entries) = fs::read_dir(saved_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("info") {
@@ -331,37 +338,42 @@ pub fn get_saved_accounts(edition: Edition, custom_dir: Option<&str>) -> Vec<Sav
         }
     }
 
-    // 2. Sync from the active auth directory.
-    if auth_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&auth_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("info") {
-                    continue;
-                }
-                let Some((uid, nickname, uin)) = parse_info_file(&path) else {
-                    continue;
-                };
-                let mtime = fs::metadata(&path).map(|m| mtime_secs(&m)).unwrap_or(0.0);
-                let should_copy = match saved.get(&uid) {
-                    Some(existing) => mtime >= existing.mtime,
-                    None => true,
-                };
-                if should_copy {
-                    let target = saved_dir.join(format!("{uid}.info"));
-                    if fs::copy(&path, &target).is_ok() {
-                        let email = labels.get(&uid).cloned().unwrap_or(nickname);
-                        saved.insert(
-                            uid.clone(),
-                            SavedAccount {
-                                uid,
-                                email,
-                                uin,
-                                mtime,
-                                file: target.to_string_lossy().into_owned(),
-                            },
-                        );
-                    }
+    // 2. Sync from every auth directory (WorkBuddy 5.13+ relocated dirs and
+    // the legacy CodeBuddyExtension directory).
+    for auth_dir in auth_dirs {
+        if !auth_dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(auth_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("info") {
+                continue;
+            }
+            let Some((uid, nickname, uin)) = parse_info_file(&path) else {
+                continue;
+            };
+            let mtime = fs::metadata(&path).map(|m| mtime_secs(&m)).unwrap_or(0.0);
+            let should_copy = match saved.get(&uid) {
+                Some(existing) => mtime >= existing.mtime,
+                None => true,
+            };
+            if should_copy {
+                let target = saved_dir.join(format!("{uid}.info"));
+                if fs::copy(&path, &target).is_ok() {
+                    let email = labels.get(&uid).cloned().unwrap_or(nickname);
+                    saved.insert(
+                        uid.clone(),
+                        SavedAccount {
+                            uid,
+                            email,
+                            uin,
+                            mtime,
+                            file: target.to_string_lossy().into_owned(),
+                        },
+                    );
                 }
             }
         }
@@ -373,7 +385,7 @@ pub fn get_saved_accounts(edition: Edition, custom_dir: Option<&str>) -> Vec<Sav
             .partial_cmp(&a.mtime)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    write_index(&saved_dir, &list);
+    write_index(saved_dir, &list);
     list
 }
 
@@ -480,7 +492,7 @@ pub fn activate_account_files(
             }
         });
 
-    let auth_dir = auth_dir();
+    let auth_dir = paths::active_auth_dir(edition, custom_dir);
     let _ = fs::create_dir_all(&auth_dir);
     let auth_filename = active_auth_filename(edition);
     let active_auth_file = auth_dir.join(auth_filename);
@@ -1270,6 +1282,7 @@ pub fn today_string() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::TempDir;
 
     #[test]
     fn auth_filenames_and_info_uid() {
@@ -1282,6 +1295,61 @@ mod tests {
         let today = today_string();
         assert_eq!(today.len(), 10);
         assert_eq!(today.matches('-').count(), 2);
+    }
+
+    #[test]
+    fn saved_accounts_sync_from_all_auth_directories() {
+        let tmp = TempDir::new("saved_auth_dirs");
+        let saved_dir = tmp.join("saved_accounts");
+        std::fs::create_dir_all(&saved_dir).unwrap();
+        let new_intl = tmp.join("home/.workbuddy-ai/auth");
+        let new_shared = tmp.join("home/.workbuddy/auth");
+        let legacy = tmp.join("legacy/CodeBuddyExtension/Data/Public/auth");
+        std::fs::create_dir_all(&new_intl).unwrap();
+        std::fs::create_dir_all(&new_shared).unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+
+        let info = |uid: &str, email: &str| {
+            json!({"account": {"uid": uid, "nickname": email, "uin": "1"}}).to_string()
+        };
+        std::fs::write(
+            new_intl.join("workbuddy-desktop-ai.info"),
+            info("u-intl-active", "intl@example.com"),
+        )
+        .unwrap();
+        std::fs::write(
+            new_shared.join("workbuddy-desktop-ai.2026-12-23T10-00-00Z.1.abc.info"),
+            info("u-intl-snapshot", "snapshot@example.com"),
+        )
+        .unwrap();
+        std::fs::write(
+            legacy.join("workbuddy-desktop-ai.info"),
+            info("u-legacy", "legacy@example.com"),
+        )
+        .unwrap();
+        std::fs::write(
+            saved_dir.join("u-existing.info"),
+            info("u-existing", "existing@example.com"),
+        )
+        .unwrap();
+
+        let mut labels = HashMap::new();
+        labels.insert("u-intl-active".to_string(), "Intl Label".to_string());
+        let list = collect_saved_accounts(
+            &saved_dir,
+            &labels,
+            &[new_intl, new_shared, legacy],
+        );
+        let mut uids: Vec<&str> = list.iter().map(|a| a.uid.as_str()).collect();
+        uids.sort();
+        assert_eq!(
+            uids,
+            vec!["u-existing", "u-intl-active", "u-intl-snapshot", "u-legacy"]
+        );
+        let active = list.iter().find(|a| a.uid == "u-intl-active").unwrap();
+        assert_eq!(active.email, "Intl Label");
+        assert!(saved_dir.join("u-intl-snapshot.info").exists());
+        assert!(saved_dir.join("index.json").exists());
     }
 
     #[test]
