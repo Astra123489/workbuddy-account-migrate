@@ -31,6 +31,7 @@ _QUOTA_LOG_TS_RE = re.compile(
 _QUOTA_ISO_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?Z?")
 _QUOTA_429_RE = re.compile(r'"error_category"\s*:\s*"quota"')
 _QUOTA_MODEL_RE = re.compile(r'"model"\s*:\s*"([^"]+)"')
+_QUOTA_SUBCATEGORY_RE = re.compile(r'"error_subcategory"\s*:\s*"([^"]*)"')
 _QUOTA_CONVERSATION_RE = re.compile(r'"conversation_id"\s*:\s*"([^"]+)"')
 _QUOTA_RESET_RE = re.compile(
     r"usage will reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC([+-]\d{1,2})"
@@ -212,9 +213,10 @@ class Bridge:
         except Exception:
             return "Never"
 
-    # Free / zero-credit models worth tracking. ``deepseek-v4.1-flash`` is the
-    # current 0-credit model (``credits: x0.00`` in wb-product-config.json);
-    # the others are kept for older clients / promotions.
+    # Fallback only.  The live list of free models and their paid-credit
+    # mappings is discovered from the WorkBuddy app's own product config
+    # (``ModelRateLimitCap.lines``).  These entries keep the router usable
+    # when no product config has been written yet (fresh install / CLI only).
     TRACKED_FREE_MODELS = {
         "deepseek-v4.1-flash": "DeepSeek-V4.1-Flash",
         "hy4-flash-free": "HY4-Flash (Free)",
@@ -222,28 +224,373 @@ class Bridge:
         "glm-5.3-flash": "GLM-5.3-Flash",
         "gemini-3.5-flash": "Gemini-3.5-Flash",
     }
+    PAID_MODEL_FALLBACKS = {
+        "deepseek-v4.1-flash": "deepseek-v4.1-flash-sg",
+        "hy4-flash-free": "hy4flash",
+        "hy4-flash": "hy4flash",
+    }
+    PAID_MODEL_NAMES = {
+        "deepseek-v4.1-flash-sg": "DeepSeek-V4.1-Flash (Credits)",
+        "hy4flash": "Hy4 flash (Credits)",
+    }
+    QUOTA_KIND_FREE = "free_quota"
+    QUOTA_KIND_CREDIT = "credit"
+    _MODEL_REGISTRY_CACHE: Dict[str, Tuple[Any, List[Dict[str, Any]]]] = {}
 
     @staticmethod
-    def _free_model_key(model_id: str) -> Optional[str]:
-        """Map a WorkBuddy rate-limit model ID onto one of the tracked free models.
+    def _normalize_free_key(free_id: str) -> str:
+        """Canonical key for a WorkBuddy free-model id.
 
-        WorkBuddy is not consistent about the exact ID it writes to
-        ``model-rate-limit-cap.json`` (e.g. hy4-flash / hy-4-flash /
-        hunyuan-4-flash), so match on the distinctive parts of the name.
+        Preserves the historical HY4 / GLM / Gemini keys so saved router
+        configs keep working, while new models (Kimi, future releases) use the
+        exact ``freeId`` from the client product config.
         """
-        low = (model_id or "").lower()
-        # DeepSeek V4.1 Flash is the 0-credit model; the ``-sg`` variant is a
-        # different, paid routing endpoint and must not share its cap bucket.
-        if "deepseek" in low and "flash" in low and "-sg" not in low:
-            return "deepseek-v4.1-flash"
-        if ("hy4" in low or "hunyuan" in low or (low.startswith("hy") and "flash" in low)):
-            if "free" in low:
-                return "hy4-flash-free"
+        low = (free_id or "").strip().lower()
+        if low in ("hy4flash-free", "hy4-flash-free", "hunyuan-flash-free"):
+            return "hy4-flash-free"
+        if low in ("hy4flash", "hy4-flash", "hunyuan-flash"):
             return "hy4-flash"
-        if "glm" in low:
-            return "glm-5.3-flash"
-        if "gemini" in low:
-            return "gemini-3.5-flash"
+        if (low.startswith("glm-") or low.startswith("gemini-")) and low.endswith("-free"):
+            return low[:-5]
+        return low
+
+    @staticmethod
+    def _unwrap_product_config(data: Any) -> Tuple[Optional[Dict[str, Any]], Any]:
+        if not isinstance(data, dict):
+            return None, None
+        snapshot = data.get("product-config-snapshot")
+        if isinstance(snapshot, dict) and isinstance(snapshot.get("data"), dict):
+            return snapshot["data"], snapshot.get("savedAt")
+        return data, None
+
+    @staticmethod
+    def _config_timestamp(root: Dict[str, Any], saved_at: Any, path: Path) -> float:
+        candidates: List[float] = []
+        for raw in (saved_at, root.get("date")):
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+                candidates.append(float(raw) / 1000.0 if raw > 1e11 else float(raw))
+            elif isinstance(raw, str) and raw.strip():
+                try:
+                    text = raw.strip().replace("Z", "+00:00")
+                    dt = datetime.fromisoformat(text)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    candidates.append(dt.timestamp())
+                except ValueError:
+                    pass
+        if candidates:
+            return max(candidates)
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    @classmethod
+    def _product_config_paths(cls, workbuddy_dir: Path) -> List[Path]:
+        paths: List[Path] = []
+        storage_dir = workbuddy_dir / "storage"
+        if storage_dir.is_dir():
+            try:
+                users = [
+                    d for d in os.scandir(storage_dir)
+                    if d.is_dir() and d.name.startswith("user-")
+                ]
+            except OSError:
+                users = []
+            for user in users:
+                user_path = Path(user.path)
+                direct = user_path / "wb-product-config.json"
+                if direct.is_file():
+                    paths.append(direct)
+                scoped_dir = user_path / "scoped"
+                if scoped_dir.is_dir():
+                    try:
+                        scopes = [s for s in os.scandir(scoped_dir) if s.is_dir()]
+                    except OSError:
+                        scopes = []
+                    for scope in scopes:
+                        candidate = Path(scope.path) / "wb-product-config.json"
+                        if candidate.is_file():
+                            paths.append(candidate)
+        snap_dir = workbuddy_dir / "product-snapshots"
+        if snap_dir.is_dir():
+            try:
+                paths.extend(
+                    p for p in snap_dir.glob("acc-product-config-v3-*.json") if p.is_file()
+                )
+            except OSError:
+                pass
+        if not paths:
+            cache_dir = workbuddy_dir / "cache"
+            if cache_dir.is_dir():
+                try:
+                    paths.extend(
+                        p for p in cache_dir.glob("acc-product-config-v3-*.json") if p.is_file()
+                    )
+                except OSError:
+                    pass
+        return list(dict.fromkeys(paths))
+
+    @classmethod
+    def model_registry(
+        cls,
+        edition: str = "intl",
+        custom_dir: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return the free-model registry discovered from WorkBuddy config.
+
+        Each entry is ``{"key", "name", "paid_id", "paid_name", "free_id"}``.
+        WorkBuddy writes the current mapping to
+        ``storage/user-*/scoped/*/wb-product-config.json`` and full snapshots
+        to ``product-snapshots/acc-product-config-v3-*.json``.  Newer configs
+        win when the same model is listed more than once; entries only present
+        in older configs (e.g. another signed-in account's snapshot) are kept.
+        """
+        workbuddy_dir = cls.resolve_workbuddy_dir(edition, custom_dir)
+        paths = cls._product_config_paths(workbuddy_dir)
+        signature: List[Tuple[str, int, int]] = []
+        for path in paths:
+            try:
+                st = path.stat()
+                signature.append((str(path), int(st.st_mtime_ns), int(st.st_size)))
+            except OSError:
+                continue
+        cache_key = str(workbuddy_dir)
+        cached = cls._MODEL_REGISTRY_CACHE.get(cache_key)
+        if cached is not None and cached[0] == signature:
+            return [dict(item) for item in cached[1]]
+
+        configs: List[Tuple[float, Dict[str, Any]]] = []
+        for path in paths:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            root, saved_at = cls._unwrap_product_config(data)
+            if root is None:
+                continue
+            features = root.get("productFeaturesConfig") or {}
+            cap = features.get("ModelRateLimitCap") if isinstance(features, dict) else None
+            lines = cap.get("lines") if isinstance(cap, dict) else None
+            if not isinstance(lines, list) or not lines:
+                continue
+            configs.append((cls._config_timestamp(root, saved_at, path), root))
+        configs.sort(key=lambda item: item[0], reverse=True)
+        if configs:
+            # Only the newest product config defines the live free-model list;
+            # older per-account copies and cache files are stale.
+            newest_ts = configs[0][0]
+            configs = [item for item in configs if abs(item[0] - newest_ts) < 0.001]
+
+        entries: List[Dict[str, Any]] = []
+        seen: set = set()
+        for _ts, root in configs:
+            model_names: Dict[str, str] = {}
+            models = root.get("models")
+            if isinstance(models, list):
+                for item in models:
+                    if not isinstance(item, dict):
+                        continue
+                    mid = str(item.get("id") or "").strip()
+                    mname = str(item.get("name") or "").strip()
+                    if mid and mname:
+                        model_names[mid.lower()] = mname
+            features = root.get("productFeaturesConfig") or {}
+            cap = features.get("ModelRateLimitCap") if isinstance(features, dict) else None
+            lines = cap.get("lines") if isinstance(cap, dict) else []
+            if not isinstance(lines, list):
+                continue
+            for line in lines:
+                if not isinstance(line, dict):
+                    continue
+                free_id_raw = str(line.get("freeId") or "").strip()
+                if not free_id_raw:
+                    continue
+                key = cls._normalize_free_key(free_id_raw)
+                if not key or key in seen:
+                    continue
+                name = str(line.get("displayName") or "").strip()
+                if not name:
+                    name = (
+                        model_names.get(free_id_raw.lower())
+                        or model_names.get(key)
+                        or cls.TRACKED_FREE_MODELS.get(key)
+                        or key
+                    )
+                paid_id = ""
+                allow = line.get("allowPaidSwitch")
+                if allow is not False:
+                    paid_id = str(line.get("paidId") or "").strip()
+                paid_name = f"{name} (Credits)" if paid_id else ""
+                seen.add(key)
+                entries.append({
+                    "key": key,
+                    "free_id": free_id_raw,
+                    "name": name,
+                    "paid_id": paid_id or None,
+                    "paid_name": paid_name or None,
+                })
+
+        if not entries:
+            for key, name in cls.TRACKED_FREE_MODELS.items():
+                paid_id = cls.PAID_MODEL_FALLBACKS.get(key)
+                entries.append({
+                    "key": key,
+                    "free_id": key,
+                    "name": name,
+                    "paid_id": paid_id,
+                    "paid_name": (
+                        cls.PAID_MODEL_NAMES.get(paid_id, f"{name} (Credits)")
+                        if paid_id else None
+                    ),
+                })
+
+        cls._MODEL_REGISTRY_CACHE[cache_key] = (signature, entries)
+        return [dict(item) for item in entries]
+
+    @classmethod
+    def free_model_choices(
+        cls,
+        edition: str = "intl",
+        custom_dir: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """Mapping of available free-model ids to display names."""
+        return {
+            entry["key"]: entry["name"]
+            for entry in cls.model_registry(edition, custom_dir)
+        }
+
+    @classmethod
+    def model_entry(
+        cls,
+        free_key: str,
+        edition: str = "intl",
+        custom_dir: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        key = cls._normalize_free_key(free_key)
+        for entry in cls.model_registry(edition, custom_dir):
+            if entry["key"] == key:
+                return entry
+        return None
+
+    @classmethod
+    def model_display_name(
+        cls,
+        model_id: str,
+        edition: str = "intl",
+        custom_dir: Optional[str] = None,
+    ) -> str:
+        raw = (model_id or "").strip()
+        low = raw.lower()
+        for entry in cls.model_registry(edition, custom_dir):
+            if low in (entry["key"].lower(), (entry.get("free_id") or "").lower()):
+                return entry["name"]
+            if entry.get("paid_id") and low == entry["paid_id"].lower():
+                return entry.get("paid_name") or f"{entry['name']} (Credits)"
+        if raw in cls.PAID_MODEL_NAMES:
+            return cls.PAID_MODEL_NAMES[raw]
+        if raw in cls.TRACKED_FREE_MODELS:
+            return cls.TRACKED_FREE_MODELS[raw]
+        return raw or model_id
+
+    @classmethod
+    def paid_model_id(
+        cls,
+        free_key: str,
+        edition: str = "intl",
+        custom_dir: Optional[str] = None,
+    ) -> Optional[str]:
+        """Resolve the paid-credit model mapped from a free model."""
+        key = cls._normalize_free_key(free_key)
+        for entry in cls.model_registry(edition, custom_dir):
+            if entry["key"] == key:
+                return entry.get("paid_id") or None
+        return cls.PAID_MODEL_FALLBACKS.get(key)
+
+    @classmethod
+    def classify_quota_kind(cls, line: str, subcategory: str = "") -> str:
+        """Classify a real HTTP 429 quota record as free-quota or credit."""
+        sub = (subcategory or "").lower()
+        if "balance" in sub or "credit" in sub:
+            return cls.QUOTA_KIND_CREDIT
+        low = (line or "").lower()
+        if "credits exhausted" in low or "credit balance exhausted" in low:
+            return cls.QUOTA_KIND_CREDIT
+        return cls.QUOTA_KIND_FREE
+
+    @classmethod
+    def _free_model_key(
+        cls,
+        model_id: str,
+        edition: str = "intl",
+        custom_dir: Optional[str] = None,
+    ) -> Optional[str]:
+        """Map a WorkBuddy rate-limit model id onto a discovered free model.
+
+        Handles both the current product-config ids and the older aliases the
+        client has written to ``model-rate-limit-cap.json`` (e.g. hy4-flash /
+        hy-4-flash / hunyuan-flash).  Paid ids and their ``-sg`` / ``-paid``
+        variants never collapse into a free bucket.
+        """
+        raw = (model_id or "").strip().lower()
+        if not raw:
+            return None
+        registry = cls.model_registry(edition, custom_dir)
+        norm = cls._normalize_free_key(raw)
+        for entry in registry:
+            key = entry["key"]
+            free_id = (entry.get("free_id") or "").lower()
+            if raw in (key, free_id) or norm == key:
+                return key
+            compact = re.sub(r"[^a-z0-9]", "", raw)
+            if compact and compact == re.sub(r"[^a-z0-9]", "", key):
+                return key
+        paid_ids = {str(e.get("paid_id") or "").lower() for e in registry if e.get("paid_id")}
+        if raw in paid_ids or raw.endswith("-paid") or "-sg" in raw or raw.endswith("-credits"):
+            return None
+
+        keys = [entry["key"] for entry in registry]
+        keys_set = set(keys)
+        norm_no_free = re.sub(r"[-_]?free$", "", norm)
+        for key in keys:
+            if norm_no_free == key:
+                return key
+
+        if "deepseek" in raw and "flash" in raw:
+            for key in keys:
+                if "deepseek" in key and "flash" in key:
+                    return key
+            return "deepseek-v4.1-flash" if "deepseek-v4.1-flash" in keys_set else None
+        if "kimi" in raw and "flash" in raw:
+            for key in keys:
+                if "kimi" in key and "flash" in key:
+                    return key
+            return "kimi-k3.2-flash" if "kimi-k3.2-flash" in keys_set else None
+        if "hy4" in raw or "hunyuan" in raw or (raw.startswith("hy") and "flash" in raw):
+            candidates = [
+                key for key in keys
+                if "hy4" in key or "hunyuan" in key or key.startswith("hy")
+            ]
+            if "free" in raw:
+                for key in candidates:
+                    if "free" in key:
+                        return key
+            if "hy4-flash" in keys_set:
+                return "hy4-flash"
+            for key in candidates:
+                if "free" in key:
+                    return key
+            return None
+        if "glm" in raw:
+            for key in keys:
+                if "glm" in key and ("flash" in key) == ("flash" in raw):
+                    return key
+            return "glm-5.3-flash" if "glm-5.3-flash" in keys_set else None
+        if "gemini" in raw:
+            for key in keys:
+                if "gemini" in key and ("flash" in key) == ("flash" in raw):
+                    return key
+            return "gemini-3.5-flash" if "gemini-3.5-flash" in keys_set else None
         return None
 
     @staticmethod
@@ -467,9 +814,15 @@ class Bridge:
                 ts_ms = cls._quota_log_ts_ms(line)
                 if model_match and ts_ms is not None:
                     conversation_match = _QUOTA_CONVERSATION_RE.search(line)
+                    sub_match = _QUOTA_SUBCATEGORY_RE.search(line)
+                    subcategory = (
+                        sub_match.group(1) if sub_match and sub_match.group(1).strip() else None
+                    )
                     entry["events"].append({
                         "ts_ms": ts_ms,
                         "model_id": model_match.group(1),
+                        "kind": cls.classify_quota_kind(line, subcategory or ""),
+                        "subcategory": subcategory,
                         "conversation_id": (
                             conversation_match.group(1) if conversation_match else ""
                         ),
@@ -487,29 +840,17 @@ class Bridge:
         return entry["events"], entry["markers"]
 
     @classmethod
-    def get_quota_events(
+    def _collect_log_events(
         cls,
-        model: str,
         edition: str = "intl",
         custom_dir: Optional[str] = None,
         days: int = 2,
-    ) -> List[Dict[str, Any]]:
-        """Return real quota-error (HTTP 429) events for ``model``.
-
-        The client writes a structured ``agent.model_call.completed`` record
-        with ``error_category="quota"`` whenever the model endpoint rejects a
-        request.  Those records are the only trustworthy exhaustion signal; a
-        ``model-rate-limit-cap`` file on its own is not (see the module-level
-        comment).
-
-        The reset instant is not part of that record, so it is taken from the
-        nearby ``usage will reset at ...`` line and attached to the closest
-        event.
-        """
+    ) -> Tuple[List[Dict[str, Any]], List[Tuple[float, float]]]:
+        """Scan recent client log days once; return raw 429 events + markers."""
         workbuddy_dir = cls.resolve_workbuddy_dir(edition, custom_dir)
         logs_dir = workbuddy_dir / "logs"
         if not logs_dir.is_dir():
-            return []
+            return [], []
 
         day_dirs = sorted(
             (d for d in logs_dir.iterdir()
@@ -528,7 +869,7 @@ class Bridge:
             for stale in [k for k in _QUOTA_FILE_CACHE if k not in alive]:
                 _QUOTA_FILE_CACHE.pop(stale, None)
         if not files:
-            return []
+            return [], []
 
         raw_events: List[Dict[str, Any]] = []
         markers: List[Tuple[float, float]] = []
@@ -539,12 +880,36 @@ class Bridge:
                 continue
             raw_events.extend(file_events)
             markers.extend(file_markers)
-
         markers.sort(key=lambda m: m[0])
+        return raw_events, markers
+
+    @classmethod
+    def get_quota_events(
+        cls,
+        model: str,
+        edition: str = "intl",
+        custom_dir: Optional[str] = None,
+        days: int = 2,
+    ) -> List[Dict[str, Any]]:
+        """Return real free-quota (HTTP 429) events for ``model``.
+
+        The client writes a structured ``agent.model_call.completed`` record
+        with ``error_category="quota"`` whenever the model endpoint rejects a
+        request.  Those records are the only trustworthy exhaustion signal; a
+        ``model-rate-limit-cap`` file on its own is not (see the module-level
+        comment).
+
+        The reset instant is not part of that record, so it is taken from the
+        nearby ``usage will reset at ...`` line and attached to the closest
+        event.
+        """
+        raw_events, markers = cls._collect_log_events(edition, custom_dir, days)
         events: List[Dict[str, Any]] = []
         seen = set()
         for raw_event in raw_events:
-            if cls._free_model_key(raw_event["model_id"]) != model:
+            if raw_event.get("kind", cls.QUOTA_KIND_FREE) != cls.QUOTA_KIND_FREE:
+                continue
+            if cls._free_model_key(raw_event["model_id"], edition, custom_dir) != model:
                 continue
             ts_ms = raw_event["ts_ms"]
             # Log lines may be duplicated across files; keep one per event.
@@ -569,6 +934,72 @@ class Bridge:
             events.append({
                 "ts_ms": ts_ms,
                 "model": model,
+                "model_id": raw_event["model_id"],
+                "kind": cls.QUOTA_KIND_FREE,
+                "subcategory": raw_event.get("subcategory"),
+                "conversation_id": raw_event.get("conversation_id") or "",
+                "reset_at": reset_at,
+                "reset_friendly": cls.friendly_reset(reset_at),
+                "file": raw_event["file"],
+            })
+
+        events.sort(key=lambda event: event.get("ts_ms") or 0)
+        return events
+
+    @classmethod
+    def get_credit_events(
+        cls,
+        free_model: str,
+        edition: str = "intl",
+        custom_dir: Optional[str] = None,
+        days: int = 2,
+    ) -> List[Dict[str, Any]]:
+        """Return paid-credit exhaustion (HTTP 429) events for a free model.
+
+        The client logs credit exhaustion with ``error_subcategory =
+        quota_balance_exhausted`` and may report the free model id even when
+        the paid model was used, so classification is by subcategory/message.
+        """
+        raw_events, markers = cls._collect_log_events(edition, custom_dir, days)
+        paid_id = cls.paid_model_id(free_model, edition, custom_dir)
+        paid_low = (paid_id or "").lower()
+        free_low = (free_model or "").lower()
+        events: List[Dict[str, Any]] = []
+        seen = set()
+        for raw_event in raw_events:
+            if raw_event.get("kind") != cls.QUOTA_KIND_CREDIT:
+                continue
+            raw_low = (raw_event.get("model_id") or "").lower()
+            matches = (
+                cls._free_model_key(raw_event.get("model_id") or "", edition, custom_dir) == free_model
+                or raw_low == free_low
+                or (paid_low and raw_low == paid_low)
+            )
+            if not matches:
+                continue
+            ts_ms = raw_event["ts_ms"]
+            dedupe_key = (
+                round(ts_ms),
+                free_model,
+                raw_event.get("conversation_id") or "",
+            )
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            reset_at = None
+            best_delta = None
+            for marker_ts, marker_reset in markers:
+                delta = abs(marker_ts - ts_ms)
+                if delta > 15_000:
+                    continue
+                if best_delta is None or delta < best_delta:
+                    best_delta, reset_at = delta, marker_reset
+            events.append({
+                "ts_ms": ts_ms,
+                "model": free_model,
+                "model_id": raw_event["model_id"],
+                "kind": cls.QUOTA_KIND_CREDIT,
+                "subcategory": raw_event.get("subcategory"),
                 "conversation_id": raw_event.get("conversation_id") or "",
                 "reset_at": reset_at,
                 "reset_friendly": cls.friendly_reset(reset_at),
@@ -657,12 +1088,13 @@ class Bridge:
                         cap_files.append(candidate)
         cap_files = list(dict.fromkeys(cap_files))
 
+        registry = cls.model_registry(edition, custom_dir)
         tracked_models: Dict[str, Dict[str, Any]] = {
-            key: {
-                "name": name,
+            entry["key"]: {
+                "name": entry["name"],
                 "is_capped": False,
                 "status": "available",
-                "status_str": "🟢 Available",
+                "status_str": "Available",
                 "remaining": None,
                 "reset_at": None,
                 "reset_friendly": None,
@@ -672,7 +1104,7 @@ class Bridge:
                 "evidence": "none",
                 "evidence_ts_ms": None,
             }
-            for key, name in cls.TRACKED_FREE_MODELS.items()
+            for entry in registry
         }
 
         if cap_files:
@@ -687,9 +1119,24 @@ class Bridge:
                     cap_mtime_ms = 0.0
 
                 for m_id, m_data in cls._iter_cap_entries(data):
-                    canonical_key = cls._free_model_key(m_id)
+                    canonical_key = cls._free_model_key(m_id, edition, custom_dir)
                     if not canonical_key:
                         continue  # ignore untracked/retired models (e.g. paid DeepSeek-SG)
+                    if canonical_key not in tracked_models:
+                        tracked_models[canonical_key] = {
+                            "name": cls.model_display_name(canonical_key, edition, custom_dir),
+                            "is_capped": False,
+                            "status": "available",
+                            "status_str": "Available",
+                            "remaining": None,
+                            "reset_at": None,
+                            "reset_friendly": None,
+                            "reset_dt_str": None,
+                            "cap_present": False,
+                            "cap_mtime_ms": None,
+                            "evidence": "none",
+                            "evidence_ts_ms": None,
+                        }
 
                     reset_at = m_data.get("resetAt")
                     has_reset = isinstance(reset_at, (int, float)) and reset_at > 0
@@ -776,7 +1223,111 @@ class Bridge:
             "reset_friendly": hy.get("reset_friendly"),
             "reset_dt_str": hy.get("reset_dt_str"),
             "models": tracked_models,
+            "credit_exhausted": False,
+            "credit_evidence_ts_ms": None,
         }
+
+    @classmethod
+    def set_session_model(
+        cls,
+        session_id: str,
+        to_model_id: str,
+        to_model_name: str = "",
+        edition: str = "intl",
+        custom_dir: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """Switch the model stored on one conversation row.
+
+        The client persists a conversation's model in ``sessions.model`` and
+        keeps an audit trail in ``session_model_switch_events``.  The caller
+        must close the client first.
+        """
+        import uuid
+
+        if not session_id:
+            return False, "Session id is empty."
+        if not (to_model_id or "").strip():
+            return False, "Target model id is empty."
+        db_path = cls.resolve_workbuddy_dir(edition, custom_dir) / "workbuddy.db"
+        if not db_path.exists():
+            return False, f"WorkBuddy database not found: {db_path}"
+
+        conn = None
+        try:
+            conn = sqlite3.connect(str(db_path))
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT id, user_id, model FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return False, f"Session {session_id} not found."
+            sid = row["id"] or session_id
+            uid = row["user_id"] or ""
+            from_model = row["model"] or ""
+            if from_model == to_model_id:
+                return True, (
+                    f"Session {sid[:8]}… already uses "
+                    f"{cls.model_display_name(to_model_id)}."
+                )
+            conn.execute(
+                "UPDATE sessions SET model = ? WHERE id = ?",
+                (to_model_id, sid),
+            )
+            verified = conn.execute(
+                "SELECT model FROM sessions WHERE id = ?", (sid,)
+            ).fetchone()
+            if verified is None or verified[0] != to_model_id:
+                conn.rollback()
+                return False, f"Model update verification failed for session {sid[:8]}…."
+            has_events = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'session_model_switch_events'"
+            ).fetchone()
+            if has_events:
+                from_id = from_model or to_model_id
+                to_name = (to_model_name or "").strip() or cls.model_display_name(to_model_id)
+                try:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO session_model_switch_events "
+                        "(id, session_id, user_id, anchor_request_id, created_at, "
+                        " from_model_id, from_model_name, to_model_id, to_model_name) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            str(uuid.uuid4()),
+                            sid,
+                            uid,
+                            "",
+                            int(time.time() * 1000),
+                            from_id,
+                            cls.model_display_name(from_id),
+                            to_model_id,
+                            to_name,
+                        ),
+                    )
+                except Exception:
+                    pass
+            conn.commit()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
+        except Exception as e:
+            try:
+                if conn is not None:
+                    conn.rollback()
+            except Exception:
+                pass
+            return False, f"Failed to update model for session {session_id[:8]}…: {e}"
+        finally:
+            if conn is not None:
+                conn.close()
+
+        from_display = cls.model_display_name(from_model) if from_model else "-"
+        return True, (
+            f"Switched session {session_id[:8]}… model {from_display} -> "
+            f"{cls.model_display_name(to_model_id)}."
+        )
 
     @classmethod
     def activate_account_files(

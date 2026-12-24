@@ -50,3 +50,8 @@ account_labels.json
 auto_router_config.json
 auto_router_state.json
 auto_router_logs/
+
+# Rust build output
+rust_app/target/
+rust_app/installer/build/
+rust_app/installer/output/

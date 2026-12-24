@@ -1,7 +1,7 @@
 """Auto Account Router tab: quota monitoring and automatic account switching."""
 
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor
@@ -23,7 +23,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from gui_app.utils.auto_router import AccountRouter, FREE_MODEL_CHOICES, RouterConfig
+from gui_app.utils.auto_router import (
+    AccountRouter,
+    FREE_MODEL_CHOICES,
+    MODE_CREDIT,
+    MODE_FREE_QUOTA,
+    RouterConfig,
+)
 from gui_app.utils.bridge import Bridge
 from gui_app.utils.credits import CreditsClient
 from gui_app.worker import run_async
@@ -75,13 +81,26 @@ class RouterTab(QWidget):
         row1.setSpacing(8)
         row2 = QHBoxLayout()
         row2.setSpacing(8)
+        row3 = QHBoxLayout()
+        row3.setSpacing(8)
+        self._credit_checks: Dict[str, QCheckBox] = {}
+
+        row1.addWidget(QLabel("<b>Mode:</b>"))
+        self.cmb_mode = QComboBox()
+        self.cmb_mode.addItem("Auto router on free quota", MODE_FREE_QUOTA)
+        self.cmb_mode.addItem("Auto router on credit", MODE_CREDIT)
+        mode_idx = self.cmb_mode.findData(self.config.mode)
+        self.cmb_mode.setCurrentIndex(mode_idx if mode_idx >= 0 else 0)
+        self.cmb_mode.setToolTip(
+            "Auto router on free quota: rotate accounts when the free quota runs out.\n"
+            "Auto router on credit: rotate accounts when paid credits run out."
+        )
+        row1.addWidget(self.cmb_mode)
 
         row1.addWidget(QLabel("<b>Model:</b>"))
         self.cmb_model = QComboBox()
-        for key, name in FREE_MODEL_CHOICES.items():
-            self.cmb_model.addItem(f"{name}  ({key})", key)
-        idx = self.cmb_model.findData(self.config.model)
-        self.cmb_model.setCurrentIndex(idx if idx >= 0 else 0)
+        self._model_keys: List[str] = []
+        self._populate_model_choices(self.config.model)
         self.cmb_model.setMinimumWidth(230)
         row1.addWidget(self.cmb_model)
 
@@ -172,8 +191,21 @@ class RouterTab(QWidget):
         )
         row2.addWidget(self.edit_prompt, 1)
 
+        row3.addWidget(QLabel("<b>Paid credit fallback:</b>"))
+        self.lbl_credit_hint = QLabel("Refresh quota to load saved accounts")
+        self.lbl_credit_hint.setToolTip(
+            "Checked accounts continue on the mapped paid model using credits after\n"
+            "their free quota is exhausted, instead of rotating to another account."
+        )
+        row3.addWidget(self.lbl_credit_hint)
+        self._credit_checks_layout = QHBoxLayout()
+        self._credit_checks_layout.setSpacing(8)
+        row3.addLayout(self._credit_checks_layout)
+        row3.addStretch()
+
         cfg_layout.addLayout(row1)
         cfg_layout.addLayout(row2)
+        cfg_layout.addLayout(row3)
 
         layout.addWidget(cfg_card)
 
@@ -250,8 +282,42 @@ class RouterTab(QWidget):
         layout.addWidget(self.log_box, 2)
 
     # ------------------------------------------------------------- helpers
+    def _populate_model_choices(self, keep_model: Optional[str] = None) -> None:
+        """Refresh the model selector from WorkBuddy's own product config."""
+        choices = Bridge.free_model_choices(
+            self.config.edition, self.config.custom_dir or None
+        )
+        keys = list(choices.keys())
+        current = keep_model or self.cmb_model.currentData() or self.config.model
+        if keys == self._model_keys and self.cmb_model.count() == len(keys):
+            idx = self.cmb_model.findData(current)
+            if idx >= 0:
+                self.cmb_model.setCurrentIndex(idx)
+            return
+        self._model_keys = keys
+        self.cmb_model.blockSignals(True)
+        self.cmb_model.clear()
+        for key, name in choices.items():
+            self.cmb_model.addItem(f"{name}  ({key})", key)
+        idx = self.cmb_model.findData(current)
+        if idx < 0:
+            preferred = "deepseek-v4.1-flash" if "deepseek-v4.1-flash" in keys else ""
+            idx = self.cmb_model.findData(preferred) if preferred else -1
+        self.cmb_model.setCurrentIndex(idx if idx >= 0 else 0)
+        self.cmb_model.blockSignals(False)
+
+    def _checked_credit_uids(self) -> List[str]:
+        uids: List[str] = []
+        for uid, chk in self._credit_checks.items():
+            if chk.isChecked() and uid not in uids:
+                uids.append(uid)
+        return uids
+
     def _apply_ui_to_config(self) -> None:
         """Copy the current widget values into ``self.config``."""
+        self.config.mode = self.cmb_mode.currentData() or self.config.mode
+        if self._credit_checks:
+            self.config.credit_uids = self._checked_credit_uids()
         self.config.model = self.cmb_model.currentData() or self.config.model
         self.config.poll_interval_sec = int(self.spin_interval.value())
         self.config.instant_trigger = self.chk_instant.isChecked()
@@ -318,7 +384,17 @@ class RouterTab(QWidget):
         # Use the current UI selection without mutating the saved config object.
         from dataclasses import replace
 
-        cfg = replace(self.config, model=self.cmb_model.currentData() or self.config.model)
+        credit_uids = (
+            self._checked_credit_uids()
+            if self._credit_checks
+            else list(self.config.credit_uids)
+        )
+        cfg = replace(
+            self.config,
+            model=self.cmb_model.currentData() or self.config.model,
+            mode=self.cmb_mode.currentData() or self.config.mode,
+            credit_uids=credit_uids,
+        )
         router = AccountRouter(cfg)
         decision = router.evaluate()
         return {
@@ -327,12 +403,40 @@ class RouterTab(QWidget):
             "model": cfg.model,
         }
 
+    def _rebuild_credit_checks(self, accounts: List[Dict[str, Any]]) -> None:
+        while self._credit_checks_layout.count():
+            item = self._credit_checks_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._credit_checks = {}
+        if not accounts:
+            self.lbl_credit_hint.setText("Refresh quota to load saved accounts")
+            self.lbl_credit_hint.setVisible(True)
+            return
+        self.lbl_credit_hint.setVisible(False)
+        selected = set(self.config.credit_uids)
+        for acc in accounts:
+            uid = acc.get("uid") or ""
+            if not uid:
+                continue
+            label = acc.get("email") or uid
+            chk = QCheckBox(label)
+            chk.setChecked(uid in selected)
+            chk.setToolTip(
+                f"Allow {label} to continue on paid credits after its free quota is exhausted."
+            )
+            self._credit_checks[uid] = chk
+            self._credit_checks_layout.addWidget(chk)
+
     def _on_status_loaded(self, data: Dict[str, Any]) -> None:
         self._busy = False
         self._status_model = data.get("model", self.config.model)
         decision = data.get("decision") or {}
         self._accounts = data.get("accounts") or []
         self._current_uid = decision.get("current_uid", "")
+        self._populate_model_choices(self.config.model)
+        self._rebuild_credit_checks(self._accounts)
         self._render_table()
 
         action = decision.get("action", "stay")
@@ -352,6 +456,17 @@ class RouterTab(QWidget):
                     text += " · it will be reopened after the restart"
                 if self.chk_continue.isChecked():
                     text += " · the task will be resumed automatically"
+        elif action == "use_credit":
+            target = decision.get("target_model_name") or decision.get("target_model") or "paid model"
+            text = (
+                f"<b style='color:#16a34a;'>Continue on paid credits → {target}</b>"
+                f"<br/>{reason}"
+            )
+            if decision.get("session"):
+                sess = decision["session"]
+                text += (f"<br/>Conversation: {sess.get('title') or sess.get('id', '')[:8]}")
+                if decision.get("interrupted_session_id"):
+                    text += " (the chat that hit the free quota)"
         else:
             text = f"<b>Decision:</b> {reason}"
         self.lbl_decision.setText(text)
@@ -368,9 +483,11 @@ class RouterTab(QWidget):
             is_current = acc.get("uid") == current_uid
 
             name_item = QTableWidgetItem(email)
+            if acc.get("uid", "") in (self.config.credit_uids or []):
+                name_item.setText(f"{email} [credits]")
             if is_current:
                 name_item.setForeground(QColor("#16a34a"))
-                name_item.setText(f"{email} [current]")
+                name_item.setText(f"{name_item.text()} [current]")
 
             curr_item = QTableWidgetItem("●" if is_current else "")
             curr_item.setTextAlignment(Qt.AlignCenter)

@@ -6,12 +6,117 @@ import ctypes
 import os
 import platform
 import subprocess
+import sys
 import csv
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 PROC_KEYWORDS = ("workbuddy", "codebuddy")
+
+# Executables from this project also contain "workbuddy" in their names.  They
+# are not the WorkBuddy client, so process detection and executable discovery
+# must never match them (otherwise restarting the client closes Quest itself).
+COMPANION_EXE_MARKERS = (
+    "workbuddyquest",
+    "workbuddyaccount",
+    "workbuddyrouter",
+    "workbuddyrotate",
+)
+
+
+def _process_basename(name: str) -> str:
+    return (name or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _normalize_exe_name(name: str) -> str:
+    return "".join(ch for ch in _process_basename(name).lower() if ch.isalnum())
+
+
+def is_companion_process_name(name: str) -> bool:
+    """Return True for a companion tool from this project (e.g. Quest)."""
+    normalized = _normalize_exe_name(name)
+    if not normalized:
+        return False
+    return any(marker in normalized for marker in COMPANION_EXE_MARKERS)
+
+
+def _own_exe_names() -> set:
+    names = set()
+    try:
+        names.add(_process_basename(sys.executable).lower())
+    except Exception:
+        pass
+    return {name for name in names if name}
+
+
+def is_own_executable_name(name: str) -> bool:
+    return _process_basename(name).lower() in _own_exe_names()
+
+
+def is_client_process_name(name: str) -> bool:
+    """Return True only for a real WorkBuddy / CodeBuddy client process name."""
+    base = _process_basename(name).lower()
+    if not base or is_companion_process_name(base) or is_own_executable_name(base):
+        return False
+    return any(keyword in base for keyword in PROC_KEYWORDS)
+
+
+def is_client_executable_path(path: str) -> bool:
+    """Return True when *path* is a launchable WorkBuddy client executable."""
+    if not path:
+        return False
+    candidate = Path(path)
+    try:
+        if not candidate.exists():
+            return False
+        if candidate.is_dir() and candidate.suffix.lower() != ".app":
+            return False
+    except OSError:
+        return False
+    if not is_client_process_name(candidate.name):
+        return False
+    try:
+        if os.path.samefile(str(candidate), sys.executable):
+            return False
+    except (OSError, ValueError):
+        pass
+    try:
+        if candidate.resolve() == Path(sys.executable).resolve():
+            return False
+    except (OSError, ValueError):
+        pass
+    return True
+
+
+def _command_token(command_line: str) -> str:
+    text = (command_line or "").strip()
+    if not text:
+        return ""
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        if end > 1:
+            return text[1:end]
+    return text.split(None, 1)[0]
+
+
+def is_client_command_line(comm: str, command_line: str) -> bool:
+    """Match a POSIX ``ps`` row using its process name / executable token only.
+
+    Looking at the whole command line would false-positive on shells, editors,
+    or Python processes whose arguments mention this project's directory.
+    """
+    if is_client_process_name(comm):
+        return True
+    token = _command_token(command_line)
+    if not token:
+        return False
+    base = _process_basename(token)
+    if is_companion_process_name(base):
+        return False
+    low = token.replace("\\", "/").lower()
+    return any(keyword in low for keyword in PROC_KEYWORDS)
+
 
 _TH32CS_SNAPPROCESS = 0x00000002
 _PROCESS_TERMINATE = 0x0001
@@ -116,9 +221,12 @@ def find_running_workbuddy_processes() -> Tuple[List[Dict[str, str]], bool]:
     system = platform.system()
     try:
         if system == "Windows":
+            own_pid = os.getpid()
             try:
                 for name, pid in _win_process_snapshot():
-                    if any(k in name.lower() for k in PROC_KEYWORDS):
+                    if pid == own_pid:
+                        continue
+                    if is_client_process_name(name):
                         found.append({"name": name, "pid": str(pid)})
                 return found, True
             except Exception:
@@ -138,7 +246,9 @@ def find_running_workbuddy_processes() -> Tuple[List[Dict[str, str]], bool]:
                     if row and len(row) >= 2:
                         pname = row[0]
                         pid = row[1]
-                        if any(k in pname.lower() for k in PROC_KEYWORDS):
+                        if pid.strip() == str(own_pid):
+                            continue
+                        if is_client_process_name(pname):
                             found.append({"name": pname, "pid": pid})
                 return found, True
         else:
@@ -150,13 +260,16 @@ def find_running_workbuddy_processes() -> Tuple[List[Dict[str, str]], bool]:
                 errors="replace",
                 timeout=10,
             )
+            own_pid = str(os.getpid())
             for line in res.stdout.splitlines():
                 parts = line.strip().split(None, 2)
+                if len(parts) >= 2 and parts[0] == own_pid:
+                    continue
                 if len(parts) >= 2:
                     pid = parts[0]
                     cmd = parts[1]
                     full_cmd = parts[2] if len(parts) > 2 else cmd
-                    if any(k in full_cmd.lower() for k in PROC_KEYWORDS):
+                    if is_client_command_line(cmd, full_cmd):
                         found.append({"name": Path(cmd).name, "pid": pid})
         return found, True
     except Exception as e:
@@ -180,6 +293,14 @@ def kill_workbuddy_processes() -> Tuple[int, str]:
     fallback for any PID the API could not terminate.
     """
     procs, ok = find_running_workbuddy_processes()
+    own_pid = str(os.getpid())
+    # Defence in depth: never terminate ourselves or a companion tool even if
+    # a process provider returned one.
+    procs = [
+        p for p in procs
+        if str(p.get("pid", "")).strip() != own_pid
+        and not is_companion_process_name(str(p.get("name", "")))
+    ]
     if not procs:
         return 0, "No running WorkBuddy processes detected."
 
@@ -253,7 +374,7 @@ def _get_cached_exe() -> str:
     try:
         if CACHE_EXE_FILE.exists():
             text = CACHE_EXE_FILE.read_text(encoding="utf-8").strip()
-            if text and Path(text).exists():
+            if text and Path(text).exists() and is_client_executable_path(text):
                 return text
     except Exception:
         pass
@@ -262,7 +383,7 @@ def _get_cached_exe() -> str:
 
 def _save_cached_exe(path: str):
     try:
-        if path and Path(path).exists():
+        if path and Path(path).exists() and is_client_executable_path(path):
             CACHE_EXE_FILE.write_text(str(Path(path).resolve()), encoding="utf-8")
     except Exception:
         pass
@@ -277,21 +398,22 @@ def find_workbuddy_executable() -> str:
         if system == "Windows":
             cmd = [
                 "powershell", "-NoProfile", "-Command",
-                "(Get-Process -ErrorAction SilentlyContinue | Where-Object { ($_.ProcessName -like '*workbuddy*' -or $_.ProcessName -like '*codebuddy*') -and $_.Path } | Select-Object -ExpandProperty Path -First 1)"
+                "(Get-Process -ErrorAction SilentlyContinue | Where-Object { ($_.ProcessName -like '*workbuddy*' -or $_.ProcessName -like '*codebuddy*') -and $_.Path } | ForEach-Object { $_.Path })"
             ]
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
-            p = res.stdout.strip()
-            if p and Path(p).exists():
-                _save_cached_exe(p)
-                return p
+            for line in res.stdout.splitlines():
+                p = line.strip()
+                if p and is_client_executable_path(p):
+                    _save_cached_exe(p)
+                    return p
         elif system == "Darwin":
             cmd = ["pgrep", "-fl", "WorkBuddy"]
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
             for line in res.stdout.splitlines():
                 parts = line.split(None, 1)
-                if len(parts) > 1 and "/Applications" in parts[1]:
-                    p = parts[1].strip()
-                    if Path(p).exists():
+                if len(parts) > 1:
+                    p = _command_token(parts[1])
+                    if "/Applications" in p and is_client_executable_path(p):
                         _save_cached_exe(p)
                         return p
     except Exception:
@@ -329,7 +451,7 @@ def find_workbuddy_executable() -> str:
         ])
 
     for c in candidates:
-        if c and Path(c).exists():
+        if c and Path(c).exists() and is_client_executable_path(c):
             _save_cached_exe(c)
             return c
 
@@ -350,6 +472,8 @@ def launch_workbuddy(
     target = exe_path or find_workbuddy_executable()
     if not target or not Path(target).exists():
         return False, "Could not find WorkBuddy executable automatically."
+    if not is_client_executable_path(target):
+        return False, "Refusing to launch WorkBuddy Quest as the WorkBuddy client."
 
     extra_args = list(args or [])
     child_env = {**os.environ, **env} if env else None
@@ -466,6 +590,8 @@ def restart_workbuddy(exe_path: str = "") -> Tuple[bool, str]:
     import time
 
     target = exe_path or find_workbuddy_executable()
+    if target and (not Path(target).exists() or not is_client_executable_path(target)):
+        return False, "Refusing to use WorkBuddy Quest as the WorkBuddy client."
     killed, kill_msg = kill_workbuddy_processes()
 
     # Wait briefly for Windows file handles and SQLite WAL to flush/release

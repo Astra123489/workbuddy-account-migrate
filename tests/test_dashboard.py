@@ -261,6 +261,84 @@ def dashboard_tests(check, root):
               model_rows[0]["model"] == "deepseek-v4.1-flash",
               str([r["model"] for r in model_rows]))
 
+        project_rows = report.project_rows()
+        check("project breakdown groups transcripts by folder when cwd is absent",
+              "ws-a" in report.projects and "ws-b" in report.projects
+              and report.projects["ws-a"].calls == 2
+              and report.projects["ws-b"].calls == 2
+              and project_rows[0]["label"] in ("ws-a", "ws-b"),
+              str({k: v.calls for k, v in report.projects.items()}))
+
+        # --- 4b) project cwd + speed log parsing and live speed ---
+        log_dir = Path(tmp.name) / "logs"
+        (log_dir / "2026-12-21").mkdir(parents=True, exist_ok=True)
+        speed_line = (
+            "[12/21/2026, 10:00:00 AM.500] [Info] [pid=1] "
+            "{\"model\":\"kimi-k3.2-flash\",\"time_to_first_token_ms\":1000,"
+            "\"output_tokens\":200,\"duration_ms\":4000,\"result\":\"success\","
+            "\"event_name\":\"agent.model_call.completed\"}"
+        )
+        (log_dir / "2026-12-21" / "client.log").write_text(
+            speed_line + "\n" + speed_line.replace('"success"', '"failed"') + "\n",
+            encoding="utf-8",
+        )
+        speed_sample = us.parse_speed_log_line(speed_line)
+        check("client log speed line parses model, tokens, duration and ttft",
+              speed_sample is not None
+              and speed_sample["model"] == "kimi-k3.2-flash"
+              and speed_sample["output_tokens"] == 200
+              and speed_sample["duration_ms"] == 4000.0
+              and speed_sample["ttft_ms"] == 1000.0
+              and speed_sample["timestamp_ms"] is not None,
+              str(speed_sample))
+        check("failed client log calls are ignored",
+              us.parse_speed_log_line(speed_line.replace('"success"', '"failed"')) is None)
+        check("format_tps rounds values",
+              us.format_tps(50.0) == "50.0" and us.format_tps(123.4) == "123"
+              and us.format_tps(float("nan")) == "0.0")
+
+        cwd_project = _record(
+            "mid-cwd", _ms(2026, 12, 21, 11, 45), model="kimi-k3.2-flash",
+            credit=1.0, prompt=500, completion=100,
+        )
+        cwd_project["cwd"] = "C:\\work\\alpha"
+        cwd_projects = Path(tmp.name) / "cwdproj"
+        _write_jsonl(cwd_projects / "ws-c" / "sess-c.jsonl", [cwd_project])
+        speed_report = us.scan_usage(
+            cwd_projects, now=now, tz=TZ, use_cache=False, log_roots=log_dir
+        )
+        check("scan extracts cwd into project rows",
+              "C:\\work\\alpha" in speed_report.projects
+              and speed_report.project_rows()[0]["label"] == "alpha"
+              and speed_report.projects["C:\\work\\alpha"].calls == 1,
+              str(list(speed_report.projects)))
+        check("scan aggregates per-model speed from client logs",
+              "kimi-k3.2-flash" in speed_report.speeds
+              and speed_report.speeds["kimi-k3.2-flash"].calls == 1
+              and abs(speed_report.speeds["kimi-k3.2-flash"].tokens_per_sec - 50.0) < 1e-9
+              and abs(speed_report.speeds["kimi-k3.2-flash"].generation_tokens_per_sec
+                      - 200.0 / 3.0) < 1e-9
+              and abs(speed_report.speeds["kimi-k3.2-flash"].avg_ttft_ms - 1000.0) < 1e-9,
+              str(speed_report.speeds))
+
+        live_dir = Path(tmp.name) / "live_logs"
+        local_now = datetime.now().astimezone()
+        stamp = local_now.strftime("%m/%d/%Y, %I:%M:%S %p") + ".500"
+        live_line = speed_line.replace("12/21/2026, 10:00:00 AM.500", stamp)
+        live_day = live_dir / local_now.date().isoformat()
+        live_day.mkdir(parents=True, exist_ok=True)
+        (live_day / "client.log").write_text(live_line + "\n", encoding="utf-8")
+        live = us.live_speed(live_dir, now=local_now)
+        check("live_speed reads the newest log tail",
+              live is not None
+              and live.model == "kimi-k3.2-flash"
+              and live.active is True
+              and abs(live.tokens_per_sec - 50.0) < 1e-9
+              and abs(live.generation_tokens_per_sec - 200.0 / 3.0) < 1e-9
+              and live.ttft_ms == 1000
+              and live.output_tokens == 200,
+              str(live))
+
         periods = report.period_totals(now)
         check("today period only includes today",
               periods["today"].calls == 2
@@ -287,7 +365,9 @@ def dashboard_tests(check, root):
                                use_cache=True, cache_path=cache_file)
         check("unchanged transcripts reuse the cache",
               cached.from_cache is True
-              and cached.period_totals(now)["lifetime"].calls == 4)
+              and cached.period_totals(now)["lifetime"].calls == 4
+              and cached.projects.get("ws-a") is not None
+              and len(cached.projects) == len(report.projects))
 
         # Adding a record changes size/mtime and must trigger a rescan.
         _write_jsonl(projects / "ws-b" / "sess-b.jsonl", [

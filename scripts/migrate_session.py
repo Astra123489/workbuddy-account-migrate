@@ -90,6 +90,60 @@ EDITION_DIR = {"domestic": ".workbuddy", "intl": ".workbuddy-ai"}
 # 客户端进程名关键字 (用于"必须关闭客户端"检测)
 PROC_KEYWORDS = ("workbuddy", "codebuddy")
 
+# 本项目自身的工具（如 workbuddy-quest.exe）也含 workbuddy，不能当成客户端
+COMPANION_PROCESS_MARKERS = (
+    "workbuddyquest",
+    "workbuddyaccount",
+    "workbuddyrouter",
+    "workbuddyrotate",
+)
+
+
+def _process_basename(name: str) -> str:
+    return str(name or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _is_companion_process(name: str) -> bool:
+    normalized = "".join(
+        ch for ch in _process_basename(name).lower() if ch.isalnum()
+    )
+    if not normalized:
+        return False
+    return any(marker in normalized for marker in COMPANION_PROCESS_MARKERS)
+
+
+def _is_client_process_name(name: str) -> bool:
+    base = _process_basename(name).lower()
+    if not base or _is_companion_process(base):
+        return False
+    try:
+        if base == _process_basename(sys.executable).lower():
+            return False
+    except Exception:
+        pass
+    return any(keyword in base for keyword in PROC_KEYWORDS)
+
+
+def _command_token(command_line: str) -> str:
+    text = (command_line or "").strip()
+    if not text:
+        return ""
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        if end > 1:
+            return text[1:end]
+    return text.split(None, 1)[0]
+
+
+def _is_client_command_line(command_line: str) -> bool:
+    token = _command_token(command_line)
+    if not token:
+        return False
+    if _is_companion_process(_process_basename(token)):
+        return False
+    low = token.replace("\\", "/").lower()
+    return any(keyword in low for keyword in PROC_KEYWORDS)
+
 # 原脚本中依赖全局路径的变量，绑定 edition 时需要临时替换
 # 说明: 新版 migrate.py (International适配后)新增了 STORAGE_JSON / ACCOUNT_SNAPSHOT 两个
 # 登录态相关的全局变量，它们同样指向"当前生效的数据directory"，必须一起绑定，
@@ -223,24 +277,36 @@ def find_running_clients():
                 capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=15,
             ).stdout
+            own_pid = str(os.getpid())
             for line in out.splitlines():
                 row = next(csv.reader([line]), [])
-                if row and any(k in row[0].lower() for k in PROC_KEYWORDS):
+                if not row:
+                    continue
+                if len(row) >= 2 and row[1].strip() == own_pid:
+                    continue
+                if _is_client_process_name(row[0]):
                     found.add(row[0])
         else:
             # comm= 只有进程名，macOS/Linux 上 Electron 应用的进程名常yes包名
             # 或 "Electron"；args= 带完整命令行，能匹配到安装路径里的关键字。
-            for ps_args in (["ps", "-eo", "comm="], ["ps", "-eo", "args="]):
+            own_pid = str(os.getpid())
+            for ps_args in (["ps", "-eo", "pid=,comm="], ["ps", "-eo", "pid=,args="]):
                 out = subprocess.run(
                     ps_args, capture_output=True, text=True,
                     errors="replace", timeout=15,
                 ).stdout
                 for line in out.splitlines():
-                    name = line.strip()
-                    if not name:
+                    parts = line.strip().split(None, 1)
+                    if len(parts) < 2:
                         continue
-                    if any(k in name.lower() for k in PROC_KEYWORDS):
-                        found.add(Path(name.split()[0]).name or name)
+                    pid, name = parts[0], parts[1]
+                    if pid == own_pid:
+                        continue
+                    if ps_args[-1].endswith("comm="):
+                        if _is_client_process_name(name):
+                            found.add(_process_basename(name) or name)
+                    elif _is_client_command_line(name):
+                        found.add(_process_basename(_command_token(name)) or name)
     except Exception as e:
         # 检测失败要如实上报，由调用方决定如何处理
         print(f"⚠️  Client process check failed ({e}), so it cannot be confirmed that the client is closed")

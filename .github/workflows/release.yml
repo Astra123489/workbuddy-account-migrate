@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify version metadata
+        shell: pwsh
+        run: |
+          $cargo = Get-Content "rust_app/Cargo.toml" -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not read package version from rust_app/Cargo.toml"
+          }
+          $version = $Matches[1]
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tagVersion = "${{ github.ref_name }}".TrimStart("v", "V")
+            if ($tagVersion -ne $version) {
+              throw "Tag ${{ github.ref_name }} does not match rust_app/Cargo.toml version $version. Bump the version before tagging."
+            }
+          }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build release binary (static CRT)
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          cargo build --release --manifest-path rust_app/Cargo.toml
+
+      - name: Download WiX Toolset 3.14
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "tools/wix" | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip" -OutFile "tools/wix.zip"
+          Expand-Archive -Path "tools/wix.zip" -DestinationPath "tools/wix" -Force
+
+      - name: Build per-user MSI
+        shell: pwsh
+        run: |
+          ./rust_app/installer/build_msi.ps1 -Version $env:VERSION -WixPath (Resolve-Path "tools/wix").Path -SkipCargoBuild
+
+      - name: Generate update checksums
+        shell: pwsh
+        run: |
+          $msi = "rust_app/installer/output/WorkBuddyQuest-$env:VERSION-x64.msi"
+          $exe = "rust_app/target/release/workbuddy-quest.exe"
+          $lines = @()
+          foreach ($file in @($msi, $exe)) {
+            if (-not (Test-Path $file)) { throw "Missing release artifact: $file" }
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLower()
+            $lines += "$hash  $(Split-Path -Leaf $file)"
+          }
+          $lines | Set-Content -Path "SHA256SUMS.txt" -Encoding ascii
+          Get-Content "SHA256SUMS.txt"
+
+      - name: Smoke-test version command
+        shell: pwsh
+        run: |
+          $output = & "./rust_app/target/release/workbuddy-quest.exe" --version
+          Write-Host $output
+          if (-not ($output -match [regex]::Escape($env:VERSION))) {
+            throw "Version output did not contain $env:VERSION"
+          }
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: WorkBuddy Quest ${{ env.VERSION }}
+          generate_release_notes: true
+          files: |
+            rust_app/installer/output/WorkBuddyQuest-${{ env.VERSION }}-x64.msi
+            rust_app/target/release/workbuddy-quest.exe
+            SHA256SUMS.txt

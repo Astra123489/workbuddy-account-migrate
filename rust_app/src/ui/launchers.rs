@@ -1,0 +1,809 @@
+//! Background work launchers.  Every slow operation runs on a worker thread
+//! and reports back through `Msg`; the UI thread only mutates state and paints.
+
+use super::*;
+
+impl QuestApp {
+    // ----------------------------------------------------------- dashboard
+    pub(super) fn refresh_diagnostics(&mut self) {
+        if self.is_busy("diag") {
+            return;
+        }
+        self.set_busy("diag", true);
+        let edition = self.edition;
+        let custom = self.custom_dir_opt();
+        self.spawn(move |tx| {
+            let diag = accounts::get_diagnose_info(edition, custom.as_deref());
+            let _ = tx.send(Msg::Diagnostics(Box::new(diag)));
+        });
+    }
+
+    pub(super) fn refresh_usage(&mut self, cached: bool) {
+        if self.is_busy("usage") {
+            return;
+        }
+        self.set_busy("usage", true);
+        self.spawn(move |tx| {
+            let options = if cached {
+                usage::ScanOptions::cached()
+            } else {
+                usage::ScanOptions {
+                    use_cache: false,
+                    ..Default::default()
+                }
+            };
+            let report = usage::scan_usage(None, &options);
+            let _ = tx.send(Msg::Usage(Box::new(report)));
+        });
+    }
+
+    // -------------------------------------------------------------- router
+    fn router_config_for_run(&self) -> RouterConfig {
+        let mut cfg = self.router_cfg.clone();
+        cfg.edition = self.edition.as_str().to_string();
+        cfg.custom_dir = self.custom_dir_opt().unwrap_or_default();
+        cfg
+    }
+
+    fn persist_router_config(&mut self) {
+        self.router_cfg.edition = self.edition.as_str().to_string();
+        self.router_cfg.custom_dir = self.custom_dir_opt().unwrap_or_default();
+        self.router_cfg.save();
+        if let Ok(mut shared) = self.shared_cfg.lock() {
+            *shared = self.router_cfg.clone();
+        }
+    }
+
+    pub(super) fn save_router_settings(&mut self) {
+        self.router_cfg.edition = self.edition.as_str().to_string();
+        self.router_cfg.custom_dir = self.custom_dir_opt().unwrap_or_default();
+        if let Ok(value) = serde_json::to_value(&self.router_cfg) {
+            self.router_cfg = RouterConfig::from_dict(&value);
+        }
+        self.persist_router_config();
+        self.push_log("Router settings saved.");
+        self.award_xp(5, "Settings saved");
+    }
+
+    /// Evaluate quotas without switching (safe status refresh).
+    pub(super) fn refresh_router_status(&mut self) {
+        if self.is_busy("router") {
+            return;
+        }
+        self.last_router_refresh = Instant::now();
+        self.set_busy("router", true);
+        let cfg = self.router_config_for_run();
+        self.spawn(move |tx| {
+            let mut router = AccountRouter::new(cfg);
+            let decision = router.evaluate();
+            let accounts = router.accounts();
+            let logs = router.take_logs();
+            if !logs.is_empty() {
+                let _ = tx.send(Msg::RouterLogs(logs));
+            }
+            let _ = tx.send(Msg::RouterAccounts(accounts));
+            let _ = tx.send(Msg::RouterDecision(decision));
+        });
+    }
+
+    /// Run one full router cycle (may switch accounts unless dry-run is on).
+    pub(super) fn check_now(&mut self) {
+        if self.monitor_running {
+            if let Some(cmd) = &self.monitor_cmd {
+                let _ = cmd.send(MonitorCmd::CheckNow);
+                self.push_log("Asked the router monitor to check now.");
+            }
+            return;
+        }
+        if self.is_busy("checknow") {
+            return;
+        }
+        self.set_busy("checknow", true);
+        let cfg = self.router_config_for_run();
+        self.spawn(move |tx| {
+            let mut router = AccountRouter::new(cfg);
+            let decision = router.run_once();
+            let accounts = router.accounts();
+            let logs = router.take_logs();
+            if !logs.is_empty() {
+                let _ = tx.send(Msg::RouterLogs(logs));
+            }
+            let _ = tx.send(Msg::RouterAccounts(accounts));
+            let _ = tx.send(Msg::RouterDecision(decision));
+        });
+    }
+
+    pub(super) fn start_monitor(&mut self) {
+        if self.monitor_running {
+            return;
+        }
+        self.router_cfg = self.router_config_for_run();
+        self.router_cfg.resume_monitor = true;
+        self.persist_router_config();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<MonitorCmd>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let shared = self.shared_cfg.clone();
+        let tx = self.tx.clone();
+        let cfg = self.router_cfg.clone();
+        self.monitor_cmd = Some(cmd_tx);
+        self.monitor_stop = Some(stop);
+        self.monitor_running = true;
+        self.push_log(if self.router_cfg.mode_is_credit() {
+            "Router monitor started. Watching paid-credit exhaustion..."
+        } else {
+            "Router monitor started. Watching the free-model quota..."
+        });
+        self.add_xp(10);
+        self.push_toast(
+            ToastKind::Info,
+            "Router monitor started",
+            if self.router_cfg.mode_is_credit() {
+                "Watching the paid model for credit-exhaustion errors."
+            } else {
+                "Watching the selected free model for quota errors."
+            },
+            0,
+        );
+        thread::spawn(move || {
+            let mut router = AccountRouter::new(cfg);
+            let mut last_key = String::new();
+            let mut last_check = Instant::now() - Duration::from_secs(3600);
+            let mut pending_check = true;
+            while !stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(shared_cfg) = shared.lock() {
+                    if router.config != *shared_cfg {
+                        router.config = shared_cfg.clone();
+                        pending_check = true;
+                    }
+                }
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        MonitorCmd::CheckNow => pending_check = true,
+                        MonitorCmd::Stop => {
+                            stop_thread.store(true, std::sync::atomic::Ordering::Relaxed)
+                        }
+                    }
+                }
+                if stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let key = router.watch_key().unwrap_or_default();
+                let key_changed = router.config.instant_trigger && key != last_key;
+                let due = last_check.elapsed()
+                    >= Duration::from_secs(router.config.poll_interval_sec.max(10));
+                if pending_check || key_changed || due {
+                    last_key = key;
+                    last_check = Instant::now();
+                    pending_check = false;
+                    let decision = router.run_once();
+                    if router.config.instant_trigger
+                        && !router.config.dry_run
+                        && decision
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .is_some_and(|a| a == "switch" || a == "use_credit")
+                        && decision
+                            .get("switch_ok")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true)
+                    {
+                        // A performed switch/credit fallback changes the watcher
+                        // key on purpose; refresh it so it does not trigger a
+                        // redundant follow-up check.
+                        last_key = router.watch_key().unwrap_or_default();
+                    }
+                    let accounts = router.accounts();
+                    let logs = router.take_logs();
+                    if !logs.is_empty() {
+                        let _ = tx.send(Msg::RouterLogs(logs));
+                    }
+                    let _ = tx.send(Msg::RouterAccounts(accounts));
+                    let _ = tx.send(Msg::RouterDecision(decision));
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            let _ = tx.send(Msg::MonitorState);
+        });
+    }
+
+    pub(super) fn stop_monitor(&mut self) {
+        if let Some(stop) = &self.monitor_stop {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(cmd) = &self.monitor_cmd {
+            let _ = cmd.send(MonitorCmd::Stop);
+        }
+        self.monitor_running = false;
+        self.monitor_cmd = None;
+        self.monitor_stop = None;
+        self.router_cfg.resume_monitor = false;
+        self.persist_router_config();
+        self.push_log("Router monitor stopped.");
+        self.push_toast(
+            ToastKind::Info,
+            "Router monitor stopped",
+            "Auto-start on next launch is now off.",
+            0,
+        );
+    }
+
+    pub(super) fn refresh_credits(&mut self, checkin: bool) {
+        if self.is_busy("credits") || self.is_busy("checkin") {
+            return;
+        }
+        let key = if checkin { "checkin" } else { "credits" };
+        self.set_busy(key, true);
+        let edition = self.edition;
+        let custom = self.custom_dir_opt();
+        self.spawn(move |tx| {
+            let saved = accounts::get_saved_accounts(edition, custom.as_deref());
+            if saved.is_empty() {
+                let _ = tx.send(Msg::Log(
+                    "No saved accounts were found for credit checks.".to_string(),
+                ));
+                let _ = tx.send(Msg::Credits(Vec::new()));
+                return;
+            }
+            let mut client = CreditsClient::new(edition, custom.as_deref());
+            let results = if checkin {
+                client.checkin_all(&saved)
+            } else {
+                client.fetch_balances(&saved)
+            };
+            let _ = tx.send(Msg::Credits(results));
+        });
+    }
+
+    // ------------------------------------------------------------- session
+    pub(super) fn refresh_sessions(&mut self) {
+        if self.is_busy("sessions") {
+            return;
+        }
+        self.set_busy("sessions", true);
+        let edition = self.sess_from;
+        let custom = self.edition_custom(edition);
+        let to = self.sess_to;
+        let to_custom = self.edition_custom(to);
+        self.spawn(move |tx| {
+            let rows = accounts::get_sessions(edition, custom.as_deref(), "");
+            let _ = tx.send(Msg::Sessions(rows));
+            let targets = accounts::get_saved_accounts(to, to_custom.as_deref());
+            let _ = tx.send(Msg::SessionTargets(targets));
+        });
+    }
+
+    pub(super) fn refresh_session_targets(&mut self) {
+        let to = self.sess_to;
+        let custom = self.edition_custom(to);
+        self.spawn(move |tx| {
+            let targets = accounts::get_saved_accounts(to, custom.as_deref());
+            let _ = tx.send(Msg::SessionTargets(targets));
+        });
+    }
+
+    pub(super) fn refresh_preview(&mut self) {
+        let Some(sid) = self.sess_selected.clone() else {
+            self.sess_preview = None;
+            return;
+        };
+        let from = self.sess_from;
+        let to = self.sess_to;
+        let from_custom = self.edition_custom(from);
+        let to_custom = self.edition_custom(to);
+        self.spawn(move |tx| {
+            let src_ep = paths::resolve_edition_with_custom(from, from_custom.as_deref());
+            let dst_ep = paths::resolve_edition_with_custom(to, to_custom.as_deref());
+            let Some(row) = session::fetch_session_row(&src_ep, &sid) else {
+                let _ = tx.send(Msg::Log(format!(
+                    "Session {} was not found in the source edition.",
+                    short_id(&sid)
+                )));
+                return;
+            };
+            let info = session::collect_info(&src_ep, &row, true);
+            let same_edition = src_ep.db == dst_ep.db;
+            let target_row = if same_edition {
+                None
+            } else {
+                session::fetch_session_row(&dst_ep, &sid)
+            };
+            let title = info.title.trim().to_string();
+            let title_clash = if same_edition || title.is_empty() {
+                None
+            } else {
+                session::list_sessions(&dst_ep, None).into_iter().find(|r| {
+                    let rid = crate::db::json_str(r, "id");
+                    let ct = crate::db::json_str(r, "custom_title");
+                    let rt = if ct.trim().is_empty() {
+                        crate::db::json_str(r, "title")
+                    } else {
+                        ct
+                    };
+                    rid != sid && rt.trim() == title
+                })
+            };
+            let _ = tx.send(Msg::SessionPreview {
+                info: Box::new(info),
+                target_row,
+                title_clash,
+            });
+        });
+    }
+
+    /// Keep a valid selection in the filtered session list, preferring the
+    /// first matching row (matches the Python GUI's auto-select behaviour).
+    pub(super) fn ensure_session_selection(&mut self) {
+        let filtered = filtered_sessions(&self.sessions, &self.sess_query);
+        let current_valid = self
+            .sess_selected
+            .as_deref()
+            .map(|sid| filtered.iter().any(|row| json_text(row, "id") == sid))
+            .unwrap_or(false);
+        if current_valid {
+            return;
+        }
+        self.sess_confirm = false;
+        if let Some(first) = filtered.first() {
+            let sid = json_text(first, "id");
+            self.sess_selected = Some(sid);
+            self.sess_preview = None;
+            self.refresh_preview();
+        } else {
+            self.sess_selected = None;
+            self.sess_preview = None;
+        }
+    }
+
+    pub(super) fn start_session_migration(&mut self) {
+        if self.is_busy("session") {
+            return;
+        }
+        let Some(sid) = self.sess_selected.clone() else {
+            return;
+        };
+        let from = self.sess_from;
+        let to = self.sess_to;
+        let from_custom = self.edition_custom(from);
+        let to_custom = self.edition_custom(to);
+        let mode = if self.sess_copy { "copy" } else { "move" };
+        let conflict = match self.sess_conflict {
+            0 => "overwrite",
+            1 => "newer",
+            _ => "skip",
+        };
+        let dry_run = self.sess_dry_run;
+        let target_uid = if self.sess_target_uid.is_empty() {
+            None
+        } else {
+            Some(self.sess_target_uid.clone())
+        };
+        self.sess_confirm = false;
+        self.set_busy("session", true);
+        self.push_log(format!(
+            "Starting single-session migration {} ({} mode, conflict: {}, dry-run: {})...",
+            short_id(&sid),
+            mode,
+            conflict,
+            dry_run
+        ));
+        self.spawn(move |tx| {
+            let src_ep = paths::resolve_edition_with_custom(from, from_custom.as_deref());
+            let dst_ep = paths::resolve_edition_with_custom(to, to_custom.as_deref());
+            let mut log = |line: &str| {
+                let _ = tx.send(Msg::Log(line.to_string()));
+            };
+            match session::do_migrate(
+                &src_ep,
+                &dst_ep,
+                &sid,
+                mode,
+                conflict,
+                dry_run,
+                target_uid.as_deref(),
+                None,
+                &mut log,
+            ) {
+                Ok(()) => {
+                    if dry_run {
+                        let _ = tx.send(Msg::TaskDone {
+                            key: "session_dry".into(),
+                            ok: true,
+                            summary: "Pre-check (dry run) completed; nothing was changed."
+                                .to_string(),
+                        });
+                    } else {
+                        let _ = tx.send(Msg::TaskDone {
+                            key: "session".into(),
+                            ok: true,
+                            summary: "Single session migration completed.".to_string(),
+                        });
+                    }
+                }
+                Err(e) => {
+                    let key = if dry_run { "session_dry" } else { "session" };
+                    let _ = tx.send(Msg::TaskDone {
+                        key: key.into(),
+                        ok: false,
+                        summary: format!("Session migration failed: {e}"),
+                    });
+                }
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- tasks
+    pub(super) fn refresh_tasks(&mut self) {
+        if self.is_busy("tasks") {
+            return;
+        }
+        self.set_busy("tasks", true);
+        let edition = self.edition;
+        let custom = self.custom_dir_opt();
+        self.spawn(move |tx| {
+            let rows = accounts::get_tasks(edition, custom.as_deref());
+            let sessions = accounts::get_sessions(edition, custom.as_deref(), "");
+            let _ = tx.send(Msg::Tasks { rows, sessions });
+        });
+    }
+
+    pub(super) fn restore_tasks(&mut self) {
+        if self.is_busy("restore") {
+            return;
+        }
+        self.confirm_restore = false;
+        let target = if self.task_target.is_empty() {
+            None
+        } else {
+            Some(self.task_target.clone())
+        };
+        let edition = self.edition;
+        let custom = self.custom_dir_opt();
+        self.set_busy("restore", true);
+        self.spawn(move |tx| {
+            let ep = paths::resolve_edition_with_custom(edition, custom.as_deref());
+            let mut log = |line: &str| {
+                let _ = tx.send(Msg::Log(line.to_string()));
+            };
+            match migrate::restore_tasks(&ep, target.as_deref(), &mut log) {
+                Ok(summary) => {
+                    let _ = tx.send(Msg::TaskDone {
+                        key: "restore".into(),
+                        ok: true,
+                        summary: format!(
+                            "Tasks restore completed: {} task(s) written into session {}.",
+                            summary.restored_count,
+                            short_id(&summary.current_session_id)
+                        ),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::TaskDone {
+                        key: "restore".into(),
+                        ok: false,
+                        summary: format!("Tasks restore failed: {e}"),
+                    });
+                }
+            }
+        });
+    }
+
+    pub(super) fn generate_task_commands(&mut self) {
+        if self.is_busy("commands") {
+            return;
+        }
+        let target = if self.task_target.is_empty() {
+            None
+        } else {
+            Some(self.task_target.clone())
+        };
+        let edition = self.edition;
+        let custom = self.custom_dir_opt();
+        self.set_busy("commands", true);
+        self.spawn(move |tx| {
+            let ep = paths::resolve_edition_with_custom(edition, custom.as_deref());
+            match migrate::generate_task_create_commands(&ep, target.as_deref()) {
+                Ok(cmds) => {
+                    let _ = tx.send(Msg::TaskCommands(cmds));
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::TaskDone {
+                        key: "commands".into(),
+                        ok: false,
+                        summary: format!("Could not generate commands: {e}"),
+                    });
+                }
+            }
+        });
+    }
+
+    // -------------------------------------------------------------- backups
+    pub(super) fn refresh_backups(&mut self) {
+        if self.is_busy("backups") {
+            return;
+        }
+        self.set_busy("backups", true);
+        let edition = self.edition;
+        let custom = self.custom_dir_opt();
+        self.spawn(move |tx| {
+            let rows = accounts::get_backups(Some(edition), custom.as_deref());
+            let _ = tx.send(Msg::Backups(rows));
+        });
+    }
+
+    pub(super) fn edition_for_backup(&self, row: &BackupRow) -> Edition {
+        let path = std::path::Path::new(&row.path);
+        for ed in [Edition::Intl, Edition::Domestic] {
+            if path.starts_with(paths::resolve_edition(ed).backup_dir) {
+                return ed;
+            }
+        }
+        self.edition
+    }
+
+    pub(super) fn rollback_selected(&mut self) {
+        if self.is_busy("rollback") {
+            return;
+        }
+        let Some(row) = self
+            .backups
+            .iter()
+            .find(|b| Some(&b.tag) == self.backup_selected.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        self.confirm_rollback = false;
+        let full = self.rollback_full;
+        let is_session = row.kind.starts_with("session");
+        let edition = self.edition_for_backup(&row);
+        let custom = self.custom_dir_opt();
+        self.set_busy("rollback", true);
+        self.push_log(format!("Starting rollback for backup {}...", row.tag));
+        self.spawn(move |tx| {
+            let mut log = |line: &str| {
+                let _ = tx.send(Msg::Log(line.to_string()));
+            };
+            let result = if is_session {
+                session::rollback_session(&row.tag, None, full, &mut log)
+            } else {
+                let ep = paths::resolve_edition_with_custom(edition, custom.as_deref());
+                migrate::rollback_account(&ep, &row.tag, &mut log)
+            };
+            match result {
+                Ok(()) => {
+                    let _ = tx.send(Msg::TaskDone {
+                        key: "rollback".into(),
+                        ok: true,
+                        summary: format!("Rollback completed for backup {}.", row.tag),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::TaskDone {
+                        key: "rollback".into(),
+                        ok: false,
+                        summary: format!("Rollback failed: {e}"),
+                    });
+                }
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- merge
+    pub(super) fn switch_active_account(&mut self, uid: &str) {
+        if self.is_busy("switch") {
+            return;
+        }
+        self.set_busy("switch", true);
+        let uid = uid.to_string();
+        let edition = self.edition;
+        let custom = self.custom_dir_opt();
+        self.push_log(format!(
+            "Switching active WorkBuddy login to {}...",
+            short_id(&uid)
+        ));
+        self.spawn(move |tx| {
+            let (ok, msg) = accounts::switch_active_account(uid.as_str(), edition, custom.as_deref(), true);
+            let _ = tx.send(Msg::TaskDone {
+                key: "switch".into(),
+                ok,
+                summary: msg,
+            });
+        });
+    }
+
+    pub(super) fn save_account_label(&mut self, uid: &str) {
+        let label = self.label_value.trim().to_string();
+        accounts::set_account_label(uid, &label);
+        let summary = if label.is_empty() {
+            format!("Cleared label for {}.", short_id(uid))
+        } else {
+            format!("Label saved for {}: {label}", short_id(uid))
+        };
+        self.push_log(summary);
+        self.award_xp(10, "Account label saved");
+        self.refresh_diagnostics();
+    }
+
+    pub(super) fn start_account_merge(&mut self) {
+        if self.is_busy("merge") {
+            return;
+        }
+        self.confirm_merge = false;
+        let source = self.merge_source.clone();
+        let target = self.merge_target.clone();
+        let reset = self.reset_mapping;
+        let edition = self.edition;
+        let custom = self.custom_dir_opt();
+        self.set_busy("merge", true);
+        self.push_log(format!(
+            "Starting full account merge {} -> {}...",
+            short_id(&source),
+            short_id(&target)
+        ));
+        self.spawn(move |tx| {
+            let ep = paths::resolve_edition_with_custom(edition, custom.as_deref());
+            let mut log = |line: &str| {
+                let _ = tx.send(Msg::Log(line.to_string()));
+            };
+            match migrate::run_account_migration(&ep, &source, &target, reset, &mut log) {
+                Ok(summary) => {
+                    let msg = format!(
+                        "Full account merge completed: {} session(s), {} group(s), {} cloud mapping(s) removed. Backup: {}",
+                        summary.migrated_sessions,
+                        summary.migrated_spaces,
+                        summary.cloud_mappings_deleted,
+                        summary.backup_tag
+                    );
+                    let _ = tx.send(Msg::TaskDone {
+                        key: "merge".into(),
+                        ok: true,
+                        summary: msg,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::TaskDone {
+                        key: "merge".into(),
+                        ok: false,
+                        summary: format!("Account merge failed: {e}"),
+                    });
+                }
+            }
+        });
+    }
+
+    pub(super) fn repair_groups(&mut self) {
+        if self.is_busy("repair") {
+            return;
+        }
+        self.confirm_repair = false;
+        let target = self.merge_target.clone();
+        let edition = self.edition;
+        let custom = self.custom_dir_opt();
+        self.set_busy("repair", true);
+        self.spawn(move |tx| {
+            let ep = paths::resolve_edition_with_custom(edition, custom.as_deref());
+            let mut log = |line: &str| {
+                let _ = tx.send(Msg::Log(line.to_string()));
+            };
+            match migrate::repair_groups(&ep, &target, &mut log) {
+                Ok((groups, sessions)) => {
+                    let _ = tx.send(Msg::TaskDone {
+                        key: "repair".into(),
+                        ok: true,
+                        summary: format!(
+                            "Group repair completed: {groups} group(s), {sessions} session(s) re-adopted."
+                        ),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::TaskDone {
+                        key: "repair".into(),
+                        ok: false,
+                        summary: format!("Group repair failed: {e}"),
+                    });
+                }
+            }
+        });
+    }
+
+    // --------------------------------------------------- process lifecycle
+    fn start_process_action(&mut self, action: &'static str) {
+        if self.is_busy("process_launch")
+            || self.is_busy("process_restart")
+            || self.is_busy("process_kill")
+        {
+            return;
+        }
+        let busy_key = match action {
+            "launch" => "process_launch",
+            "restart" => "process_restart",
+            _ => "process_kill",
+        };
+        self.set_busy(busy_key, true);
+        let log_line = match action {
+            "launch" => "Launching WorkBuddy...",
+            "restart" => "Restarting WorkBuddy...",
+            _ => "Closing WorkBuddy...",
+        };
+        self.push_log(log_line);
+        self.spawn(move |tx| {
+            let (ok, summary) = match action {
+                "launch" => process::launch_workbuddy("", &[], &[]),
+                "restart" => process::restart_workbuddy(""),
+                _ => {
+                    let (killed, msg) = process::kill_workbuddy_processes();
+                    let ok = killed > 0 || msg.starts_with("No running") || !msg.contains("errors");
+                    (ok, msg)
+                }
+            };
+            let _ = tx.send(Msg::ProcessDone {
+                action: action.to_string(),
+                ok,
+                summary,
+            });
+        });
+    }
+
+    pub(super) fn launch_workbuddy(&mut self) {
+        self.confirm_kill = false;
+        self.confirm_restart = false;
+        self.start_process_action("launch");
+    }
+
+    pub(super) fn restart_workbuddy(&mut self) {
+        self.confirm_kill = false;
+        self.confirm_restart = false;
+        self.start_process_action("restart");
+    }
+
+    pub(super) fn close_workbuddy(&mut self) {
+        self.confirm_kill = false;
+        self.confirm_restart = false;
+        self.start_process_action("kill");
+    }
+
+    // ------------------------------------------------------- folder picker
+    pub(super) fn pick_custom_dir(&mut self) {
+        if self.folder_picking {
+            return;
+        }
+        self.folder_picking = true;
+        self.spawn(|tx| {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let script = r#"Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Choose a WorkBuddy data directory'; $d.ShowNewFolderButton = $true; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.SelectedPath }"#;
+                let picked = std::process::Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-STA",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        script,
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .ok()
+                    .and_then(|out| {
+                        if !out.status.success() {
+                            return None;
+                        }
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        text.lines()
+                            .rev()
+                            .map(str::trim)
+                            .find(|line| !line.is_empty())
+                            .map(str::to_string)
+                    });
+                let _ = tx.send(Msg::FolderPicked(picked));
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = tx.send(Msg::FolderPicked(None));
+            }
+        });
+    }
+}

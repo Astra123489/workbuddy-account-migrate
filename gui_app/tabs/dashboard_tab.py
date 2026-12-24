@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from gui_app.utils.usage_stats import (
     CREDITS_PER_USD,
+    LOG_SCAN_DAYS,
     PERIOD_LABELS,
     RATE_CACHED_PER_MILLION,
     RATE_INPUT_PER_MILLION,
@@ -32,7 +33,9 @@ from gui_app.utils.usage_stats import (
     UsageTotals,
     format_credits,
     format_tokens,
+    format_tps,
     format_usd,
+    live_speed,
     scan_usage,
 )
 from gui_app.worker import run_async
@@ -344,6 +347,9 @@ class DashboardTab(QWidget):
         self._closing = False
         self._cards: Dict[str, StatCard] = {}
         self._init_ui()
+        self._live_timer = QTimer(self)
+        self._live_timer.setInterval(2000)
+        self._live_timer.timeout.connect(self._refresh_live_speed)
 
     # ------------------------------------------------------------------ UI
     def _init_ui(self) -> None:
@@ -398,6 +404,33 @@ class DashboardTab(QWidget):
             cards_row.addWidget(card, 1)
         layout.addLayout(cards_row)
 
+        # Live token-speed card (refreshed every 2 seconds while visible).
+        live_card = QFrame()
+        live_card.setProperty("class", "Card")
+        live_layout = QHBoxLayout(live_card)
+        live_layout.setContentsMargins(12, 7, 12, 7)
+        live_layout.setSpacing(10)
+        live_text = QVBoxLayout()
+        live_text.setSpacing(1)
+        live_text.addWidget(QLabel(
+            "<span style='font-size: 13px; font-weight: 600; color: #0f172a;'>"
+            "Live Token Speed</span>"
+        ))
+        self.lbl_live_detail = QLabel(
+            "Waiting for a local model call. Latest completed call from client logs."
+        )
+        self.lbl_live_detail.setWordWrap(True)
+        self.lbl_live_detail.setStyleSheet("color: #64748b; font-size: 11px;")
+        live_text.addWidget(self.lbl_live_detail)
+        live_layout.addLayout(live_text, 1)
+        self.lbl_live_speed = QLabel("n/a")
+        self.lbl_live_speed.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.lbl_live_speed.setStyleSheet(
+            "color: #64748b; font-size: 18px; font-weight: 700;"
+        )
+        live_layout.addWidget(self.lbl_live_speed)
+        layout.addWidget(live_card)
+
         # Heatmap card.
         heat_card = QFrame()
         heat_card.setProperty("class", "Card")
@@ -435,6 +468,23 @@ class DashboardTab(QWidget):
         heat_layout.addWidget(self.heatmap)
         layout.addWidget(heat_card)
 
+        # Project breakdown.
+        project_card = QFrame()
+        project_card.setProperty("class", "Card")
+        project_layout = QVBoxLayout(project_card)
+        project_layout.setContentsMargins(10, 8, 10, 8)
+        project_layout.setSpacing(4)
+        project_layout.addWidget(QLabel(
+            "<span style='font-size: 13px; font-weight: 600; color: #0f172a;'>"
+            "Usage by Project</span>"
+        ))
+        self.tbl_projects = self._make_table(
+            ["Project", "Calls", "Tokens", "Credits", "Saved"]
+        )
+        self.tbl_projects.setMinimumHeight(96)
+        project_layout.addWidget(self.tbl_projects)
+        layout.addWidget(project_card)
+
         # Bottom tables.
         tables_row = QHBoxLayout()
         tables_row.setSpacing(8)
@@ -449,7 +499,7 @@ class DashboardTab(QWidget):
             "Usage by Model</span>"
         ))
         self.tbl_models = self._make_table(
-            ["Model", "Calls", "Tokens", "Paid (cr)", "Free (est.)", "Saved"]
+            ["Model", "Calls", "Tokens", "Tok/s", "Paid (cr)", "Free (est.)", "Saved"]
         )
         model_layout.addWidget(self.tbl_models)
         tables_row.addWidget(model_card, 1)
@@ -477,8 +527,10 @@ class DashboardTab(QWidget):
             f"({RATE_INPUT_PER_MILLION:g} credits / 1M new input, "
             f"{RATE_CACHED_PER_MILLION:g} / 1M cached, "
             f"{RATE_OUTPUT_PER_MILLION:g} / 1M output); "
-            f"{CREDITS_PER_USD:g} credits ~= $1. Transcripts are read-only; "
-            "copied sessions are counted once."
+            f"{CREDITS_PER_USD:g} credits ~= $1. Token speed comes from the "
+            f"last {LOG_SCAN_DAYS} days of local client logs (output tokens / "
+            "duration). Transcripts and logs are read-only; copied sessions are "
+            "counted once."
         )
         self.lbl_note.setWordWrap(True)
         self.lbl_note.setStyleSheet("color: #64748b; font-size: 11px; padding: 0 2px;")
@@ -505,10 +557,48 @@ class DashboardTab(QWidget):
     # ------------------------------------------------------------ lifecycle
     def showEvent(self, event):
         super().showEvent(event)
+        self._live_timer.start()
+        self._refresh_live_speed()
         # Refresh on every visit: unchanged transcripts are answered from the
         # on-disk cache in well under a second, while new calls are picked up.
         if not self._busy:
             QTimer.singleShot(0, self.refresh_usage)
+
+    def hideEvent(self, event):
+        self._live_timer.stop()
+        super().hideEvent(event)
+
+    def _refresh_live_speed(self) -> None:
+        if self._closing:
+            return
+        try:
+            live = live_speed()
+        except Exception:
+            live = None
+        if live is None:
+            self.lbl_live_speed.setText("n/a")
+            self.lbl_live_speed.setStyleSheet(
+                "color: #64748b; font-size: 18px; font-weight: 700;"
+            )
+            self.lbl_live_detail.setText(
+                "No recent token-speed sample yet. Run a WorkBuddy model call."
+            )
+            return
+        self.lbl_live_speed.setText(f"{format_tps(live.tokens_per_sec)} tok/s")
+        color = "#16a34a" if live.active else "#64748b"
+        self.lbl_live_speed.setStyleSheet(
+            f"color: {color}; font-size: 18px; font-weight: 700;"
+        )
+        status = (
+            f"Live ? {live.age_secs}s ago"
+            if live.active
+            else f"Idle ? last call {live.age_secs}s ago"
+        )
+        self.lbl_live_detail.setText(
+            f"{live.model} ? {status} ? {live.output_tokens:,} output tokens "
+            f"in {live.duration_ms / 1000.0:.1f}s ? TTFT {live.ttft_ms} ms ? "
+            f"after first token {format_tps(live.generation_tokens_per_sec)} tok/s"
+        )
 
     # -------------------------------------------------------------- actions
     def refresh_usage(self) -> None:
@@ -590,7 +680,9 @@ class DashboardTab(QWidget):
         metric = self.cmb_metric.currentData() or "credits"
         self.heatmap.set_data(report.days, today=date.today(), metric=metric)
 
+        self._refresh_live_speed()
         self._fill_models_table(report)
+        self._fill_projects_table(report)
         self._fill_days_table(report, date.today())
 
     def _fill_models_table(self, report: UsageReport) -> None:
@@ -599,6 +691,18 @@ class DashboardTab(QWidget):
         for row_idx, row in enumerate(rows):
             model = str(row["model"])
             totals: UsageTotals = row["totals"]
+            speed = report.speeds.get(model)
+            if speed is not None and speed.calls > 0:
+                speed_text = f"{format_tps(speed.tokens_per_sec)} tok/s"
+                speed_tip = (
+                    f"\nAvg speed: {format_tps(speed.tokens_per_sec)} tok/s "
+                    f"end-to-end ? {format_tps(speed.generation_tokens_per_sec)} "
+                    f"tok/s after first token\nAvg TTFT: {speed.avg_ttft_ms:.0f} ms "
+                    f"? {speed.calls:,} timed call(s)"
+                )
+            else:
+                speed_text = "n/a"
+                speed_tip = "\nAvg speed: no timed client-log samples yet"
             tip = (
                 f"{model}\n"
                 f"Tokens: {totals.total_tokens:,} "
@@ -607,11 +711,13 @@ class DashboardTab(QWidget):
                 f"{totals.output_tokens:,} output)\n"
                 f"Paid credits: {format_credits(totals.credits_used)}\n"
                 f"Estimated free value: {format_credits(totals.free_value)}"
+                f"{speed_tip}"
             )
             items = [
                 QTableWidgetItem(model),
                 self._number_item(f"{totals.calls:,}"),
                 self._number_item(format_tokens(totals.total_tokens)),
+                self._number_item(speed_text),
                 self._number_item(format_credits(totals.credits_used)),
                 self._number_item(format_credits(totals.free_value)),
                 self._saved_item(format_usd(totals.saved_usd)),
@@ -619,6 +725,34 @@ class DashboardTab(QWidget):
             for col, item in enumerate(items):
                 item.setToolTip(tip)
                 self.tbl_models.setItem(row_idx, col, item)
+
+    def _fill_projects_table(self, report: UsageReport) -> None:
+        rows = report.project_rows()
+        self.tbl_projects.setRowCount(len(rows))
+        for row_idx, row in enumerate(rows):
+            project = str(row["project"])
+            label = str(row["label"])
+            totals: UsageTotals = row["totals"]
+            tip = (
+                f"{project}\n"
+                f"Tokens: {totals.total_tokens:,} "
+                f"({totals.uncached_tokens:,} new, "
+                f"{totals.cached_tokens:,} cached, "
+                f"{totals.output_tokens:,} output)\n"
+                f"Paid credits: {format_credits(totals.credits_used)}\n"
+                f"Estimated free value: {format_credits(totals.free_value)}\n"
+                f"Total credits: {format_credits(totals.total_credits)}"
+            )
+            items = [
+                QTableWidgetItem(label),
+                self._number_item(f"{totals.calls:,}"),
+                self._number_item(format_tokens(totals.total_tokens)),
+                self._number_item(format_credits(totals.total_credits)),
+                self._saved_item(format_usd(totals.saved_usd)),
+            ]
+            for col, item in enumerate(items):
+                item.setToolTip(tip)
+                self.tbl_projects.setItem(row_idx, col, item)
 
     def _fill_days_table(self, report: UsageReport, today: date) -> None:
         rows = []
@@ -674,3 +808,4 @@ class DashboardTab(QWidget):
         # Background scans are daemon threads; ignore any late callback once
         # the main window is closing so it cannot touch destroyed widgets.
         self._closing = True
+        self._live_timer.stop()

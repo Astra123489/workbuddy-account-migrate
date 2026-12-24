@@ -59,7 +59,7 @@ WorkBuddy 切换账号 / 重新登录 / 换了腾讯云身份后，**之前的�
 | ✅ 云端通道映射重置 | v1.6.3：清掉旧账号的 `edge-sync` 映射行，对话按新账号通道重新上传（回滚自动还原）；`--keep-cloud-mapping` 可关闭 |
 | 🧰 强制重登辅助脚本 | `scripts/force-relogin.sh`：客户端反复自动登录到错账号时逼它弹登录界面（附带实测局限说明） |
 | ✅ 零依赖 | 仅需 Python 3.8+，无第三方包 |
-| 📊 用量仪表盘 | 新增 **📊 Usage Dashboard** 标签页：按今日 / 近 7 天 / 近 30 天 / 累计估算 Credits 消耗、Token 用量与节省金额，附年度热力图与按模型 / 按天明细；只读扫描本地对话记录，全部英文界面 |
+| 📊 用量仪表盘 | 新增 **📊 Usage Dashboard** 标签页：按今日 / 近 7 天 / 近 30 天 / 累计估算 Credits 消耗、Token 用量与节省金额，附年度热力图、按模型 / 按项目 / 按天明细、模型平均 token/s 与每 2 秒刷新的实时 token/s（来自最近 30 天客户端日志中最近一次完成的调用）；只读扫描本地对话记录与日志，全部英文界面 |
 
 ### 快速开始
 
@@ -317,15 +317,18 @@ python scripts/auto_router.py --once --dry-run
 
 - **今日 / 近 7 天 / 近 30 天 / 累计** 的近似 Credits 消耗、Token 用量、免费调用估值与节省金额；
 - **GitHub 风格年度热力图**（可按 Credits 估值或 Token 切换，悬停查看当天明细）；
-- **按模型** 与 **最近 14 天** 的明细表。
+- **按模型**（带平均 token/s、首 token 延迟）、**按项目** 与 **最近 14 天** 的明细表；
+- **Live Token Speed** 卡片：每 2 秒读取最新客户端日志尾部，显示最近一次本地完成调用的端到端 token/s、首 token 后 token/s、TTFT 与距今时间（30 秒内标为 Live，否则标为 Idle）；只是最近一次已完成调用的样本，不是逐 token 的流式计数。
 
 已计费的调用直接使用记录中的 `credit`；免费调用（`credit = 0`）按同一批记录中
 付费 DeepSeek Flash 调用的实测单价估算（未缓存输入 17.6617、缓存输入 0.375、
 输出 69.8309 Credits / 1M Tokens），金额按 `117 Credits ~= $1` 折算。以上均为
 **估算值**，仅供了解用量与节省幅度，不代表官方账单。重复/复制的对话只计一次；
 点击 **Refresh Usage**（或 F5）重新扫描，结果缓存在本地应用数据目录
-（`%LOCALAPPDATA%\WorkBuddyAccountRotate\usage_dashboard_cache.json`，按文件大小/修改时间、
-单价与本地时区自动失效），不会修改任何对话或数据库，也不会上传。
+（`%LOCALAPPDATA%\WorkBuddyAccountRotate\usage_dashboard_cache.json`，按对话与最近 30 天日志文件的
+大小/修改时间、单价与本地时区自动失效），不会修改任何对话、日志或数据库，也不会上传。
+模型平均速度来自日志里的 `agent.model_call.completed` 事件（`output_tokens / duration_ms`，另计
+TTFT 后速度与首 token 延迟）；按项目分组取对话记录的 `cwd`，缺失时回退到对话所在目录名。
 
 ### 工作原理
 
@@ -686,7 +689,7 @@ Skills, Automations, Settings are global (no user_id) — no migration needed.
 - 🔒 Safe: append-only memory, deep-merge connectors, WAL checkpoint before & after
 - 🔍 Authoritative login detection: storage.json first, DB session-count as cross-check (v1.4)
 - ✅ Post-migration verification (source user_id must be zero)
-- 📊 Usage dashboard: approximate credits, tokens and savings for today / 7 days / 30 days / lifetime, with an activity heatmap
+- 📊 Usage dashboard: approximate credits, tokens and savings for today / 7 days / 30 days / lifetime, with an activity heatmap, per-project usage, per-model average token speed and a live token/s readout
 - 🪶 Zero dependencies (Python 3.8+ only)
 
 ### Compatibility
@@ -727,10 +730,77 @@ python scripts/auto_router.py --watch         # instant trigger + fallback check
 python scripts/auto_router.py --once --dry-run
 ```
 
-The GUI has a matching **🤖 Auto Account Router** tab (model, fallback interval,
-instant trigger, threshold, handoff / restart / reopen-chat / auto-continue /
-dry-run toggles, live quota table and log). The monitor remembers whether it
-was running and resumes automatically when the GUI is reopened.
+The GUI has a matching **🤖 Auto Account Router** tab (routing mode, model,
+fallback interval, instant trigger, threshold, handoff / restart / reopen-chat /
+auto-continue / dry-run toggles, per-account paid-credit opt-ins, live quota
+table and log). The monitor remembers whether it was running and resumes
+automatically when the GUI is reopened.
+
+#### Routing modes and paid-credit fallback
+
+The router has two explicit modes, selectable in the GUI/CLI (`--mode`) and saved
+in `auto_router_config.json`:
+
+- **Auto router on free quota** (`free_quota`, default) — rotates accounts when
+  the free model's daily quota is exhausted. Each saved account can separately
+  be opted in to **Paid credit fallback** (GUI checkboxes, or repeat
+  `--credit-uid UID`; `--clear-credit-uids` removes all opt-ins). When an
+  opted-in account's free quota runs out and its credits are not known to be
+  exhausted, the router keeps that account signed in, switches the affected
+  conversation to the mapped paid model using credits, restarts the client and
+  records the fallback in state. If those paid credits then run out too, the
+  account is marked credit-exhausted and the router rotates to another saved
+  account, resetting the moved conversation to the free model. Accounts that
+  are not opted in rotate on free-quota exhaustion exactly as before.
+- **Auto router on credit** (`credit`) — watches paid credits instead of the
+  free quota. A real credit-exhaustion 429 rotates to another saved account
+  that is not known to be credit-exhausted (skipping marked accounts) and moves
+  the conversation to the mapped paid model on the new account. If the selected
+  free model has no mapped paid model, the router stays put and reports that
+  credit routing is unavailable.
+
+Model mappings are resolved from the client's runtime
+`wb-product-config.json` (`ModelRateLimitCap.lines`, using `freeId`, `paidId`
+and `allowPaidSwitch`), with built-in fallbacks for the shipped pairs:
+`deepseek-v4.1-flash` → `deepseek-v4.1-flash-sg` and `hy4-flash-free` /
+`hy4-flash` → `hy4flash`.
+
+The selectable free-model list is **discovered from the WorkBuddy client**
+rather than hard-coded. Both UIs read the newest product-config snapshot
+(`storage/user-*/scoped/*/wb-product-config.json`, falling back to
+`product-snapshots/acc-product-config-v3-*.json` and then
+`cache/acc-product-config-v3-*.json`), take the free lines whose
+`allowPaidSwitch` is not `false`, and use the newest snapshot only. Legacy keys
+(`hy4flash*` / `hunyuan-*`, `-free` suffixes) and display names are normalized;
+the paid fallback name is shown as `"<name> (Credits)"`. The built-in pairs above
+are used only when no product config exists, so newly enabled free models such
+as **Kimi-K3.2-Flash** (`kimi-k3.2-flash` → `kimi-k3.2-flash-paid`) appear
+without a code change.
+
+The router distinguishes the two 429 signatures from
+the client log by `error_subcategory`/message rather than only the model id,
+because the client can log the free model id even for a paid request:
+`quota_token_limit` / "usage exceeds frequency limit" is free-quota exhaustion,
+while `quota_balance_exhausted` / "Credits exhausted…" is paid-credit
+exhaustion.
+
+```bash
+python scripts/auto_router.py --status
+python scripts/auto_router.py --mode credit --once
+python scripts/auto_router.py --mode free_quota --credit-uid <account-uid> --save
+python scripts/auto_router.py --clear-credit-uids --save
+```
+
+`--status` prints the active mode, mapped paid model, using-credit /
+credits-exhausted state, and marks opted-in accounts with `[credits]`.
+The conversation model is updated in `sessions.model` (and recorded in
+`session_model_switch_events` when the client has that table) before the client
+restarts. If a particular WorkBuddy client build does not resume a conversation
+in the mapped paid model, select that model manually after reopening. The
+fallback/credit state is persisted in `auto_router_state.json`
+(`using_credit`, `credit_exhausted`); if you add credits to an account that was
+marked in `credit_exhausted`, remove its UID entry from that file so the router
+can select or fall back to it again.
 
 **Daily credit check-in and balances.** The same tab shows a **Credits** column
 with every saved account's current credit balance and a **Check-in** column
@@ -811,29 +881,236 @@ log is never re-parsed from the start while new 429 lines are arriving.
 
 ### Usage dashboard
 
-The **📊 Usage Dashboard** GUI tab reads the local conversation transcripts
-read-only (`projects/**/*.jsonl` under both `~/.workbuddy-ai` and
-`~/.workbuddy`) and rolls them up by local day and by model. For **today**,
-the **last 7 days**, the **last 30 days** and **lifetime** it shows:
+The **📊 Usage Dashboard** GUI tab reads local conversation transcripts and
+client logs read-only (`projects/**/*.jsonl` under both `~/.workbuddy-ai` and
+`~/.workbuddy`, plus the last 30 days of `logs/<date>/*.log`) and rolls usage up
+by local day, by model and by project. For **today**, the **last 7 days**, the
+**last 30 days** and **lifetime** it shows:
 
 - approximate credit usage (recorded paid credits plus the estimated value of free calls)
 - token usage (new input, cached input and output)
 - approximate savings in dollars
 
 It also includes a GitHub-style 12-month activity heatmap (switchable between
-credit value and tokens, with per-day tooltips), a per-model breakdown table and
-a recent-days table. Paid calls use the `credit` recorded in each transcript;
-free calls (`credit = 0`) are valued with DeepSeek Flash rates fitted from paid
-calls (`17.6617` credits / 1M uncached input, `0.375` / 1M cached input,
-`69.8309` / 1M output), and dollars use `117 credits ~= $1`. All values are
-approximate, not an official bill. Transcripts are de-duplicated by message id
-so copied sessions count once. `Refresh Usage` (or F5) rescans; results are
-cached under
-`%LOCALAPPDATA%\WorkBuddyAccountRotate\usage_dashboard_cache.json` (invalidated
-when transcript sizes/mtimes, rates or the local timezone change). Scans run in
-the background and never modify conversations or the database.
+credit value and tokens, with per-day tooltips), a **Usage by Project** table
+(calls, tokens, credits and savings grouped by each transcript's `cwd`, falling
+back to the transcript folder name when `cwd` is empty), a **per-model** table
+with average output speed and a recent-days table. Paid calls use the `credit`
+recorded in each transcript; free calls (`credit = 0`) are valued with DeepSeek
+Flash rates fitted from paid calls (`17.6617` credits / 1M uncached input,
+`0.375` / 1M cached input, `69.8309` / 1M output), and dollars use
+`117 credits ~= $1`. All values are approximate, not an official bill.
+Transcripts are de-duplicated by message id so copied sessions count once.
+
+**Model speed and live token/s.** Per-model speed aggregates successful
+`agent.model_call.completed` events from the last 30 days of client logs
+(`model`, `output_tokens`, `duration_ms`, `time_to_first_token_ms`). Each model
+shows end-to-end output throughput (`output tokens / full duration`), a tooltip
+with throughput after the first token (`output tokens / (duration - TTFT)`), and
+average TTFT. The **Live Token Speed** card tails the newest client log every
+2 seconds and shows the latest completed local call: model, end-to-end tok/s,
+output tokens, duration, TTFT, post-TTFT speed and how long ago it finished
+(within 30 seconds is labelled Live, otherwise Idle). It is a latest
+completed-call sample, not an invented streaming token counter; if no log call
+exists yet it shows an empty state.
+
+`Refresh Usage` (or F5) rescans; results are cached under
+`%LOCALAPPDATA%\WorkBuddyAccountRotate\usage_dashboard_cache.json` (cache
+format v2, invalidated when transcript or log sizes/mtimes, rates or the local
+timezone change). Scans run in the background and never modify conversations,
+logs or the database.
+
+### Native Rust desktop app (WorkBuddy Quest)
+
+A native Rust port of the desktop tool lives in `rust_app/` as the
+`workbuddy-quest` binary. It is a single black/green gamified eframe window
+(Duolingo-inspired, with a geometric diamond logo and no mascot) that covers
+the same feature set as the Python GUI while sharing the same local data
+(`saved_accounts/`, labels, router config/state/logs) and WorkBuddy data
+directories. The Python CLI, GUI and tests remain intact.
+
+```bash
+cd rust_app
+cargo run --release          # build and launch the desktop app
+cargo test                   # 57 offline unit tests
+```
+
+Requirements: a recent stable Rust toolchain (tested with `rustc 1.98.1`,
+Windows `x86_64-pc-windows-msvc`); the first build downloads crates from
+crates.io.
+
+The same binary also accepts the Python tool's account-switching CLI flags
+(the windowless release build attaches to the parent console so output shows
+up in PowerShell / cmd); the edition and custom directory come from the saved
+Router settings, matching the desktop app:
+
+```powershell
+workbuddy-quest --help                    # -h: usage summary
+workbuddy-quest --list-accounts           # -l: saved switchable logins, quotas and Last Used
+workbuddy-quest --switch <email_or_uid>   # -s: make a saved login active and restart WorkBuddy
+workbuddy-quest --version                 # -V: print the compiled version
+workbuddy-quest --check-update            # check GitHub Releases without installing
+workbuddy-quest --update                  # download, verify and install the latest release
+```
+
+#### Automatic updates from GitHub Releases
+
+WorkBuddy Quest checks the project's GitHub Releases for a newer semantic
+version and can update itself on every device without manual reinstalls. The
+check uses the GitHub Releases API first and falls back to the public
+`/releases/latest` redirect when the API is rate-limited. Release tags must
+match `rust_app/Cargo.toml` (for example `v1.2.0`); versions are compared
+numerically, so `1.10.0` is newer than `1.9.9`.
+
+When a newer release is available, the updater prefers the x64 MSI (falling
+back to another MSI, then the portable
+`workbuddy-quest.exe`), downloads it into a temporary folder, and verifies its
+SHA-256 digest from the GitHub API asset digest or the release's
+`SHA256SUMS.txt`. Installation is handed to a detached `apply-update.cmd` that
+waits for the running process to exit, installs the MSI per-user with
+`msiexec /i ... /qn /norestart` (or replaces the portable executable), relaunches
+WorkBuddy Quest and deletes the temporary installer/script. The app itself exits
+only after the helper has been started.
+
+Settings live in `update_config.json` next to the router config:
+
+- `auto_check` (default `true`) — check on startup and every 6 hours while the
+  app is running.
+- `auto_install` (default `true`) — download, verify and install an available
+  update automatically during background checks. Release builds do this
+  silently; debug builds only report the update unless
+  `WORKBUDDY_QUEST_DEV_AUTO_UPDATE=1` (or `true`) is set.
+
+Both options can be toggled in the **About** modal. The sidebar **Updates**
+button / HUD update pill opens About with manual **Check Now** and **Install
+Update** actions. The same logic backs `workbuddy-quest --check-update` and
+`workbuddy-quest --update` for scripted installs. Only update from releases you
+trust; the checksum verification rejects a download whose published digest does
+not match.
+
+#### Windows MSI installer
+
+The `rust_app/installer/` folder contains a WiX Toolset v3 definition
+(`workbuddy-quest.wxs`) and a build script that produces a per-user x64 MSI
+with the app icon, license page, Start Menu shortcut and Apps & Features
+entry (no administrator rights required; installs to
+`%LOCALAPPDATA%\WorkBuddy Quest`):
+
+```powershell
+cd rust_app\installer
+.\build_msi.ps1                     # uses WiX from PATH / WIX / default install dir
+.\build_msi.ps1 -WixPath C:\path\to\wix314   # or point at WiX v3.14 binaries
+.\build_msi.ps1 -Version 1.1.0 -SkipCargoBuild
+```
+
+The script builds the release binary with the static C runtime
+(`RUSTFLAGS=-C target-feature=+crt-static`) so the installed exe has no
+Visual C++ redistributable dependency, then writes
+`output\WorkBuddyQuest-<version>-x64.msi`. Requires WiX Toolset v3.14
+(`candle.exe` / `light.exe`; download:
+<https://github.com/wixtoolset/wix3/releases/tag/wix3141rtm>). Build
+intermediates (`build/`) and the MSI (`output/`) are git-ignored.
+
+Silent install/uninstall for testing:
+
+```powershell
+msiexec /i WorkBuddyQuest-1.0.0-x64.msi /qn /norestart
+msiexec /x WorkBuddyQuest-1.0.0-x64.msi /qn /norestart
+```
+
+**Release automation.** `.github/workflows/release.yml` runs when a `v*` tag is
+pushed (or manually via `workflow_dispatch`). It verifies that the tag matches
+`rust_app/Cargo.toml`, builds the static-CRT release binary, downloads WiX 3.14,
+builds the per-user x64 MSI, generates `SHA256SUMS.txt` for the MSI and portable
+exe, smoke-tests `workbuddy-quest.exe --version`, and on tag pushes publishes the
+MSI, exe and checksums as a GitHub Release. Those published releases are what
+the automatic updater installs on other devices.
+
+Tabs in the app:
+
+- **Usage Dashboard** — approximate credits, tokens and savings for today /
+  7 days / 30 days / lifetime, the 53-week activity heatmap (credits or
+  tokens), a live token-speed card refreshed every 2 seconds from the latest
+  completed client-log call, and per-model / per-project / recent-day tables
+  (including average tok/s, post-TTFT tok/s and TTFT per model). Paid calls use
+  the recorded `credit`; free calls are estimated with the fitted DeepSeek Flash
+  rates (`17.6617` credits / 1M uncached input, `0.375` / 1M cached input,
+  `69.8309` / 1M output) and dollars use `117 credits ~= $1`. All figures are
+  estimates, not official billing data.
+- **Full Account Merge** — edition/custom-dir diagnostics, saved-account
+  table with one-click login switching and label editing, merge direction
+  and account migration with backup/rollback.
+- **Single Session** — browse/search sessions with preview, pick source and
+  target editions (defaults to the current edition -> the other edition),
+  choose move/copy and conflict policy, migrate, and roll back from precise
+  session backups.
+- **Tasks & Todos** — list per-session task records and restore missing tasks
+  or generate task-create commands.
+- **Backups & Rollback** — browse full-account and session backups, inspect
+  the selected backup and restore it.
+- **Router & Credits** — auto account router settings (routing mode: auto
+  router on free quota / auto router on credit, model, fallback interval,
+  instant trigger, safety margin, handoff/restart/reopen-chat/auto-continue/
+  dry-run toggles, cooldown, daily switch cap), per-account **paid credit
+  fallback** opt-in checkboxes, live status banner with target model,
+  per-account quota table and the monitor (persisted and resumed on restart),
+  plus daily credit balances and one-click check-in for every saved account.
+
+Notes:
+
+- All UI text and error messages are English; server messages containing
+  Chinese characters are never shown.
+- Credit balance/check-in decryption reads the client's at-rest key payload
+  read-only from the running WorkBuddy process on Windows. Tokens and keys
+  stay in memory and are never logged or written to disk; failures show a
+  clear English message.
+- The router monitor can be started/stopped from the UI and resumes if it was
+  running when the app closed. The Rust implementation follows the same quota
+  evidence rules as the Python router (real HTTP 429 log records matched to
+  rate-limit cap files, inherited-cap filtering, cooldown and daily cap).
+- `WORKBUDDY_MIGRATE_ROOT` and `WORKBUDDY_MIGRATE_HOME` environment variables
+  can point the app at a custom project root or WorkBuddy home (used for
+  fixtures and tests).
+- The interface embeds **Nunito** (Regular, Bold, ExtraBold and Black, each
+  with an extended subset), Copyright 2014 The Nunito Project Authors
+  (<https://github.com/googlefonts/nunito>), licensed under the SIL Open Font
+  License 1.1. The license text ships in `rust_app/assets/fonts/OFL.txt`.
 
 ### Changelog
+
+#### Unreleased
+
+- **Paid-credit continuation and routing modes**: added per-account paid-credit
+  fallback after free-quota exhaustion and explicit **Auto router on free
+  quota** / **Auto router on credit** modes in the Python and Rust UIs, CLI
+  (`--mode`, `--credit-uid`, `--clear-credit-uids`), router state and tests.
+  Credit-exhaustion 429s are classified separately from free-quota 429s, the
+  conversation model is switched in `sessions.model` with an audit event, and
+  accounts with exhausted credits are skipped while marked.
+- **Quest no longer closes with WorkBuddy**: process detection and executable
+  discovery now ignore companion tools such as `workbuddy-quest.exe` (and the
+  current process itself), so restarting, closing, or locating WorkBuddy does
+  not terminate or launch WorkBuddy Quest by mistake.
+- **Dynamic free-model discovery**: both Python and Rust UIs read the newest
+  WorkBuddy product-config snapshot (`wb-product-config.json` /
+  `acc-product-config-v3-*.json`) to build the free-model list and paid
+  mappings instead of hard-coding it, honoring `allowPaidSwitch: false` and
+  falling back to the built-in pairs only when no config exists. The live host
+  now lists Hy4 flash, DeepSeek-V4.1-Flash and Kimi-K3.2-Flash (with its mapped
+  paid models).
+- **Automatic updates from GitHub Releases**: added `rust_app/src/update.rs`
+  (version comparison, API + redirect lookup, x64 MSI/portable exe selection,
+  SHA-256 verification, detached installer/relaunch helper), `--check-update`,
+  `--update` and `--version` CLI flags, automatic checks on startup and every
+  6 hours, Updates UI in the HUD/sidebar/About modal, `update_config.json`
+  settings, and `.github/workflows/release.yml` to build and publish the static
+  release, MSI, exe and `SHA256SUMS.txt`.
+- **Usage analytics by project and speed**: the Usage Dashboard now groups
+  tokens/credits/calls by project (`cwd`, falling back to transcript folder),
+  shows per-model average output speed and TTFT from `agent.model_call.completed`
+  client-log events over the last 30 days, and a Live Token Speed card refreshed
+  every 2 seconds from the latest completed local call. Cache format bumped to
+  v2 and includes log file signatures; tests and docs updated.
 
 #### v1.6.4 (2026-12-11)
 

@@ -33,15 +33,22 @@ def router_tests(check, root):
     from gui_app.utils import auto_router as ar
     from gui_app.utils.bridge import Bridge
 
-    # --- 1) 免费模型 ID 归一化 ---
-    check("DeepSeek-V4.1-Flash 正确归一化",
-          Bridge._free_model_key("deepseek-v4.1-flash") == "deepseek-v4.1-flash")
-    check("DeepSeek-SG 变体不被误认成免费模型",
-          Bridge._free_model_key("deepseek-v4.1-flash-sg") is None)
-    check("HY4 免费版与普通版分开",
-          Bridge._free_model_key("hy4-flash-free") == "hy4-flash-free"
-          and Bridge._free_model_key("hy4-flash") == "hy4-flash")
-    check("未知模型返回 None", Bridge._free_model_key("gpt-5") is None)
+    # --- 1) Free model id mapping (built-in fallback when no product config) ---
+    # The real WorkBuddy product config discovers models dynamically; point at
+    # an empty directory so legacy fallback names are deterministic here.
+    fallback_dir = Path(tempfile.mkdtemp(prefix="wb-no-product-config-"))
+    fallback_dir_str = str(fallback_dir)
+    check("DeepSeek-V4.1-Flash free id",
+          Bridge._free_model_key("deepseek-v4.1-flash", "intl", fallback_dir_str)
+          == "deepseek-v4.1-flash")
+    check("DeepSeek-SG paid id is excluded",
+          Bridge._free_model_key("deepseek-v4.1-flash-sg", "intl", fallback_dir_str) is None)
+    check("HY4 free and regular variants stay separate",
+          Bridge._free_model_key("hy4-flash-free", "intl", fallback_dir_str) == "hy4-flash-free"
+          and Bridge._free_model_key("hy4-flash", "intl", fallback_dir_str) == "hy4-flash")
+    check("Unknown model maps to None",
+          Bridge._free_model_key("gpt-5", "intl", fallback_dir_str) is None)
+    shutil.rmtree(str(fallback_dir), ignore_errors=True)
 
     # --- 2) 配置加载会纠正非法值 ---
     cfg = ar.RouterConfig.from_dict({
@@ -827,6 +834,356 @@ def router_tests(check, root):
         check("a completed switch refreshes the watcher fingerprint",
               state2["runs"] == [("s0",)], str(state2["runs"]))
 
+        # --- 8b) paid-credit continuation and router modes ---
+        credit_tmp = tmp2 / "credit"
+        credit_log_dir = credit_tmp / "logs" / datetime.now().strftime("%Y-%m-%d")
+        credit_log_dir.mkdir(parents=True, exist_ok=True)
+        credit_tmp_str = str(credit_tmp)
+        mode_cfg = ar.RouterConfig()
+        check("default router mode is auto router on free quota",
+              mode_cfg.mode == "free_quota" and mode_cfg.credit_uids == []
+              and mode_cfg.mode_label() == "Auto router on free quota")
+        sanitized = ar.RouterConfig.from_dict({
+            "mode": "credit",
+            "credit_uids": [" uid1 ", "uid1", "", "uid2", 7],
+        })
+        check("router mode and credit opt-ins are parsed and sanitized",
+              sanitized.mode == "credit" and sanitized.mode_is_credit()
+              and sanitized.mode_label() == "Auto router on credit"
+              and sanitized.credit_uids == ["uid1", "uid2", "7"]
+              and sanitized.uses_credits_for("uid2")
+              and not sanitized.uses_credits_for("uid3"),
+              str(sanitized.credit_uids))
+        check("unknown router mode falls back to free quota",
+              ar.RouterConfig.from_dict({"mode": "nonsense"}).mode == "free_quota")
+
+        state_path = credit_tmp / "router_state_test.json"
+        st = ar.RouterState(
+            using_credit={"u1": 123.0}, credit_exhausted={"u2": 456.0}
+        )
+        st.save(path=state_path)
+        st_loaded = ar.RouterState.load(path=state_path)
+        check("credit tracking survives router state save/load",
+              st_loaded.using_credit == {"u1": 123.0}
+              and st_loaded.credit_exhausted == {"u2": 456.0},
+              str(st_loaded))
+
+        check("429 classifier separates free quota from credit exhaustion",
+              Bridge.classify_quota_kind("usage exceeds frequency limit",
+                                         "quota_token_limit") == "free_quota"
+              and Bridge.classify_quota_kind("anything",
+                                             "quota_balance_exhausted") == "credit"
+              and Bridge.classify_quota_kind(
+                  "429 Credits exhausted. Please visit the link", "") == "credit")
+        check("paid model mapping uses built-in free to paid pairs",
+              Bridge.paid_model_id("deepseek-v4.1-flash", "intl", credit_tmp_str)
+              == "deepseek-v4.1-flash-sg"
+              and Bridge.paid_model_id("hy4-flash-free", "intl", credit_tmp_str)
+              == "hy4flash"
+              and Bridge.model_display_name("deepseek-v4.1-flash-sg")
+              == "DeepSeek-V4.1-Flash (Credits)")
+
+        credit_log = credit_log_dir / "workspace__credit_modes.log"
+        credit_stamp = datetime.now().strftime("%m/%d/%Y, %I:%M:%S %p")
+        credit_log.write_text(
+            "[%s.100] [Error] [pid=1] "
+            '{"model":"deepseek-v4.1-flash","error_category":"quota",'
+            '"error_subcategory":"quota_token_limit","http_status_code":429,'
+            '"conversation_id":"conv-free-mode"}\n'
+            "[%s.200] [Error] [pid=1] "
+            '{"model":"deepseek-v4.1-flash","error_category":"quota",'
+            '"error_subcategory":"quota_balance_exhausted","http_status_code":429,'
+            '"conversation_id":"conv-credit-mode",'
+            '"message":"429 Credits exhausted. Please visit the link below"}\n'
+            "[%s.300] [Error] [pid=1] "
+            '{"model":"deepseek-v4.1-flash-sg","error_category":"quota",'
+            '"error_subcategory":"quota_balance_exhausted","http_status_code":429,'
+            '"conversation_id":"conv-credit-paid-id"}\n'
+            % (credit_stamp, credit_stamp, credit_stamp),
+            encoding="utf-8",
+        )
+        free_events = Bridge.get_quota_events(
+            "deepseek-v4.1-flash", custom_dir=credit_tmp_str
+        )
+        credit_events = Bridge.get_credit_events(
+            "deepseek-v4.1-flash", custom_dir=credit_tmp_str
+        )
+        free_ids = [e.get("conversation_id") for e in free_events]
+        credit_ids = [e.get("conversation_id") for e in credit_events]
+        check("free quota events exclude credit exhaustion records",
+              "conv-free-mode" in free_ids and "conv-credit-mode" not in free_ids
+              and all(e.get("kind") == "free_quota" for e in free_events),
+              str(free_ids))
+        check("credit exhaustion events include paid-id and free-id records",
+              "conv-credit-mode" in credit_ids
+              and "conv-credit-paid-id" in credit_ids
+              and "conv-free-mode" not in credit_ids
+              and all(e.get("kind") == "credit" for e in credit_events),
+              str(credit_ids))
+
+        # Same-account paid fallback when an opted-in account's free quota runs out.
+        def mk_model_acc(uid, capped=False, remaining=None, credit_exhausted=False):
+            return {
+                "uid": uid, "email": uid + "@x", "mtime": 1,
+                "is_current": uid == "cur",
+                "quota": {
+                    "models": {"deepseek-v4.1-flash": {
+                        "is_capped": capped, "remaining": remaining,
+                        "status": "exhausted" if capped else "available",
+                    }},
+                    "credit_exhausted": credit_exhausted,
+                },
+            }
+
+        paid_cfg = ar.RouterConfig(
+            model="deepseek-v4.1-flash", mode="free_quota",
+            custom_dir=credit_tmp_str, resume_session=True, dry_run=True,
+            credit_uids=["cur"],
+        )
+        paid_router = ar.AccountRouter(paid_cfg)
+        paid_router.state.save = lambda *a, **k: None  # type: ignore[assignment]
+        paid_router.current_account = lambda: ("cur", "cur@x")  # type: ignore[assignment]
+        acc_list = [
+            mk_model_acc("cur", capped=True),
+            mk_model_acc("other", remaining=9),
+        ]
+        paid_router.accounts = lambda: acc_list  # type: ignore[assignment]
+        paid_router.state.history = []
+        paid_router.state.last_switch = {}
+        paid_router.state.using_credit = {}
+        paid_router.state.credit_exhausted = {}
+
+        # Without a conversation to move to the paid model, the router falls
+        # back to normal account rotation instead of getting stuck.
+        decision = paid_router.evaluate()
+        check("opted-in account without a conversation rotates normally",
+              decision.get("action") == "switch"
+              and decision.get("target_uid") == "other"
+              and "no conversation was found" in decision.get("reason", ""),
+              str({k: decision.get(k) for k in
+                   ("action", "target_uid", "reason")}))
+
+        # Session fixture: one conversation owned by "cur" so evaluate can pick it.
+        model_db = credit_tmp / "workbuddy.db"
+        sconn = sqlite3.connect(str(model_db))
+        sconn.execute(
+            "CREATE TABLE IF NOT EXISTS sessions ("
+            "id TEXT PRIMARY KEY, user_id TEXT, title TEXT, custom_title TEXT,"
+            "model TEXT, deleted_at INTEGER, last_activity_at INTEGER,"
+            "updated_at INTEGER, created_at INTEGER)"
+        )
+        sconn.execute(
+            "CREATE TABLE IF NOT EXISTS session_model_switch_events ("
+            "id TEXT PRIMARY KEY, session_id TEXT, user_id TEXT,"
+            "anchor_request_id TEXT, created_at INTEGER,"
+            "from_model_id TEXT, from_model_name TEXT,"
+            "to_model_id TEXT, to_model_name TEXT)"
+        )
+        sconn.execute(
+            "INSERT OR REPLACE INTO sessions "
+            "(id, user_id, title, model, last_activity_at) "
+            "VALUES ('cur-session', 'cur', 'Credit chat', "
+            "'deepseek-v4.1-flash', ?)",
+            (int(time.time() * 1000),),
+        )
+        sconn.commit()
+        sconn.close()
+
+        paid_router.state.last_switch = {}
+        decision = paid_router.evaluate()
+        check("opted-in account uses paid credits instead of rotating",
+              decision.get("action") == "use_credit"
+              and decision.get("target_uid") == "cur"
+              and decision.get("target_model") == "deepseek-v4.1-flash-sg"
+              and decision.get("trigger") == "free_quota"
+              and (decision.get("session") or {}).get("id") == "cur-session",
+              str({k: decision.get(k) for k in
+                   ("action", "target_uid", "target_model", "trigger", "reason")}))
+
+        # Once credits are exhausted, the router rotates to another account and
+        # resets the conversation model to the free model.
+        acc_list[0] = mk_model_acc("cur", capped=True, credit_exhausted=True)
+        paid_router.state.using_credit = {"cur": time.time()}
+        decision = paid_router.evaluate()
+        check("exhausted credits route to another account on the free model",
+              decision.get("action") == "switch"
+              and decision.get("trigger") == "credit"
+              and decision.get("target_uid") == "other"
+              and decision.get("target_model") == "deepseek-v4.1-flash"
+              and "cur" in paid_router.state.credit_exhausted,
+              str({k: decision.get(k) for k in
+                   ("action", "trigger", "target_uid", "target_model", "reason")}))
+
+        # Auto router on credit: only credit exhaustion triggers a rotation,
+        # and accounts known to be credit-exhausted are skipped.
+        credit_cfg = ar.RouterConfig(
+            model="deepseek-v4.1-flash", mode="credit",
+            custom_dir=credit_tmp_str, resume_session=False, dry_run=True,
+        )
+        credit_router = ar.AccountRouter(credit_cfg)
+        credit_router.state.save = lambda *a, **k: None  # type: ignore[assignment]
+        credit_router.current_account = lambda: ("cur", "cur@x")  # type: ignore[assignment]
+        credit_acc_list = [
+            mk_model_acc("cur", remaining=None, credit_exhausted=False),
+            mk_model_acc("dead", remaining=None, credit_exhausted=True),
+            mk_model_acc("other", remaining=2, credit_exhausted=False),
+        ]
+        credit_router.accounts = lambda: credit_acc_list  # type: ignore[assignment]
+        credit_router.state.history = []
+        credit_router.state.last_switch = {}
+        credit_router.state.using_credit = {}
+        credit_router.state.credit_exhausted = {}
+        decision = credit_router.evaluate()
+        check("credit mode stays while credits are not exhausted",
+              decision.get("action") == "stay"
+              and decision.get("mode") == "credit"
+              and "No credit exhaustion reported" in decision.get("reason", ""),
+              str(decision.get("reason")))
+        credit_acc_list[0] = mk_model_acc("cur", remaining=None, credit_exhausted=True)
+        decision = credit_router.evaluate()
+        check("credit mode rotates on credit exhaustion to a non-exhausted account",
+              decision.get("action") == "switch"
+              and decision.get("trigger") == "credit"
+              and decision.get("target_uid") == "other"
+              and decision.get("target_model") == "deepseek-v4.1-flash-sg"
+              and any("credits exhausted" in s for s in decision.get("skipped", [])),
+              str({k: decision.get(k) for k in
+                   ("action", "trigger", "target_uid", "target_model", "skipped")}))
+
+        # Runtime product config overrides the paid model mapping.
+        product_dir = credit_tmp / "storage/user-prod-1/scoped/default"
+        product_dir.mkdir(parents=True, exist_ok=True)
+        (product_dir / "wb-product-config.json").write_text(json.dumps({
+            "product-config-snapshot": {"data": {
+                "productFeaturesConfig": {"ModelRateLimitCap": {"lines": [
+                    {"allowPaidSwitch": True, "freeId": "glm-5.3-flash-free",
+                     "paidId": "glm-5.3-flash-paid"},
+                    {"allowPaidSwitch": False, "freeId": "gemini-3.5-flash",
+                     "paidId": "gemini-disabled"},
+                ]}}
+            }}
+        }), encoding="utf-8")
+        check("product config overrides paid model mapping",
+              Bridge.paid_model_id("glm-5.3-flash", "intl", credit_tmp_str)
+              == "glm-5.3-flash-paid"
+              and Bridge.paid_model_id("gemini-3.5-flash", "intl", credit_tmp_str) is None)
+
+        # Dynamic free-model discovery: WorkBuddy's product config supplies the
+        # free list and paid mappings (e.g. Kimi-K3.2-Flash) without code edits.
+        dyn_root = tmp2 / "dynamic_models"
+        dyn_dir = dyn_root / "storage/user-dyn/scoped/default"
+        dyn_dir.mkdir(parents=True, exist_ok=True)
+        (dyn_dir / "wb-product-config.json").write_text(json.dumps({
+            "product-config-snapshot": {
+                "savedAt": 1798047697858,
+                "data": {
+                    "models": [
+                        {"id": "kimi-k3.2-flash", "name": "Kimi-K3.2-Flash"},
+                        {"id": "kimi-k3.2-flash-paid", "name": "Kimi-K3.2-Flash"},
+                    ],
+                    "productFeaturesConfig": {"ModelRateLimitCap": {"lines": [
+                        {"allowPaidSwitch": True, "freeId": "hy4flash-free",
+                         "paidId": "hy4flash", "displayName": "Hy4 flash"},
+                        {"allowPaidSwitch": True, "freeId": "kimi-k3.2-flash",
+                         "paidId": "kimi-k3.2-flash-paid",
+                         "displayName": "Kimi-K3.2-Flash"},
+                    ]}},
+                },
+            }
+        }), encoding="utf-8")
+        stale_dir = dyn_root / "product-snapshots"
+        stale_dir.mkdir(parents=True, exist_ok=True)
+        (stale_dir / "acc-product-config-v3-old.json").write_text(json.dumps({
+            "date": "2026-12-20T00:00:00Z",
+            "models": [],
+            "productFeaturesConfig": {"ModelRateLimitCap": {"lines": [
+                {"allowPaidSwitch": True, "freeId": "hy4flash-free",
+                 "paidId": "hy4-stale", "displayName": "Stale HY4"},
+            ]}},
+        }), encoding="utf-8")
+        dyn_str = str(dyn_root)
+        choices = Bridge.free_model_choices("intl", dyn_str)
+        check("product config discovers Kimi-K3.2-Flash free model",
+              "kimi-k3.2-flash" in choices
+              and choices.get("kimi-k3.2-flash") == "Kimi-K3.2-Flash"
+              and Bridge.model_display_name("kimi-k3.2-flash-paid", "intl", dyn_str)
+              == "Kimi-K3.2-Flash (Credits)",
+              str(choices))
+        check("newest product config wins over stale snapshot",
+              Bridge.paid_model_id("hy4-flash-free", "intl", dyn_str) == "hy4flash"
+              and Bridge._free_model_key("kimi-k3.2-flash", "intl", dyn_str)
+              == "kimi-k3.2-flash"
+              and Bridge._free_model_key("kimi-k3.2-flash-paid", "intl", dyn_str) is None)
+        dyn_cfg = ar.RouterConfig.from_dict(
+            {"model": "kimi-k3.2-flash", "custom_dir": dyn_str, "edition": "intl"}
+        )
+        check("router config accepts dynamically discovered model",
+              dyn_cfg.model == "kimi-k3.2-flash", dyn_cfg.model)
+        dyn_log_dir = dyn_root / "logs/2026-12-22"
+        dyn_log_dir.mkdir(parents=True, exist_ok=True)
+        dyn_stamp = datetime.now().strftime("%m/%d/%Y, %I:%M:%S %p")
+        (dyn_log_dir / "kimi.log").write_text(
+            "[%s.100] [Error] [pid=1] HTTP 429 {\"error_category\":\"quota\","
+            "\"error_subcategory\":\"quota_token_limit\","
+            "\"model\":\"kimi-k3.2-flash\",\"http_status_code\":429,"
+            "\"conversation_id\":\"kimi-free-1\"}\n" % dyn_stamp
+            + "[%s.200] [Error] [pid=1] HTTP 429 {\"error_category\":\"quota\","
+            "\"error_subcategory\":\"quota_balance_exhausted\","
+            "\"model\":\"kimi-k3.2-flash-paid\",\"http_status_code\":429,"
+            "\"conversation_id\":\"kimi-credit-1\"}\n" % dyn_stamp,
+            encoding="utf-8",
+        )
+        kimi_free = Bridge.get_quota_events("kimi-k3.2-flash", "intl", dyn_str, days=7)
+        kimi_credit = Bridge.get_credit_events("kimi-k3.2-flash", "intl", dyn_str, days=7)
+        check("Kimi free quota and credit exhaustion events are separated",
+              len(kimi_free) == 1
+              and kimi_free[0].get("kind") == "free_quota"
+              and len(kimi_credit) == 1
+              and kimi_credit[0].get("kind") == "credit",
+              f"{len(kimi_free)} {len(kimi_credit)}")
+
+        # Session model switching for same-account credit continuation.
+        sconn = sqlite3.connect(str(model_db))
+        sconn.execute(
+            "INSERT OR REPLACE INTO sessions "
+            "(id, user_id, title, model, last_activity_at) "
+            "VALUES ('model-test', 'model-uid', 'Credit chat', "
+            "'deepseek-v4.1-flash', ?)",
+            (int(time.time() * 1000),),
+        )
+        sconn.commit()
+        sconn.close()
+        ok, msg = Bridge.set_session_model(
+            "model-test", "deepseek-v4.1-flash-sg", "", "intl", credit_tmp_str
+        )
+        sconn = sqlite3.connect(str(model_db))
+        model_now = sconn.execute(
+            "SELECT model FROM sessions WHERE id='model-test'"
+        ).fetchone()[0]
+        ev_count = sconn.execute(
+            "SELECT COUNT(*) FROM session_model_switch_events "
+            "WHERE session_id='model-test'"
+        ).fetchone()[0]
+        sconn.close()
+        ok2, msg2 = Bridge.set_session_model(
+            "model-test", "deepseek-v4.1-flash", "", "intl", credit_tmp_str
+        )
+        sconn = sqlite3.connect(str(model_db))
+        ev_count2 = sconn.execute(
+            "SELECT COUNT(*) FROM session_model_switch_events "
+            "WHERE session_id='model-test'"
+        ).fetchone()[0]
+        sconn.close()
+        ok_missing, _ = Bridge.set_session_model(
+            "missing-session", "deepseek-v4.1-flash-sg", "", "intl", credit_tmp_str
+        )
+        check("session model switch updates row and logs an event",
+              ok and model_now == "deepseek-v4.1-flash-sg" and ev_count == 1,
+              f"{ok} {model_now} {ev_count} {msg}")
+        check("session model switch back succeeds and logs a second event",
+              ok2 and ev_count2 == 2, f"{ok2} {ev_count2} {msg2}")
+        check("missing session model switch fails cleanly", not ok_missing)
+
         # --- 9) Win32 process termination (unit + isolated dummy PID) ---
         if __import__("platform").system() == "Windows":
             import subprocess as _subprocess
@@ -877,6 +1234,62 @@ def router_tests(check, root):
                   and calls2["sub"][0][:3] == ["taskkill", "/F", "/T"]
                   and "222" in calls2["sub"][0],
                   f"{killed_fb} {msg_fb} {calls2}")
+
+            # WorkBuddy Quest shares the "workbuddy" keyword with the real
+            # client, but must never be detected, killed, or launched as it.
+            check("client process matching ignores WorkBuddy Quest",
+                  ph.is_client_process_name("WorkBuddyAI-app.exe")
+                  and ph.is_client_process_name("CodeBuddy.exe")
+                  and not ph.is_client_process_name("workbuddy-quest.exe")
+                  and not ph.is_client_process_name("WorkBuddyQuest.exe")
+                  and not ph.is_client_process_name("workbuddy_quest.exe"),
+                  "process name predicate")
+            fake_snapshot = [
+                ("WorkBuddyAI-app.exe", 111),
+                ("workbuddy-quest.exe", 222),
+                ("python.exe", 333),
+            ]
+            with mock.patch.object(ph, "_win_process_snapshot",
+                                   return_value=fake_snapshot), \
+                    mock.patch.object(ph.platform, "system", return_value="Windows"):
+                listed, trustworthy = ph.find_running_workbuddy_processes()
+            check("Quest is excluded from running WorkBuddy processes",
+                  trustworthy
+                  and [p["name"] for p in listed] == ["WorkBuddyAI-app.exe"]
+                  and [p["pid"] for p in listed] == ["111"],
+                  str(listed))
+
+            fake_client = tmp2 / "WorkBuddyAI.exe"
+            fake_quest = tmp2 / "workbuddy-quest.exe"
+            fake_client.write_bytes(b"stub")
+            fake_quest.write_bytes(b"stub")
+            check("WorkBuddy executable validation rejects Quest",
+                  ph.is_client_executable_path(str(fake_client))
+                  and not ph.is_client_executable_path(str(fake_quest)),
+                  f"{fake_client} / {fake_quest}")
+            cache_file = tmp2 / "exe_cache"
+            cache_file.write_text(str(fake_quest), encoding="utf-8")
+            with mock.patch.object(ph, "CACHE_EXE_FILE", cache_file):
+                cached_quest = ph._get_cached_exe()
+            cache_file.write_text(str(fake_client), encoding="utf-8")
+            with mock.patch.object(ph, "CACHE_EXE_FILE", cache_file):
+                cached_client = ph._get_cached_exe()
+            check("cached executable path ignores a stale Quest path",
+                  cached_quest == "" and cached_client == str(fake_client),
+                  f"{cached_quest!r} / {cached_client!r}")
+            check("POSIX command matching uses the executable token",
+                  ph.is_client_command_line(
+                      "WorkBuddyAI",
+                      "/Applications/WorkBuddyAI.app/Contents/MacOS/WorkBuddyAI --type=renderer",
+                  )
+                  and not ph.is_client_command_line(
+                      "workbuddy-quest",
+                      "/opt/workbuddy-quest/workbuddy-quest --switch a@b",
+                  )
+                  and not ph.is_client_command_line(
+                      "python3",
+                      "python3 gui.py --project '/home/me/workbuddy account rotate'",
+                  ))
 
             ping = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "ping.exe"
             if ping.exists():

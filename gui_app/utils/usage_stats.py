@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import re
 import sys
 import threading
 from dataclasses import dataclass, field
@@ -36,7 +38,9 @@ RATE_INPUT_PER_MILLION = 17.6617
 RATE_CACHED_PER_MILLION = 0.3750
 RATE_OUTPUT_PER_MILLION = 69.8309
 CREDITS_PER_USD = 117.0
-CACHE_VERSION = 1
+CACHE_VERSION = 2
+LOG_SCAN_DAYS = 30
+LIVE_ACTIVE_SECS = 30
 
 _CACHE_LOCK = threading.Lock()
 
@@ -151,11 +155,93 @@ class UsageTotals:
 
 
 @dataclass
+class ModelSpeed:
+    """Average output speed for one model from client-log calls."""
+
+    calls: int = 0
+    output_tokens: int = 0
+    duration_ms: float = 0.0
+    ttft_ms: float = 0.0
+    generation_ms: float = 0.0
+
+    def add_sample(self, output_tokens: int, duration_ms: float, ttft_ms: float) -> None:
+        try:
+            output = int(output_tokens or 0)
+            duration = float(duration_ms or 0.0)
+            ttft = float(ttft_ms or 0.0)
+        except (TypeError, ValueError):
+            return
+        if output <= 0 or not math.isfinite(duration) or duration <= 0:
+            return
+        if not math.isfinite(ttft):
+            ttft = 0.0
+        ttft = max(0.0, min(ttft, duration))
+        self.calls += 1
+        self.output_tokens += output
+        self.duration_ms += duration
+        self.ttft_ms += ttft
+        self.generation_ms += max(0.0, duration - ttft)
+
+    @property
+    def tokens_per_sec(self) -> float:
+        if self.duration_ms > 0 and self.output_tokens > 0:
+            return self.output_tokens / (self.duration_ms / 1000.0)
+        return 0.0
+
+    @property
+    def generation_tokens_per_sec(self) -> float:
+        if self.generation_ms > 0 and self.output_tokens > 0:
+            return self.output_tokens / (self.generation_ms / 1000.0)
+        return self.tokens_per_sec
+
+    @property
+    def avg_ttft_ms(self) -> float:
+        return self.ttft_ms / self.calls if self.calls > 0 else 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "calls": self.calls,
+            "output_tokens": self.output_tokens,
+            "duration_ms": self.duration_ms,
+            "ttft_ms": self.ttft_ms,
+            "generation_ms": self.generation_ms,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "ModelSpeed":
+        if not isinstance(data, dict):
+            return cls()
+        return cls(
+            calls=_as_int(data.get("calls")),
+            output_tokens=_as_int(data.get("output_tokens")),
+            duration_ms=_as_float(data.get("duration_ms")),
+            ttft_ms=_as_float(data.get("ttft_ms")),
+            generation_ms=_as_float(data.get("generation_ms")),
+        )
+
+
+@dataclass
+class LiveSpeed:
+    """Latest local call speed sample for the live dashboard readout."""
+
+    model: str = ""
+    tokens_per_sec: float = 0.0
+    generation_tokens_per_sec: float = 0.0
+    ttft_ms: int = 0
+    output_tokens: int = 0
+    duration_ms: int = 0
+    age_secs: int = 0
+    active: bool = False
+
+
+@dataclass
 class UsageReport:
-    """Aggregated usage by ISO day and by model."""
+    """Aggregated usage by ISO day, model and project."""
 
     days: Dict[str, UsageTotals] = field(default_factory=dict)
     models: Dict[str, UsageTotals] = field(default_factory=dict)
+    projects: Dict[str, UsageTotals] = field(default_factory=dict)
+    speeds: Dict[str, ModelSpeed] = field(default_factory=dict)
     roots: List[str] = field(default_factory=list)
     files_scanned: int = 0
     generated_at: str = ""
@@ -210,6 +296,24 @@ class UsageReport:
                 row["totals"].total_tokens,
             ),
             reverse=True,
+        )
+        return rows
+
+    def project_rows(self) -> List[Dict[str, Any]]:
+        rows = [
+            {
+                "project": project,
+                "label": project_label(project),
+                "totals": totals,
+            }
+            for project, totals in self.projects.items()
+        ]
+        rows.sort(
+            key=lambda row: (
+                -row["totals"].total_credits,
+                -row["totals"].total_tokens,
+                row["label"].lower(),
+            )
         )
         return rows
 
@@ -318,10 +422,14 @@ def extract_usage_record(obj: Any) -> Optional[Dict[str, Any]]:
     if not message_id:
         message_id = f"{session_id}:{request_id}:{step}:{int(timestamp)}"
 
+    cwd = obj.get("cwd")
+    project = cwd.strip().rstrip("/\\") if isinstance(cwd, str) else ""
+
     return {
         "timestamp_ms": int(timestamp),
         "message_id": str(message_id),
         "model": model,
+        "project": project,
         "credit": credit,
         "uncached_tokens": uncached_tokens,
         "cached_tokens": cached_tokens,
@@ -351,6 +459,28 @@ def _timestamp_to_date(timestamp_ms: int, tz=None) -> date:
     if tz is not None:
         return datetime.fromtimestamp(timestamp_ms / 1000.0, tz=tz).date()
     return datetime.fromtimestamp(timestamp_ms / 1000.0).date()
+
+
+def project_label(project: Any) -> str:
+    """Short display name for a project path (``C:\\work\\demo`` -> ``demo``)."""
+    text = str(project or "").strip().rstrip("/\\")
+    name = text.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    return name or "Unknown project"
+
+
+def find_log_roots(home: Optional[Union[str, Path]] = None) -> List[Path]:
+    """Locate the intl and domestic WorkBuddy client log folders."""
+    if home is None:
+        env_home = os.environ.get("WORKBUDDY_MIGRATE_HOME")
+        base = Path(env_home) if env_home else Path.home()
+    else:
+        base = Path(home)
+    roots: List[Path] = []
+    for dirname in (".workbuddy-ai", ".workbuddy"):
+        candidate = base / dirname / "logs"
+        if candidate.is_dir():
+            roots.append(candidate)
+    return roots
 
 
 # ---------------------------------------------------------------------------
@@ -413,7 +543,12 @@ def _transcript_files(roots: Iterable[Path]) -> List[Path]:
     return files
 
 
-def _fingerprint(roots: List[Path], files: List[Path], tz_key: str = "") -> str:
+def _fingerprint(
+    roots: List[Path],
+    files: List[Path],
+    tz_key: str = "",
+    log_files: Optional[Sequence[Path]] = None,
+) -> str:
     digest = hashlib.sha256()
     digest.update(f"usage-cache-v{CACHE_VERSION}\n".encode("utf-8"))
     digest.update(
@@ -423,7 +558,7 @@ def _fingerprint(roots: List[Path], files: List[Path], tz_key: str = "") -> str:
     for root in sorted(str(root.resolve()) for root in roots):
         digest.update(root.encode("utf-8"))
         digest.update(b"\n")
-    for path in files:
+    for path in list(files) + list(log_files or []):
         try:
             stat = path.stat()
         except OSError:
@@ -461,11 +596,23 @@ def _load_cache(cache_path: Path, fingerprint: str) -> Optional[UsageReport]:
             str(key): UsageTotals.from_dict(value)
             for key, value in models_raw.items()
         }
+        projects_raw = data.get("projects")
+        projects = {
+            str(key): UsageTotals.from_dict(value)
+            for key, value in (projects_raw.items() if isinstance(projects_raw, dict) else [])
+        }
+        speeds_raw = data.get("speeds")
+        speeds = {
+            str(key): ModelSpeed.from_dict(value)
+            for key, value in (speeds_raw.items() if isinstance(speeds_raw, dict) else [])
+        }
     except Exception:
         return None
     return UsageReport(
         days=days,
         models=models,
+        projects=projects,
+        speeds=speeds,
         roots=[str(item) for item in (data.get("roots") or [])],
         files_scanned=_as_int(data.get("files_scanned")),
         generated_at=str(data.get("generated_at") or ""),
@@ -482,6 +629,8 @@ def _save_cache(cache_path: Path, fingerprint: str, report: UsageReport) -> None
         "files_scanned": report.files_scanned,
         "days": {key: value.to_dict() for key, value in report.days.items()},
         "models": {key: value.to_dict() for key, value in report.models.items()},
+        "projects": {key: value.to_dict() for key, value in report.projects.items()},
+        "speeds": {key: value.to_dict() for key, value in report.speeds.items()},
     }
     tmp: Optional[Path] = None
     with _CACHE_LOCK:
@@ -502,8 +651,233 @@ def _save_cache(cache_path: Path, fingerprint: str, report: UsageReport) -> None
 
 
 # ---------------------------------------------------------------------------
-# Public scan entry point
+# Client log speed samples
 # ---------------------------------------------------------------------------
+_LOG_LINE_TS = re.compile(
+    r"^(\d{1,2}):(\d{2}):(\d{2})\s*([AaPp][Mm])?(?:\.(\d+))?"
+)
+
+
+def parse_log_line_timestamp(line: str) -> Optional[int]:
+    """Parse the ``[MM/DD/YYYY, H:MM:SS AM.mmm]`` prefix of a client log line."""
+    try:
+        end = line.index("]")
+        inside = line[1:end]
+        date_part, time_part = inside.split(", ", 1)
+        month, day, year = (int(part.strip()) for part in date_part.split("/"))
+        match = _LOG_LINE_TS.match(time_part.strip())
+        if not match:
+            return None
+        hour = int(match.group(1))
+        minute = int(match.group(2))
+        second = int(match.group(3))
+        ampm = (match.group(4) or "").upper()
+        millis_raw = match.group(5) or ""
+        millis = int((millis_raw + "000")[:3]) if millis_raw else 0
+        if ampm == "PM" and hour < 12:
+            hour += 12
+        elif ampm == "AM" and hour == 12:
+            hour = 0
+        dt = datetime(year, month, day, hour, minute, second, millis * 1000)
+        return int(round(dt.timestamp() * 1000))
+    except Exception:
+        return None
+
+
+def parse_speed_log_line(line: str) -> Optional[Dict[str, Any]]:
+    """Parse one ``agent.model_call.completed`` client log line."""
+    if "agent.model_call.completed" not in line:
+        return None
+    index = line.find('{"model"')
+    if index < 0:
+        index = line.find("{", line.find("agent.model_call.completed"))
+    if index < 0:
+        index = line.find("{")
+    if index < 0:
+        return None
+    try:
+        value = json.loads(line[index:].strip())
+    except Exception:
+        return None
+    if not isinstance(value, dict):
+        return None
+    if value.get("event_name") != "agent.model_call.completed":
+        return None
+    result = value.get("result")
+    if isinstance(result, str) and result.lower() != "success":
+        return None
+    model = value.get("model")
+    if not isinstance(model, str) or not model.strip():
+        return None
+    output_tokens = _as_int(value.get("output_tokens", value.get("completion_tokens")))
+    try:
+        duration_ms = float(value.get("duration_ms") or 0.0)
+        ttft_ms = float(
+            value.get("time_to_first_token_ms", value.get("ttft_ms")) or 0.0
+        )
+    except (TypeError, ValueError):
+        return None
+    if output_tokens <= 0 or not math.isfinite(duration_ms) or duration_ms <= 0:
+        return None
+    if not math.isfinite(ttft_ms):
+        ttft_ms = 0.0
+    return {
+        "model": model.strip(),
+        "output_tokens": output_tokens,
+        "duration_ms": duration_ms,
+        "ttft_ms": max(0.0, ttft_ms),
+        "timestamp_ms": parse_log_line_timestamp(line),
+    }
+
+
+def _collect_log_files(
+    roots: Sequence[Path], today: date, max_days: int
+) -> List[Path]:
+    cutoff = today - timedelta(days=max_days)
+    files: List[Path] = []
+    date_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+    for root in roots:
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if not entry.is_dir() or not date_re.match(entry.name):
+                    continue
+                folder_date = date.fromisoformat(entry.name)
+            except (OSError, ValueError):
+                continue
+            if folder_date < cutoff or folder_date > today:
+                continue
+            try:
+                for item in entry.iterdir():
+                    if item.is_file() and item.suffix.lower() == ".log":
+                        files.append(item)
+            except OSError:
+                continue
+    files.sort(key=lambda path: str(path).lower())
+    return files
+
+
+def _scan_log_file(path: Path, speeds: Dict[str, ModelSpeed]) -> None:
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as handle:
+            for line in handle:
+                if "agent.model_call.completed" not in line:
+                    continue
+                sample = parse_speed_log_line(line)
+                if sample is None:
+                    continue
+                model = sample["model"]
+                speed = speeds.get(model)
+                if speed is None:
+                    speed = ModelSpeed()
+                    speeds[model] = speed
+                speed.add_sample(
+                    sample["output_tokens"],
+                    sample["duration_ms"],
+                    sample["ttft_ms"],
+                )
+    except OSError:
+        return
+
+
+def _tail_last_speed_sample(path: Path) -> Optional[Dict[str, Any]]:
+    tail_bytes = 512 * 1024
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - tail_bytes))
+            data = handle.read()
+    except OSError:
+        return None
+    text = data.decode("utf-8", errors="ignore")
+    for line in reversed(text.splitlines()):
+        if "agent.model_call.completed" not in line:
+            continue
+        sample = parse_speed_log_line(line)
+        if sample is not None:
+            return sample
+    return None
+
+
+def live_speed(
+    log_roots: Optional[Union[str, Path, Sequence[Union[str, Path]]]] = None,
+    now: Optional[datetime] = None,
+) -> Optional[LiveSpeed]:
+    """Read the tail of the newest client logs for a live speed sample."""
+    if log_roots is None:
+        roots = find_log_roots()
+    elif isinstance(log_roots, (str, Path)):
+        roots = [Path(log_roots)]
+    else:
+        roots = [Path(item) for item in log_roots]
+    roots = [root for root in roots if root.is_dir()]
+    if not roots:
+        return None
+    current = _local_now(now)
+    today = current.date()
+    now_ms = int(round(current.timestamp() * 1000))
+    files = _collect_log_files(roots, today, 3)
+    if not files:
+        return None
+
+    def mtime_ms(path: Path) -> int:
+        try:
+            return int(path.stat().st_mtime * 1000)
+        except OSError:
+            return 0
+
+    files.sort(key=mtime_ms, reverse=True)
+    best: Optional[tuple] = None
+    for path in files[:8]:
+        fallback = mtime_ms(path)
+        sample = _tail_last_speed_sample(path)
+        if sample is None:
+            continue
+        at_ms = sample.get("timestamp_ms") or fallback
+        if best is None or at_ms > best[0]:
+            best = (at_ms, sample)
+    if best is None:
+        return None
+    at_ms, sample = best
+    age_secs = max(0, now_ms - int(at_ms)) // 1000
+    duration_ms = float(sample["duration_ms"])
+    output_tokens = int(sample["output_tokens"])
+    ttft = max(0.0, min(float(sample["ttft_ms"]), duration_ms))
+    duration_s = duration_ms / 1000.0
+    tokens_per_sec = output_tokens / duration_s if duration_s > 0 else 0.0
+    generation_s = (duration_ms - ttft) / 1000.0
+    generation_tps = (
+        output_tokens / generation_s if generation_s > 0 else tokens_per_sec
+    )
+    return LiveSpeed(
+        model=sample["model"],
+        tokens_per_sec=tokens_per_sec,
+        generation_tokens_per_sec=generation_tps,
+        ttft_ms=int(round(ttft)),
+        output_tokens=output_tokens,
+        duration_ms=int(round(duration_ms)),
+        age_secs=int(age_secs),
+        active=age_secs <= LIVE_ACTIVE_SECS,
+    )
+
+
+def format_tps(value: Any) -> str:
+    try:
+        number = float(value or 0.0)
+    except (TypeError, ValueError):
+        return "0.0"
+    if not math.isfinite(number) or number <= 0:
+        return "0.0"
+    if number >= 100:
+        return f"{number:.0f}"
+    return f"{number:.1f}"
+
+
+
 def scan_usage(
     projects_roots: Optional[Union[str, Path, Sequence[Union[str, Path]]]] = None,
     *,
@@ -511,6 +885,7 @@ def scan_usage(
     tz=None,
     use_cache: bool = True,
     cache_path: Optional[Union[str, Path]] = None,
+    log_roots: Optional[Union[str, Path, Sequence[Union[str, Path]]]] = None,
 ) -> UsageReport:
     """Scan local transcripts and return daily/model usage totals.
 
@@ -522,9 +897,19 @@ def scan_usage(
     existing = [root for root in roots if root.is_dir()]
     missing = [str(root) for root in roots if not root.is_dir()]
 
+    if log_roots is None:
+        effective_log_roots = find_log_roots() if projects_roots is None else []
+    elif isinstance(log_roots, (str, Path)):
+        effective_log_roots = [Path(log_roots)]
+    else:
+        effective_log_roots = [Path(item) for item in log_roots]
+    effective_log_roots = [root for root in effective_log_roots if root.is_dir()]
+    today = _local_now(now).date()
+    log_files = _collect_log_files(effective_log_roots, today, LOG_SCAN_DAYS)
+
     files = _transcript_files(existing)
     tz_key = _tz_cache_key(tz, now)
-    fingerprint = _fingerprint(existing, files, tz_key)
+    fingerprint = _fingerprint(existing, files, tz_key, log_files)
     cache_file = Path(cache_path) if cache_path is not None else default_cache_path()
 
     if use_cache and existing:
@@ -535,6 +920,8 @@ def scan_usage(
 
     days: Dict[str, UsageTotals] = {}
     models: Dict[str, UsageTotals] = {}
+    projects: Dict[str, UsageTotals] = {}
+    speeds: Dict[str, ModelSpeed] = {}
     seen_message_ids = set()
     files_scanned = 0
 
@@ -567,12 +954,25 @@ def scan_usage(
                         model_totals = UsageTotals()
                         models[record["model"]] = model_totals
                     _add_record(model_totals, record)
+                    project_key = str(record.get("project") or "").strip()
+                    if not project_key:
+                        project_key = path.parent.name or "Unknown project"
+                    project_totals = projects.get(project_key)
+                    if project_totals is None:
+                        project_totals = UsageTotals()
+                        projects[project_key] = project_totals
+                    _add_record(project_totals, record)
         except OSError:
             continue
+
+    for log_path in log_files:
+        _scan_log_file(log_path, speeds)
 
     report = UsageReport(
         days=days,
         models=models,
+        projects=projects,
+        speeds=speeds,
         roots=[str(root) for root in existing],
         files_scanned=files_scanned,
         generated_at=_local_now(now).isoformat(timespec="seconds"),

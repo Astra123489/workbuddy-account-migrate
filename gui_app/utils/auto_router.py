@@ -85,6 +85,9 @@ CONFIG_FILE = PROJECT_ROOT / "auto_router_config.json"
 STATE_FILE = PROJECT_ROOT / "auto_router_state.json"
 LOG_DIR = PROJECT_ROOT / "auto_router_logs"
 
+# Backward-compatible snapshot of the built-in fallback list.  Runtime code
+# resolves the live choices from WorkBuddy's product config via
+# ``Bridge.free_model_choices(edition, custom_dir)``.
 FREE_MODEL_CHOICES: Dict[str, str] = dict(Bridge.TRACKED_FREE_MODELS)
 
 # A switch is useful, not free: it restarts the client and interrupts the
@@ -102,6 +105,10 @@ DEFAULT_MAX_SWITCHES_PER_DAY = 0
 # only a few hundred milliseconds to notice the 429 and close the client.
 WATCH_TICK_SEC = 0.1
 CONTINUE_WINDOW_MIN = 20
+
+MODE_FREE_QUOTA = "free_quota"
+MODE_CREDIT = "credit"
+ROUTER_MODES = (MODE_FREE_QUOTA, MODE_CREDIT)
 
 
 def _now_ms() -> float:
@@ -145,6 +152,12 @@ class RouterConfig:
     max_switches_per_day: int = DEFAULT_MAX_SWITCHES_PER_DAY
     # Remember whether the monitor was running so a GUI restart resumes it.
     resume_monitor: bool = False
+    # Routing trigger: ``free_quota`` (rotate on free quota exhaustion) or
+    # ``credit`` (rotate on paid-credit exhaustion).
+    mode: str = MODE_FREE_QUOTA
+    # Account UIDs allowed to fall back to paid credits after their free quota
+    # is exhausted (free_quota mode).
+    credit_uids: List[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "RouterConfig":
@@ -162,11 +175,34 @@ class RouterConfig:
         cfg.debug_port = min(65535, max(1024, int(cfg.debug_port or 9333)))
         if not isinstance(cfg.continue_prompt, str):
             cfg.continue_prompt = ""
-        if cfg.model not in FREE_MODEL_CHOICES:
-            cfg.model = "deepseek-v4.1-flash"
         if cfg.edition not in ("intl", "domestic"):
             cfg.edition = "intl"
+        choices = Bridge.free_model_choices(cfg.edition, cfg.custom_dir or None)
+        if cfg.model not in choices:
+            cfg.model = (
+                "deepseek-v4.1-flash"
+                if "deepseek-v4.1-flash" in choices
+                else (next(iter(choices), "deepseek-v4.1-flash"))
+            )
+        if cfg.mode not in ROUTER_MODES:
+            cfg.mode = MODE_FREE_QUOTA
+        cleaned_uids: List[str] = []
+        raw_uids = cfg.credit_uids if isinstance(cfg.credit_uids, list) else []
+        for uid in raw_uids:
+            text = str(uid or "").strip()
+            if text and text not in cleaned_uids:
+                cleaned_uids.append(text)
+        cfg.credit_uids = cleaned_uids
         return cfg
+
+    def mode_is_credit(self) -> bool:
+        return self.mode == MODE_CREDIT
+
+    def uses_credits_for(self, uid: str) -> bool:
+        return bool(uid) and uid in self.credit_uids
+
+    def mode_label(self) -> str:
+        return "Auto router on credit" if self.mode_is_credit() else "Auto router on free quota"
 
     @classmethod
     def load(cls, path: Path = CONFIG_FILE) -> "RouterConfig":
@@ -438,15 +474,37 @@ class RouterState:
 
     last_switch: Dict[str, float] = field(default_factory=dict)
     history: List[Dict[str, Any]] = field(default_factory=list)
+    # UID -> epoch seconds when its conversation was moved to paid credits.
+    using_credit: Dict[str, float] = field(default_factory=dict)
+    # UID -> epoch seconds when its paid credits were reported exhausted.
+    credit_exhausted: Dict[str, float] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path = STATE_FILE) -> "RouterState":
         try:
             if path.exists():
                 data = json.loads(path.read_text(encoding="utf-8"))
+                using_credit: Dict[str, float] = {}
+                for k, v in (data.get("using_credit") or {}).items():
+                    try:
+                        ts = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if ts > 0:
+                        using_credit[str(k)] = ts
+                credit_exhausted: Dict[str, float] = {}
+                for k, v in (data.get("credit_exhausted") or {}).items():
+                    try:
+                        ts = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if ts > 0:
+                        credit_exhausted[str(k)] = ts
                 return cls(
                     last_switch={str(k): float(v) for k, v in (data.get("last_switch") or {}).items()},
                     history=list(data.get("history") or []),
+                    using_credit=using_credit,
+                    credit_exhausted=credit_exhausted,
                 )
         except Exception:
             pass
@@ -455,8 +513,12 @@ class RouterState:
     def save(self, path: Path = STATE_FILE) -> None:
         try:
             path.write_text(
-                json.dumps({"last_switch": self.last_switch, "history": self.history[-200:]},
-                           indent=2, ensure_ascii=False),
+                json.dumps({
+                    "last_switch": self.last_switch,
+                    "history": self.history[-200:],
+                    "using_credit": self.using_credit,
+                    "credit_exhausted": self.credit_exhausted,
+                }, indent=2, ensure_ascii=False),
                 encoding="utf-8",
             )
         except Exception:
@@ -495,6 +557,7 @@ class AccountRouter:
         self._run_lock = threading.Lock()
         self._continue_thread: Optional[threading.Thread] = None
         self._last_events: List[Dict[str, Any]] = []
+        self._last_credit_events: List[Dict[str, Any]] = []
         self._last_activation_ms: float = 0.0
 
     # ------------------------------------------------------------------ logging
@@ -593,6 +656,31 @@ class AccountRouter:
         live = [event for event in events if (event.get("ts_ms") or 0) >= floor]
         return live[-1] if live else None
 
+    def _apply_live_credit_error(
+        self,
+        quota: Dict[str, Any],
+        credit_events: List[Dict[str, Any]],
+        now_ms: float,
+        activation_ms: float,
+    ) -> None:
+        """Mark the active account credit-exhausted after a paid-model 429."""
+        uid = quota.get("uid", "")
+        using_ms = float(self.state.using_credit.get(uid, 0) or 0) * 1000
+        floor = max(activation_ms, using_ms)
+        event = self._latest_live_event(credit_events, now_ms, floor)
+        if event and event.get("kind") == Bridge.QUOTA_KIND_CREDIT:
+            quota["credit_exhausted"] = True
+            quota["credit_evidence_ts_ms"] = event.get("ts_ms")
+
+    def _latest_live_credit_event(self, now_ms: float) -> Optional[Dict[str, Any]]:
+        uid, _ = self.current_account()
+        using_ms = float(self.state.using_credit.get(uid, 0) or 0) * 1000
+        floor = max(self._last_activation_ms, using_ms)
+        event = self._latest_live_event(self._last_credit_events, now_ms, floor)
+        if event and event.get("kind") == Bridge.QUOTA_KIND_CREDIT:
+            return event
+        return None
+
     def _drop_inherited_caps(self, accounts: List[Dict[str, Any]], model: str) -> None:
         """Ignore caps that were copied in by a handed-off conversation.
 
@@ -634,9 +722,13 @@ class AccountRouter:
         events = Bridge.get_quota_events(
             self.config.model, self.config.edition, self.config.custom_dir or None
         )
+        credit_events = Bridge.get_credit_events(
+            self.config.model, self.config.edition, self.config.custom_dir or None
+        )
         now_ms = time.time() * 1000
         activation_ms = self._account_activation_ms()
         self._last_events = events
+        self._last_credit_events = credit_events
         self._last_activation_ms = activation_ms
 
         result: List[Dict[str, Any]] = []
@@ -650,6 +742,9 @@ class AccountRouter:
             )
             if uid == current_uid:
                 self._apply_live_quota_error(quota, events, now_ms, activation_ms)
+                self._apply_live_credit_error(
+                    quota, credit_events, now_ms, activation_ms
+                )
             result.append({
                 "uid": uid,
                 "email": info.get("email") or labels.get(uid, uid),
@@ -670,25 +765,68 @@ class AccountRouter:
 
     # ---------------------------------------------------------------- decisions
     def evaluate(self) -> Dict[str, Any]:
-        """Decide whether a switch is needed, without changing anything."""
+        """Decide what to do next without changing accounts or conversations."""
         model = self.config.model
-        model_name = FREE_MODEL_CHOICES.get(model, model)
+        edition = self.config.edition
+        custom = self.config.custom_dir or None
+        model_name = Bridge.model_display_name(model, edition, custom)
+        paid_id = Bridge.paid_model_id(model, edition, custom)
+        paid_name = (
+            Bridge.model_display_name(paid_id, edition, custom) if paid_id else None
+        )
+        credit_mode = self.config.mode_is_credit()
         current_uid, current_nick = self.current_account()
         accounts = self.accounts()
+        now_ms = time.time() * 1000
         current = next((a for a in accounts if a["uid"] == current_uid), None)
         current_state = self._model_state(current, model) if current else {}
 
         capped = bool(current_state.get("is_capped"))
         remaining = current_state.get("remaining")
         safety = max(0, self.config.safety_margin)
-        needs_switch = capped or (remaining is not None and remaining <= safety)
+        free_needs_switch = capped or (
+            remaining is not None and remaining <= safety
+        )
+        current_credit_exhausted = bool(
+            (current or {}).get("quota", {}).get("credit_exhausted")
+        )
+        credit_marked = current_uid in self.state.credit_exhausted
+
+        # A credit fallback is only meaningful while the free quota is still
+        # exhausted.  Once the free quota resets, allow a future fallback.
+        if current_uid in self.state.using_credit and not free_needs_switch:
+            self.state.using_credit.pop(current_uid, None)
+            self.state.save()
+        using_credit = current_uid in self.state.using_credit
+        credit_exhausted = bool(
+            current_credit_exhausted
+            or (credit_mode and credit_marked)
+            or (using_credit and credit_marked and free_needs_switch)
+        )
+        if (
+            credit_exhausted
+            and current_uid
+            and current_uid not in self.state.credit_exhausted
+        ):
+            self.state.credit_exhausted[current_uid] = time.time()
+            self.state.save()
+
+        current_email = (
+            ((current or {}).get("email") or "") or current_nick
+        )
 
         base: Dict[str, Any] = {
             "model": model,
             "model_name": model_name,
+            "mode": self.config.mode,
+            "mode_label": self.config.mode_label(),
+            "paid_model": paid_id,
+            "paid_model_name": paid_name,
             "current_uid": current_uid,
-            "current_email": (current.get("email") if current else "") or current_nick,
+            "current_email": current_email,
             "current_quota": current_state,
+            "credit_exhausted": credit_exhausted,
+            "using_credit": using_credit,
             "candidates": [],
         }
 
@@ -696,15 +834,128 @@ class AccountRouter:
             return {**base, "action": "stay", "reason": "No signed-in account detected."}
         if not current:
             return {**base, "action": "stay", "reason": "Current account is not in saved_accounts."}
-        if not needs_switch:
-            if remaining is not None:
-                reason = f"{model_name} still has {remaining} request(s) left."
-            else:
-                reason = (
-                    f"No quota error reported for {model_name} on "
-                    f"{base['current_email'] or 'the current account'}."
+
+        credit_trigger_event: Optional[Dict[str, Any]] = None
+        trigger = "free_quota"
+        target_model_id = model
+        target_model_name = model_name
+        filter_credit = False
+
+        if credit_mode:
+            if not paid_id:
+                return {
+                    **base,
+                    "action": "stay",
+                    "reason": (
+                        f"No paid credit model is mapped for {model_name}; "
+                        "credit routing is unavailable."
+                    ),
+                }
+            pname = paid_name or Bridge.model_display_name(paid_id, edition, custom)
+            if not credit_exhausted:
+                who = current_email or "the current account"
+                return {
+                    **base,
+                    "action": "stay",
+                    "reason": f"No credit exhaustion reported for {pname} on {who}.",
+                }
+            trigger = "credit"
+            reason = f"Credits exhausted for {pname} on {current_email}."
+            target_model_id = paid_id
+            target_model_name = pname
+            filter_credit = True
+            credit_trigger_event = self._latest_live_credit_event(now_ms)
+        else:
+            if not free_needs_switch:
+                if remaining is not None:
+                    reason = f"{model_name} still has {remaining} request(s) left."
+                else:
+                    who = current_email or "the current account"
+                    reason = f"No quota error reported for {model_name} on {who}."
+                return {**base, "action": "stay", "reason": reason}
+
+            if using_credit:
+                if credit_exhausted:
+                    trigger = "credit"
+                    pname = paid_name or "the paid model"
+                    reason = f"Credits exhausted for {pname} on {current_email}."
+                    target_model_id = model
+                    target_model_name = model_name
+                    filter_credit = False
+                    credit_trigger_event = self._latest_live_credit_event(now_ms)
+                else:
+                    pname = paid_name or "paid credits"
+                    return {
+                        **base,
+                        "action": "stay",
+                        "reason": (
+                            f"Free quota is exhausted, but {current_email} is already "
+                            f"using {pname}."
+                        ),
+                    }
+            elif (
+                self.config.uses_credits_for(current_uid)
+                and paid_id
+                and not credit_marked
+                and not current_credit_exhausted
+            ):
+                pname = paid_name or Bridge.model_display_name(paid_id, edition, custom)
+                live_event = self._latest_live_event(
+                    self._last_events, now_ms, self._last_activation_ms
                 )
-            return {**base, "action": "stay", "reason": reason}
+                interrupted_id = (live_event or {}).get("conversation_id") or ""
+                session = None
+                if interrupted_id:
+                    session = fetch_session(
+                        interrupted_id,
+                        current_uid,
+                        self.config.edition,
+                        self.config.custom_dir,
+                    )
+                if session is None and self.config.resume_session:
+                    session = select_session_for_handoff(
+                        current_uid,
+                        self.config.edition,
+                        self.config.custom_dir,
+                    )
+                if session is not None:
+                    base.update({
+                        "action": "use_credit",
+                        "trigger": "free_quota",
+                        "reason": (
+                            f"{model_name} free quota is exhausted on {current_email}; "
+                            f"switching this conversation to {pname} using credits."
+                        ),
+                        "target_uid": current_uid,
+                        "target_email": current_email,
+                        "target_model": paid_id,
+                        "target_model_name": pname,
+                        "session": session,
+                        "interrupted_session_id": interrupted_id,
+                        "skipped": [],
+                    })
+                    return base
+                # No conversation is available to switch to the paid model
+                # (for example resume_session is off and the 429 was not tied
+                # to a live chat): fall back to rotating to another account.
+                trigger = "free_quota"
+                reason = f"{model_name} free quota is exhausted on {current_email}; no conversation was found to switch to {pname}, rotating accounts."
+                target_model_id = model
+                target_model_name = model_name
+                filter_credit = False
+                credit_trigger_event = None
+            else:
+                trigger = "free_quota"
+                if capped:
+                    reason = f"{model_name} reported a quota error on {current_email}"
+                    reset = current_state.get("reset_friendly")
+                    reason += f" (resets {reset})." if reset else "."
+                else:
+                    reason = f"{model_name} has only {remaining} request(s) left."
+                target_model_id = model
+                target_model_name = model_name
+                filter_credit = False
+                credit_trigger_event = None
 
         limit = self.config.max_switches_per_day
         if limit > 0 and self.state.switch_count_today() >= limit:
@@ -720,49 +971,66 @@ class AccountRouter:
             if acc["uid"] == current_uid:
                 continue
             state = self._model_state(acc, model)
-            rem = state.get("remaining")
-            if state.get("is_capped"):
-                skipped.append(f"{acc['email']} (used up)")
+            if filter_credit and (
+                acc["uid"] in self.state.credit_exhausted
+                or acc.get("quota", {}).get("credit_exhausted")
+            ):
+                skipped.append(f"{acc['email']} (credits exhausted)")
                 continue
-            if rem is not None and rem <= safety:
-                skipped.append(f"{acc['email']} (only {rem} left)")
-                continue
+            if not filter_credit:
+                rem = state.get("remaining")
+                if state.get("is_capped"):
+                    skipped.append(f"{acc['email']} (used up)")
+                    continue
+                if rem is not None and rem <= safety:
+                    skipped.append(f"{acc['email']} (only {rem} left)")
+                    continue
             if not self._cooldown_ok(acc["uid"]):
                 skipped.append(f"{acc['email']} (cooldown)")
                 continue
             candidates.append(acc)
 
         if not candidates:
+            reason_text = (
+                "No other saved account has usable credits"
+                if filter_credit
+                else "No other saved account has quota left"
+            )
+            reason_text += (
+                f"; skipped: {', '.join(skipped)}" if skipped else "."
+            )
             return {
                 **base,
                 "action": "none",
-                "reason": "No other saved account has quota left"
-                          + (f"; skipped: {', '.join(skipped)}" if skipped else "."),
+                "trigger": trigger,
+                "reason": reason_text,
                 "skipped": skipped,
             }
 
-        # Most remaining first; unknown counts are still usable, then rotate
-        # towards the least recently used account.
-        def _rank(acc: Dict[str, Any]):
-            state = self._model_state(acc, model)
-            rem = state.get("remaining")
-            return (0 if rem is not None else 1, -(rem or 0), acc.get("mtime", 0))
+        # Free-quota mode prefers the most remaining quota, then unknown
+        # counts, then the least recently used account.  Credit mode rotates
+        # towards the least recently used account whose credits are not known
+        # to be exhausted.
+        if filter_credit:
+            candidates.sort(key=lambda acc: acc.get("mtime", 0))
+        else:
+            def _rank(acc: Dict[str, Any]):
+                state = self._model_state(acc, model)
+                rem = state.get("remaining")
+                return (0 if rem is not None else 1, -(rem or 0), acc.get("mtime", 0))
 
-        candidates.sort(key=_rank)
+            candidates.sort(key=_rank)
         chosen = candidates[0]
         chosen_state = self._model_state(chosen, model)
-        if capped:
-            reason = f"{model_name} reported a quota error on {base['current_email']}"
-            reset = current_state.get("reset_friendly")
-            reason += f" (resets {reset})." if reset else "."
-        else:
-            reason = f"{model_name} has only {remaining} request(s) left."
 
         session = None
-        live_event = self._latest_live_event(
-            self._last_events, time.time() * 1000, self._last_activation_ms
-        )
-        interrupted_id = (live_event or {}).get("conversation_id") or ""
+        if credit_trigger_event is not None:
+            interrupted_id = credit_trigger_event.get("conversation_id") or ""
+        else:
+            live_event = self._latest_live_event(
+                self._last_events, now_ms, self._last_activation_ms
+            )
+            interrupted_id = (live_event or {}).get("conversation_id") or ""
         if self.config.resume_session:
             # The conversation that actually hit the 429 is the one to move;
             # fall back to the newest titled conversation if the log record
@@ -779,10 +1047,13 @@ class AccountRouter:
 
         base.update({
             "action": "switch",
+            "trigger": trigger,
             "reason": reason,
             "target_uid": chosen["uid"],
             "target_email": chosen.get("email", chosen["uid"]),
             "target_quota": chosen_state,
+            "target_model": target_model_id,
+            "target_model_name": target_model_name,
             "session": session,
             "interrupted_session_id": interrupted_id,
             "skipped": skipped,
@@ -792,6 +1063,10 @@ class AccountRouter:
                     "email": a.get("email", a["uid"]),
                     "remaining": self._model_state(a, model).get("remaining"),
                     "capped": self._model_state(a, model).get("is_capped"),
+                    "credit_exhausted": (
+                        a["uid"] in self.state.credit_exhausted
+                        or a.get("quota", {}).get("credit_exhausted", False)
+                    ),
                 }
                 for a in candidates[:8]
             ],
@@ -853,6 +1128,101 @@ class AccountRouter:
         self.state.save()
 
     # ------------------------------------------------------------------ actions
+    def use_credit_for_session(
+        self,
+        target_model: str,
+        target_model_name: str,
+        session_id: Optional[str],
+        interrupted_session_id: str = "",
+    ) -> Tuple[bool, str]:
+        """Keep the current account and move one conversation to paid credits.
+
+        The conversation's stored model is switched to the mapped paid model
+        and the client is restarted on the same conversation.
+        """
+        from gui_app.utils.process_helper import (
+            kill_workbuddy_processes,
+            launch_workbuddy,
+        )
+
+        if self.config.dry_run:
+            return False, "Dry run: credit fallback was not performed."
+        if not session_id:
+            return False, "No conversation was found to switch to paid credits."
+        if not (target_model or "").strip():
+            return False, "No paid credit model is mapped for the selected free model."
+        display = (target_model_name or "").strip() or Bridge.model_display_name(
+            target_model, self.config.edition, self.config.custom_dir or None
+        )
+        current_uid, _ = self.current_account()
+        self.log(
+            f"Switching conversation {session_id[:8]}… to {display} using paid credits."
+        )
+
+        # 1. Close the client so the DB is not locked while the model changes.
+        _killed, kill_msg = kill_workbuddy_processes()
+        self.log(kill_msg)
+        time.sleep(1.2)
+
+        # 2. Persist the per-conversation model switch.
+        ok, model_msg = Bridge.set_session_model(
+            session_id,
+            target_model,
+            display,
+            self.config.edition,
+            self.config.custom_dir or None,
+        )
+        self.log(model_msg)
+        if not ok:
+            if self.config.restart_app:
+                launch_workbuddy()
+            return False, f"Could not switch the conversation model: {model_msg}"
+
+        # 3. Restart the client and reopen the same conversation on credits.
+        recently_active = bool(interrupted_session_id) or self._session_recently_active(
+            session_id
+        )
+        launch_args, launch_env, can_continue = build_launch_plan(
+            self.config, session_id, interrupted_session_id, recently_active
+        )
+        if launch_args:
+            self.log("The client will reopen the conversation on the paid model.")
+        if launch_env:
+            self.log(
+                f"A follow-up message will be sent after the restart "
+                f"(debug port {self.config.debug_port})."
+            )
+        launched = True
+        if self.config.restart_app:
+            launched, launch_msg = launch_workbuddy(args=launch_args, env=launch_env)
+            self.log(launch_msg)
+        else:
+            self.log(
+                "Restart is disabled; open the client manually to continue on credits."
+            )
+
+        # 4. Remember the fallback so live credit evidence is tracked from now.
+        now = time.time()
+        if current_uid:
+            self.state.using_credit[current_uid] = now
+            self.state.credit_exhausted.pop(current_uid, None)
+        self.state.history.append({
+            "ts": now,
+            "event": "use_credit",
+            "uid": current_uid,
+            "session_id": session_id,
+            "to_model": target_model,
+        })
+        self.state.save()
+
+        if launched and self.config.restart_app and can_continue:
+            self._start_continue_worker(session_id, self.config.debug_port)
+
+        summary = f"Conversation switched to {display} using paid credits."
+        if self.config.restart_app and not launched:
+            summary += " WorkBuddy could not be restarted automatically."
+        return True, summary
+
     def switch_to(
         self,
         target_uid: str,
@@ -909,6 +1279,32 @@ class AccountRouter:
             self.log(handoff_msg)
             if not ok:
                 self.log("⚠️ Handoff failed; switching anyway so the task is not blocked.")
+
+        # 2b. Make the moved conversation use the mode's target model before
+        # the new account starts (paid model in credit mode, free model
+        # otherwise, including when resetting after a credit fallback).
+        if session_id:
+            desired = (
+                Bridge.paid_model_id(
+                    self.config.model,
+                    self.config.edition,
+                    self.config.custom_dir or None,
+                )
+                if self.config.mode_is_credit()
+                else self.config.model
+            ) or self.config.model
+            ok, model_msg = Bridge.set_session_model(
+                session_id,
+                desired,
+                Bridge.model_display_name(
+                    desired, self.config.edition, self.config.custom_dir or None
+                ),
+                self.config.edition,
+                self.config.custom_dir or None,
+            )
+            self.log(model_msg)
+            if not ok:
+                self.log("Conversation model could not be updated; continuing with handoff.")
 
         # 3. Activate the target credentials + account snapshot.
         ok, msg, target_email = Bridge.activate_account_files(
@@ -1000,6 +1396,29 @@ class AccountRouter:
                     session_title=(decision.get("session") or {}).get("title", ""),
                     interrupted_session_id=decision.get("interrupted_session_id", ""),
                 )
+                if ok and decision.get("trigger") == "credit":
+                    current_uid = decision.get("current_uid") or ""
+                    if current_uid:
+                        self.state.credit_exhausted[current_uid] = time.time()
+                        self.state.using_credit.pop(current_uid, None)
+                        self.state.save()
+                decision["switch_ok"] = ok
+                decision["switch_message"] = msg
+                self.log(msg)
+        elif action == "use_credit":
+            self.log(decision.get("reason", "Free quota exhausted; using credits."))
+            if self.config.dry_run:
+                self.log(
+                    "Dry run: would switch this conversation to "
+                    f"{decision.get('target_model_name') or 'the paid model'} using credits."
+                )
+            else:
+                ok, msg = self.use_credit_for_session(
+                    decision.get("target_model") or "",
+                    decision.get("target_model_name") or "",
+                    (decision.get("session") or {}).get("id"),
+                    decision.get("interrupted_session_id", ""),
+                )
                 decision["switch_ok"] = ok
                 decision["switch_message"] = msg
                 self.log(msg)
@@ -1021,10 +1440,14 @@ class AccountRouter:
             events = Bridge.get_quota_events(
                 self.config.model, self.config.edition, self.config.custom_dir or None
             )
+            credit_events = Bridge.get_credit_events(
+                self.config.model, self.config.edition, self.config.custom_dir or None
+            )
         except Exception:
             return None
         uid, _ = self.current_account()
         latest = events[-1] if events else {}
+        latest_credit = credit_events[-1] if credit_events else {}
         try:
             snapshot = (
                 Bridge.resolve_workbuddy_dir(
@@ -1034,7 +1457,14 @@ class AccountRouter:
             snapshot_ns = snapshot.stat().st_mtime_ns
         except OSError:
             snapshot_ns = 0
-        return (uid, snapshot_ns, len(events), latest.get("ts_ms") or 0)
+        return (
+            uid,
+            snapshot_ns,
+            len(events),
+            latest.get("ts_ms") or 0,
+            len(credit_events),
+            latest_credit.get("ts_ms") or 0,
+        )
 
     def start(self) -> bool:
         """Start the background monitor. Returns False if already running."""
@@ -1106,7 +1536,7 @@ class AccountRouter:
                 # and its own side effects must not re-trigger the monitor.
                 if (
                     self.config.instant_trigger
-                    and decision.get("action") == "switch"
+                    and decision.get("action") in ("switch", "use_credit")
                     and decision.get("switch_ok", True)
                     and not self.config.dry_run
                 ):

@@ -215,18 +215,25 @@ def _find_client_main_pids() -> List[int]:
         import psutil
     except Exception:
         raise CreditsError("psutil is required to locate the WorkBuddy client.") from None
+    from gui_app.utils.process_helper import is_client_process_name
+
+    own_pid = os.getpid()
     pids: List[int] = []
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
             info = proc.info
-            name = (info.get("name") or "").lower()
-            if "workbuddy" not in name or not name.endswith(".exe"):
+            pid = int(info["pid"])
+            name = info.get("name") or ""
+            low = name.lower()
+            if pid == own_pid or not is_client_process_name(name):
+                continue
+            if "workbuddy" not in low or not low.endswith(".exe"):
                 continue
             cmdline = info.get("cmdline") or []
             joined = " ".join(cmdline).lower()
             if "--type=" in joined or "daemon-app-server-entry" in joined:
                 continue
-            pids.append(int(info["pid"]))
+            pids.append(pid)
         except Exception:
             continue
     return pids
