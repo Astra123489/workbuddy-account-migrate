@@ -10,6 +10,25 @@ $ErrorActionPreference = "Stop"
 $installerDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $appDir = Split-Path -Parent $installerDir
 
+function Invoke-Native {
+    param([scriptblock]$Command)
+    # Windows PowerShell 5.1 turns native stderr (cargo/candle progress) into
+    # terminating errors while ErrorActionPreference is Stop.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $Command 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                Write-Host $_.Exception.Message
+            } else {
+                Write-Host $_
+            }
+        }
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+}
+
 function Find-WixTool([string]$Name) {
     if ($WixPath) {
         foreach ($candidate in @(
@@ -43,7 +62,7 @@ if (-not $SkipCargoBuild) {
     try {
         Push-Location $appDir
         try {
-            & cargo build --release
+            Invoke-Native { cargo build --release }
             if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed (exit $LASTEXITCODE)" }
         } finally {
             Pop-Location
@@ -71,12 +90,12 @@ $msi = Join-Path $outputDir "WorkBuddyQuest-$Version-x64.msi"
 
 Push-Location $installerDir
 try {
-    & $candle -nologo -arch x64 "-dVersion=$Version" "-dExePath=$exe" -out $wixobj "workbuddy-quest.wxs"
+    Invoke-Native { & $candle -nologo -arch x64 "-dVersion=$Version" "-dExePath=$exe" -out $wixobj "workbuddy-quest.wxs" }
     if ($LASTEXITCODE -ne 0) { throw "candle failed (exit $LASTEXITCODE)" }
 
     Remove-Item $msi -ErrorAction SilentlyContinue
     Remove-Item "$msi.wixpdb" -ErrorAction SilentlyContinue
-    & $light -nologo -ext WixUIExtension -cultures:en-us -sice:ICE61 -sice:ICE91 -out $msi $wixobj
+    Invoke-Native { & $light -nologo -ext WixUIExtension -cultures:en-us -sice:ICE61 -sice:ICE91 -out $msi $wixobj }
     if ($LASTEXITCODE -ne 0) { throw "light failed (exit $LASTEXITCODE)" }
 } finally {
     Pop-Location
