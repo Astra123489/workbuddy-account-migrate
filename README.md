@@ -1114,18 +1114,18 @@ Notes:
 
 ### Changelog
 
-#### Unreleased
+#### WorkBuddy Quest 1.0.3 (2026-12-24)
 
-- **Bidirectional free ↔ paid fallback with a 10-credit minimum** (Quest
-  1.0.3): added `min_credit_balance` (default 10; **Min credits** in both UIs,
-  `--min-credit` in the CLI). Accounts whose live balance is known to be below
-  the minimum are skipped as paid targets. When every account's free quota is
-  exhausted, the router falls back to paid credits on the current account (if
-  it holds at least the minimum) or rotates to a funded account on the paid
-  model. When every account's balance is below the minimum, the router moves
-  the conversation back to the same model's free quota on the current account
-  (new `use_free` action / `using_free` state) or rotates to an account that
-  still has free quota. Live zero/below-minimum balances now count as credit
+- **Bidirectional free ↔ paid fallback with a 10-credit minimum**: added
+  `min_credit_balance` (default 10; **Min credits** in both UIs, `--min-credit`
+  in the CLI). Accounts whose live balance is known to be below the minimum are
+  skipped as paid targets. When every account's free quota is exhausted, the
+  router falls back to paid credits on the current account (if it holds at
+  least the minimum) or rotates to a funded account on the paid model. When
+  every account's balance is below the minimum, the router moves the
+  conversation back to the same model's free quota on the current account (new
+  `use_free` action / `using_free` state) or rotates to an account that still
+  has free quota. Live zero/below-minimum balances now count as credit
   exhaustion in credit mode, stale exhaustion marks clear automatically when
   balances recover, and manual **Check Now** refreshes cached balances.
 - **WorkBuddy 5.13+ saved-login discovery fix**: saved logins are now read from
