@@ -1125,6 +1125,18 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.1.6 (2026-12-24)
+
+- **Fixed tracked-model selection reverting to DeepSeek on some accounts**:
+  WorkBuddy's hosted product config can lag per signed-in account (e.g. the
+  current account's config lists only 2 rate-limit lines, while another
+  account's config lists 4 including Kimi-K3.2-Flash). The model registry only
+  read the single newest config, so Kimi disappeared from the choices whenever
+  the client was on an account with the older config, and the saved config was
+  sanitized back to DeepSeek-V4.1-Flash. The registry now merges all product
+  configs newest-first: the newest config still wins for duplicate model ids,
+  but models that only exist in an older per-account config stay available.
+
 #### WorkBuddy Quest 1.1.5 (2026-12-24)
 
 - **Fixed the false "Account switch failed" toast**: the Router tab's 10-second

@@ -280,16 +280,16 @@ pub fn model_registry(edition: Edition, custom_dir: Option<&str>) -> Vec<ModelEn
         configs.push((config_timestamp(root, saved_at, path), root.clone()));
     }
     configs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    // Only the newest product config defines the live free-model list; older
-    // per-account copies and cache files are stale.
-    let newest_ts = configs.first().map(|c| c.0).unwrap_or(0.0);
 
+    // Newest config wins for duplicate model ids, but models that only appear
+    // in an older per-account copy must stay visible: WorkBuddy's hosted
+    // product config can lag for one signed-in account (e.g. an older account
+    // snapshot lists only 2 rate-limit lines while another lists Kimi), and
+    // dropping those models made the tracked-model dropdown silently fall back
+    // to DeepSeek on that account.
     let mut entries: Vec<ModelEntry> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for (ts, root) in &configs {
-        if (newest_ts - *ts).abs() >= 0.001 {
-            continue;
-        }
+    for (_, root) in &configs {
         let mut model_names: HashMap<String, String> = HashMap::new();
         if let Some(models) = root.get("models").and_then(Value::as_array) {
             for item in models {
@@ -1452,6 +1452,72 @@ mod tests {
         assert_eq!(
             free_model_key("kimi-k3.2-flash-paid", Edition::Intl, dir),
             None
+        );
+    }
+
+    #[test]
+    fn older_account_config_models_survive_a_newer_snapshot_without_them() {
+        // Reproduces the real machine: the newest per-account product config
+        // (freshly switched account) lists only 2 rate-limit lines, while an
+        // older account's config lists 4 including Kimi.
+        let tmp = TempDir::new("registry_newer_missing_kimi");
+        let custom = tmp.path().to_string_lossy().into_owned();
+        let dir = Some(custom.as_str());
+        tmp.write(
+            "storage/user-old/scoped/default/wb-product-config.json",
+            &serde_json::json!({
+                "product-config-snapshot": {
+                    "savedAt": 1798124567971i64,
+                    "data": {
+                        "productFeaturesConfig": {
+                            "ModelRateLimitCap": {
+                                "lines": [
+                                    {"allowPaidSwitch": true, "freeId": "hy4flash-free",
+                                     "paidId": "hy4flash", "displayName": "Hy4 flash"},
+                                    {"allowPaidSwitch": true, "freeId": "deepseek-v4.1-flash",
+                                     "paidId": "deepseek-v4.1-flash-sg", "displayName": "DeepSeek-V4.1-Flash"},
+                                    {"allowPaidSwitch": true, "freeId": "kimi-k3.2-flash",
+                                     "paidId": "kimi-k3.2-flash-paid", "displayName": "Kimi-K3.2-Flash"}
+                                ]
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        );
+        tmp.write(
+            "storage/user-new/scoped/default/wb-product-config.json",
+            &serde_json::json!({
+                "product-config-snapshot": {
+                    "savedAt": 1798128765395i64,
+                    "data": {
+                        "productFeaturesConfig": {
+                            "ModelRateLimitCap": {
+                                "lines": [
+                                    {"allowPaidSwitch": true, "freeId": "hy4flash-free",
+                                     "paidId": "hy4flash", "displayName": "Hy4 flash"},
+                                    {"allowPaidSwitch": true, "freeId": "deepseek-v4.1-flash",
+                                     "paidId": "deepseek-v4.1-flash-sg-new", "displayName": "DeepSeek-V4.1-Flash"}
+                                ]
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        );
+
+        let registry = model_registry(Edition::Intl, dir);
+        assert!(registry.iter().any(|e| e.key == "kimi-k3.2-flash"));
+        // The newest config still wins for the models it defines.
+        assert_eq!(
+            paid_model_id("deepseek-v4.1-flash", Edition::Intl, dir).as_deref(),
+            Some("deepseek-v4.1-flash-sg-new")
+        );
+        assert_eq!(
+            paid_model_id("kimi-k3.2-flash", Edition::Intl, dir).as_deref(),
+            Some("kimi-k3.2-flash-paid")
         );
     }
 
