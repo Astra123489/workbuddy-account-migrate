@@ -356,6 +356,11 @@ pub fn prompt_queue_file() -> PathBuf {
     app_root().join("prompt_queue.json")
 }
 
+/// Copies of the files attached to queued prompts (one folder per prompt).
+pub fn queue_attachments_root() -> PathBuf {
+    app_root().join("queue_attachments")
+}
+
 /// Cross-device quota sync settings (GitHub Gist id, enable flag).
 pub fn quota_sync_settings_file() -> PathBuf {
     app_root().join("quota_sync.json")

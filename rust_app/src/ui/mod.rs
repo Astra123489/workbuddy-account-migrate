@@ -30,6 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::accounts::{self, BackupRow, Diagnostics, SavedAccount, TaskListRow};
+use crate::client_control;
 use crate::credits::{AccountCredit, CreditsClient};
 use crate::migrate;
 use crate::paths::{self, Edition};
@@ -170,6 +171,8 @@ pub(super) enum Msg {
         summary: String,
     },
     FolderPicked(Option<String>),
+    QueueFilesPicked(Vec<String>),
+    QueueQuoteCandidates(Result<client_control::ConversationMessages, String>),
     Update(UpdateEvent),
 }
 
@@ -366,8 +369,15 @@ pub struct QuestApp {
     queue: Arc<prompt_queue::QueueRuntime>,
     queue_tx: Sender<prompt_queue::QueueEvent>,
     queue_rx: Receiver<prompt_queue::QueueEvent>,
-    queue_draft: String,
+    /// Ordered composer document of the prompt being written (text, files, quotes).
+    queue_segments: Vec<prompt_queue::Segment>,
     queue_confirm_restart: bool,
+    queue_files_picking: bool,
+    queue_quote_open: bool,
+    queue_quote_loading: bool,
+    queue_quote_msgs: Vec<client_control::ConversationMessage>,
+    queue_quote_error: Option<String>,
+    queue_quote_conversation: String,
 
     // Process card
     process_running: bool,
@@ -483,8 +493,14 @@ impl QuestApp {
             queue,
             queue_tx,
             queue_rx,
-            queue_draft: String::new(),
+            queue_segments: vec![prompt_queue::Segment::text(String::new())],
             queue_confirm_restart: false,
+            queue_files_picking: false,
+            queue_quote_open: false,
+            queue_quote_loading: false,
+            queue_quote_msgs: Vec::new(),
+            queue_quote_error: None,
+            queue_quote_conversation: String::new(),
             process_running: false,
             process_count: 0,
             process_names: Vec::new(),

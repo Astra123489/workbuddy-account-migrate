@@ -47,9 +47,216 @@ impl ItemStatus {
     }
 }
 
+/// Largest file Quest will copy into a queued prompt.
+pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+
+/// One ordered piece of a queued prompt, mirroring the WorkBuddy composer's
+/// draft blocks: text, an attached file, or a quoted reply ("Add to
+/// conversation").
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Segment {
+    Text {
+        text: String,
+    },
+    Attachment {
+        /// Display name (the file's own name).
+        name: String,
+        mime: String,
+        #[serde(default)]
+        size: u64,
+        /// Path of Quest's copy of the file (or the picked file while drafting).
+        path: String,
+    },
+    Quote {
+        message_id: String,
+        exact: String,
+        #[serde(default)]
+        start: Option<usize>,
+        #[serde(default)]
+        end: Option<usize>,
+        #[serde(default)]
+        conversation_id: String,
+    },
+}
+
+impl Segment {
+    pub fn text(text: impl Into<String>) -> Self {
+        Segment::Text { text: text.into() }
+    }
+
+    pub fn is_text(&self) -> bool {
+        matches!(self, Segment::Text { .. })
+    }
+
+    /// Label shown on a composer chip or queue row.
+    pub fn chip_label(&self) -> String {
+        match self {
+            Segment::Text { .. } => String::new(),
+            Segment::Attachment { name, .. } => name.clone(),
+            Segment::Quote { exact, .. } => {
+                let flat = exact.split_whitespace().collect::<Vec<_>>().join(" ");
+                let short = short_label(&flat, 30);
+                if short.is_empty() {
+                    "Quoted reply".to_string()
+                } else {
+                    format!("\u{201C}{short}\u{201D}")
+                }
+            }
+        }
+    }
+
+    /// Hover text with the full detail of a chip.
+    pub fn chip_tooltip(&self) -> String {
+        match self {
+            Segment::Text { .. } => String::new(),
+            Segment::Attachment {
+                name, mime, size, path, ..
+            } => format!(
+                "{name}\n{mime} · {}\n{path}",
+                format_bytes(*size)
+            ),
+            Segment::Quote { exact, .. } => format!("Quoted reply:\n{}", short_label(exact, 600)),
+        }
+    }
+}
+
+fn short_label(text: &str, width: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= width {
+        flat
+    } else {
+        let mut out: String = flat.chars().take(width.saturating_sub(1)).collect();
+        out.push('\u{2026}');
+        out
+    }
+}
+
+pub fn format_bytes(size: u64) -> String {
+    if size < 1024 {
+        format!("{size} B")
+    } else if size < 1024 * 1024 {
+        format!("{:.1} KB", size as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Best-effort MIME type from a file name (what the WorkBuddy composer needs
+/// to treat a file as an image or a text attachment).
+pub fn mime_for_name(name: &str) -> String {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "txt" | "log" | "md" | "markdown" => "text/plain",
+        "csv" | "tsv" => "text/csv",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" => "text/javascript",
+        "py" | "rs" | "go" | "java" | "c" | "h" | "cpp" | "sh" | "ps1" | "bat" | "cmd"
+        | "yaml" | "yml" | "toml" | "ini" | "cfg" | "sql" | "env" => "text/plain",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+/// Build an attachment segment from a picked file path.
+pub fn attachment_from_path(path: &str) -> Result<Segment, String> {
+    let p = std::path::Path::new(path);
+    let meta = fs::metadata(p).map_err(|e| format!("{path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{path} is not a file."));
+    }
+    if meta.len() > MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "{} is {}; the limit is {} per file.",
+            p.file_name().and_then(|n| n.to_str()).unwrap_or(path),
+            format_bytes(meta.len()),
+            format_bytes(MAX_ATTACHMENT_BYTES)
+        ));
+    }
+    let name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let mime = mime_for_name(&name);
+    Ok(Segment::Attachment {
+        name,
+        mime,
+        size: meta.len(),
+        path: path.to_string(),
+    })
+}
+
+/// Fresh folder for one queued prompt's copied attachments.
+pub fn new_attachment_dir() -> PathBuf {
+    use rand::RngCore;
+    let mut bytes = [0u8; 4];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let token = format!(
+        "{}-{:02x}{:02x}{:02x}{:02x}",
+        now_ms() as u64,
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3]
+    );
+    paths::queue_attachments_root().join(token)
+}
+
+/// Delete Quest's copies of the attachments of removed queue items.
+pub fn remove_attachment_copies(segments: &[Segment]) {
+    let root = paths::queue_attachments_root();
+    for seg in segments {
+        if let Segment::Attachment { path, .. } = seg {
+            let p = PathBuf::from(path);
+            if let Some(parent) = p.parent() {
+                if parent.starts_with(&root) && parent != root {
+                    let _ = fs::remove_dir_all(parent);
+                }
+            }
+        }
+    }
+}
+
+/// Safe file name for a copy stored inside Quest's app folder.
+pub fn safe_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').to_string();
+    if trimmed.is_empty() {
+        "file".to_string()
+    } else {
+        trimmed
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueItem {
     pub id: String,
+    /// Plain text of the prompt (the text segments joined); used for previews.
     pub text: String,
     #[serde(default)]
     pub status: ItemStatus,
@@ -59,6 +266,54 @@ pub struct QueueItem {
     pub updated_ms: f64,
     #[serde(default)]
     pub note: String,
+    /// Ordered composer document (text, attachments, quotes). Empty for items
+    /// queued before rich prompts existed: those send `text` alone.
+    #[serde(default)]
+    pub segments: Vec<Segment>,
+}
+
+impl QueueItem {
+    /// Ordered parts to deliver to the client.
+    pub fn parts(&self) -> Vec<Segment> {
+        if self.segments.is_empty() {
+            vec![Segment::text(self.text.clone())]
+        } else {
+            self.segments.clone()
+        }
+    }
+
+    /// (attachments, quotes) counts for badges and summaries.
+    pub fn rich_counts(&self) -> (usize, usize) {
+        let parts = self.parts();
+        let files = parts
+            .iter()
+            .filter(|s| matches!(s, Segment::Attachment { .. }))
+            .count();
+        let quotes = parts
+            .iter()
+            .filter(|s| matches!(s, Segment::Quote { .. }))
+            .count();
+        (files, quotes)
+    }
+
+    /// One-line summary of the non-text parts, e.g. "2 files · 1 quoted reply".
+    pub fn rich_summary(&self) -> String {
+        let (files, quotes) = self.rich_counts();
+        let mut bits: Vec<String> = Vec::new();
+        if files > 0 {
+            bits.push(format!(
+                "{files} file{}",
+                if files == 1 { "" } else { "s" }
+            ));
+        }
+        if quotes > 0 {
+            bits.push(format!(
+                "{quotes} quoted repl{}",
+                if quotes == 1 { "y" } else { "ies" }
+            ));
+        }
+        bits.join(" \u{00B7} ")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -100,20 +355,54 @@ impl QueueState {
     }
 
     pub fn add(&mut self, text: &str) -> Option<String> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
+        self.add_parts(vec![Segment::text(text)])
+    }
+
+    /// Append a prompt made of ordered composer segments (text, attachments,
+    /// quoted replies). Empty text segments are dropped; at least one
+    /// non-empty part is required.
+    pub fn add_parts(&mut self, segments: Vec<Segment>) -> Option<String> {
+        let mut cleaned: Vec<Segment> = Vec::new();
+        for seg in segments {
+            match seg {
+                Segment::Text { text } => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match cleaned.last_mut() {
+                        Some(Segment::Text { text: prev }) => {
+                            prev.push('\n');
+                            prev.push_str(trimmed);
+                        }
+                        _ => cleaned.push(Segment::text(trimmed)),
+                    }
+                }
+                other => cleaned.push(other),
+            }
+        }
+        if cleaned.is_empty() {
             return None;
         }
+        let text = cleaned
+            .iter()
+            .filter_map(|s| match s {
+                Segment::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         self.next_seq = self.next_seq.saturating_add(1);
         let id = format!("q{}", self.next_seq);
         let now = now_ms();
         self.items.push(QueueItem {
             id: id.clone(),
-            text: trimmed.to_string(),
+            text,
             status: ItemStatus::Pending,
             created_ms: now,
             updated_ms: now,
             note: String::new(),
+            segments: cleaned,
         });
         Some(id)
     }
@@ -266,6 +555,9 @@ fn short_id(id: &str) -> String {
 
 fn short_prompt(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return "(attachments / quotes only)".to_string();
+    }
     if flat.chars().count() <= 48 {
         flat
     } else {
@@ -273,6 +565,49 @@ fn short_prompt(text: &str) -> String {
         out.push('\u{2026}');
         out
     }
+}
+
+/// Turn a queued item into ordered outgoing parts, reading Quest's copies of
+/// the attached files.
+fn outgoing_parts(item: &QueueItem) -> Result<Vec<client_control::OutgoingPart>, String> {
+    let mut out = Vec::new();
+    for seg in item.parts() {
+        match seg {
+            Segment::Text { text } => {
+                if !text.trim().is_empty() {
+                    out.push(client_control::OutgoingPart::Text(text));
+                }
+            }
+            Segment::Attachment {
+                name, mime, path, ..
+            } => {
+                let data = fs::read(&path)
+                    .map_err(|e| format!("Could not read attachment {name} ({path}): {e}"))?;
+                if data.is_empty() {
+                    return Err(format!("Attachment {name} is empty."));
+                }
+                out.push(client_control::OutgoingPart::Attachment { name, mime, data });
+            }
+            Segment::Quote {
+                message_id,
+                exact,
+                start,
+                end,
+                ..
+            } => {
+                out.push(client_control::OutgoingPart::Quote {
+                    message_id,
+                    exact,
+                    start,
+                    end,
+                });
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("The prompt is empty.".to_string());
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -655,14 +990,17 @@ fn worker_main(
             set_queue_owns_turn(true);
             send_log(events, format!("Sending prompt {}...", next.id));
             let mut log_cb = |line: &str| send_log(events, line.to_string());
-            let (ok, msg) = client_control::send_prompt(
-                &next.text,
-                &session_id,
-                port,
-                120.0,
-                &mut log_cb,
-                edition.as_str(),
-            );
+            let (ok, msg) = match outgoing_parts(&next) {
+                Ok(parts) => client_control::send_parts(
+                    &parts,
+                    &session_id,
+                    port,
+                    180.0,
+                    &mut log_cb,
+                    edition.as_str(),
+                ),
+                Err(err) => (false, err),
+            };
             if !ok {
                 let reason = format!("Could not send prompt {}: {msg}", next.id);
                 rt.update(|s| {
@@ -940,6 +1278,134 @@ mod tests {
         assert!(state.session_id.is_empty());
         assert!(!state.paused);
         assert_eq!(state.items[0].status, ItemStatus::Pending);
+    }
+
+    #[test]
+    fn add_parts_keeps_order_and_drops_empty_text() {
+        let mut state = QueueState::default();
+        assert!(
+            state
+                .add_parts(vec![Segment::text("   "), Segment::text("")])
+                .is_none()
+        );
+        let segs = vec![
+            Segment::text("first line"),
+            Segment::Attachment {
+                name: "note.txt".into(),
+                mime: "text/plain".into(),
+                size: 5,
+                path: "C:/q/note.txt".into(),
+            },
+            Segment::text("  "),
+            Segment::Quote {
+                message_id: "m-1".into(),
+                exact: "quoted reply".into(),
+                start: Some(0),
+                end: Some(12),
+                conversation_id: "conv-1".into(),
+            },
+            Segment::text("tail"),
+        ];
+        let id = state.add_parts(segs.clone()).unwrap();
+        let item = state.items.iter().find(|i| i.id == id).unwrap();
+        assert_eq!(item.text, "first line\ntail");
+        let parts = item.parts();
+        assert_eq!(parts.len(), 4, "empty text segment is dropped: {parts:?}");
+        assert_eq!(parts[0], Segment::text("first line"));
+        assert!(matches!(parts[1], Segment::Attachment { .. }));
+        assert!(matches!(parts[2], Segment::Quote { .. }));
+        assert_eq!(parts[3], Segment::text("tail"));
+        assert_eq!(item.rich_counts(), (1, 1));
+        assert!(item.rich_summary().contains("1 file"));
+        assert!(item.rich_summary().contains("1 quoted reply"));
+    }
+
+    #[test]
+    fn legacy_item_without_segments_sends_its_text() {
+        let item: QueueItem = serde_json::from_str(
+            r#"{"id":"q7","text":"old prompt","status":"pending","created_ms":1,"updated_ms":1,"note":""}"#,
+        )
+        .unwrap();
+        assert!(item.segments.is_empty());
+        assert_eq!(item.parts(), vec![Segment::text("old prompt")]);
+        assert_eq!(item.rich_counts(), (0, 0));
+        let parts = outgoing_parts(&item).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert!(matches!(&parts[0], client_control::OutgoingPart::Text(t) if t == "old prompt"));
+    }
+
+    #[test]
+    fn rich_item_segments_roundtrip_and_keep_order() {
+        let tmp = crate::testutil::TempDir::new("queue_roundtrip");
+        let shot = tmp.write("shot.png", "not really a png");
+        let segs = vec![
+            Segment::Attachment {
+                name: "shot.png".into(),
+                mime: "image/png".into(),
+                size: 17,
+                path: shot.to_string_lossy().into_owned(),
+            },
+            Segment::text("describe this"),
+            Segment::Quote {
+                message_id: "m-9".into(),
+                exact: "some text".into(),
+                start: None,
+                end: None,
+                conversation_id: "conv-2".into(),
+            },
+        ];
+        let mut state = QueueState::default();
+        let id = state.add_parts(segs.clone()).unwrap();
+        let encoded = serde_json::to_string(&state).unwrap();
+        let back: QueueState = serde_json::from_str(&encoded).unwrap();
+        let item = back.items.iter().find(|i| i.id == id).unwrap();
+        assert_eq!(item.segments, segs);
+        let parts = outgoing_parts(item).unwrap();
+        assert!(matches!(&parts[0], client_control::OutgoingPart::Attachment { name, mime, .. } if name == "shot.png" && mime == "image/png"));
+        assert!(matches!(&parts[1], client_control::OutgoingPart::Text(t) if t == "describe this"));
+        assert!(matches!(&parts[2], client_control::OutgoingPart::Quote { message_id, .. } if message_id == "m-9"));
+    }
+
+    #[test]
+    fn outgoing_parts_reads_the_stored_file_and_reports_missing_ones() {
+        let tmp = crate::testutil::TempDir::new("queue_parts");
+        let file = tmp.path().join("note.txt");
+        tmp.write("note.txt", "hello queue");
+        let seg = attachment_from_path(&file.to_string_lossy()).unwrap();
+        assert!(matches!(&seg, Segment::Attachment { name, mime, size, .. } if name == "note.txt" && mime == "text/plain" && *size == 11));
+        let mut state = QueueState::default();
+        let id = state.add_parts(vec![seg]).unwrap();
+        let parts = outgoing_parts(&state.items[0]).unwrap();
+        assert!(matches!(&parts[0], client_control::OutgoingPart::Attachment { data, .. } if data == b"hello queue"));
+        state.item_mut(&id).unwrap();
+        let missing = QueueItem {
+            id: "q9".into(),
+            text: String::new(),
+            status: ItemStatus::Pending,
+            created_ms: 0.0,
+            updated_ms: 0.0,
+            note: String::new(),
+            segments: vec![Segment::Attachment {
+                name: "gone.txt".into(),
+                mime: "text/plain".into(),
+                size: 1,
+                path: tmp.path().join("gone.txt").to_string_lossy().into_owned(),
+            }],
+        };
+        let err = outgoing_parts(&missing).unwrap_err();
+        assert!(err.contains("gone.txt"), "{err}");
+    }
+
+    #[test]
+    fn mime_for_name_and_safe_file_name() {
+        assert_eq!(mime_for_name("a.PNG"), "image/png");
+        assert_eq!(mime_for_name("notes.md"), "text/plain");
+        assert_eq!(mime_for_name("data.json"), "application/json");
+        assert_eq!(mime_for_name("blob.bin"), "application/octet-stream");
+        assert_eq!(safe_file_name("a/b\\c:d.txt"), "a_b_c_d.txt");
+        assert_eq!(safe_file_name("  .. "), "file");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KB");
     }
 
     #[test]

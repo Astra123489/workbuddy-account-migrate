@@ -1125,6 +1125,31 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.4.0 (2026-12-25)
+
+- **Prompt Queue composer matches WorkBuddy's composer**: the "Add a prompt"
+  box is now an ordered document of text, attached files and quoted replies,
+  delivered into WorkBuddy's own composer through its draft-block input API
+  (the same blocks, attachment upload and message-quote references the real
+  composer uses) instead of typing plain text:
+  - **Attach files** — text files, PNGs/images and other files (up to 25 MB
+    each) are copied into Quest's app folder and uploaded by the client's own
+    attachment provider when the prompt is sent, so the agent receives real
+    attachments (inline images, file blocks), not a description of them.
+  - **Add to conversation** — pick a reply rendered in the open WorkBuddy
+    chat; Quest adds the same `message-quote` reference chip that WorkBuddy's
+    own *Add to conversation* creates (quote text + source message id), and
+    the quoted text is prepended to the prompt exactly like WorkBuddy does.
+  - **Position chips freely** — chips can be moved before/after neighbouring
+    blocks (including across text segments) or removed, so the sent document
+    keeps the order you arranged: text → file → quote → text, etc.
+  - Text-only prompts keep the existing prefill + Enter path as a fallback;
+    prompts with attachments or quotes use the input API, wait for uploads to
+    finish, verify the draft was applied and then send through the client's
+    own send action (`api.send()`), so WorkBuddy's normal queue/limits apply.
+  - The queued list shows file/quote badges per prompt; removing or clearing
+    finished prompts deletes Quest's copies of their attachments.
+
 #### WorkBuddy Quest 1.3.0 (2026-12-25)
 
 - **Prompt Queue (Quest-side prompt queue)**: queue prompts in Quest instead of

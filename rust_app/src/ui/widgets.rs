@@ -58,6 +58,9 @@ pub enum Icon {
     Plus,
     Minus,
     Filter,
+    Image,
+    File,
+    Quote,
 }
 
 pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -380,6 +383,31 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
                 w,
                 color,
             );
+        }
+        Icon::Image => {
+            rrect(0.12, 0.2, 0.88, 0.8, 0.1, false, color);
+            circle(0.34, 0.38, 0.07, true, color);
+            line(
+                &[(0.18, 0.7), (0.4, 0.5), (0.56, 0.64), (0.68, 0.54), (0.84, 0.7)],
+                w,
+                color,
+            );
+        }
+        Icon::File => {
+            line(
+                &[(0.26, 0.1), (0.58, 0.1), (0.78, 0.3), (0.78, 0.9), (0.26, 0.9), (0.26, 0.1)],
+                w,
+                color,
+            );
+            line(&[(0.58, 0.1), (0.58, 0.3), (0.78, 0.3)], w * 0.85, color);
+            line(&[(0.38, 0.5), (0.66, 0.5)], w * 0.85, color);
+            line(&[(0.38, 0.66), (0.66, 0.66)], w * 0.85, color);
+        }
+        Icon::Quote => {
+            for x in [0.14f32, 0.54] {
+                rrect(x, 0.26, x + 0.26, 0.56, 0.08, true, color);
+                line(&[(x + 0.06, 0.56), (x + 0.06, 0.68), (x + 0.18, 0.84)], w, color);
+            }
         }
     }
 }

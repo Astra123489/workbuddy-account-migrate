@@ -1,6 +1,7 @@
 //! Drive the running WorkBuddy client after an account switch (deep links +
 //! Chrome DevTools Protocol renderer automation).
 
+use base64::Engine;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -385,51 +386,34 @@ pub fn send_continue_prompt(
     send_prompt_impl(prompt, session_id, port, timeout_secs, log, edition, "continue prompt")
 }
 
-fn send_prompt_impl(
-    prompt: &str,
+/// Wait until the client has the target conversation open, idle and ready for
+/// input (composer mounted, history hydrated, no running turn).
+fn connect_ready_session(
     session_id: &str,
     port: u16,
     timeout_secs: f64,
     log: &mut dyn FnMut(&str),
     edition: &str,
-    label: &str,
-) -> (bool, String) {
-    let cont = label == "continue prompt";
+    cont: bool,
+) -> Result<(CDPSession, Value), String> {
     let conv = if cont {
         "The switched conversation"
     } else {
         "The conversation"
     };
-    let label_cap = {
-        let mut chars = label.chars();
-        match chars.next() {
-            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-            None => String::new(),
-        }
-    };
-    let prompt = prompt.trim().to_string();
-    if prompt.is_empty() {
-        return (false, format!("{label_cap} is empty."));
-    }
     let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(10.0));
     let Some(page) = cdp::wait_for_page(port, timeout_secs.min(60.0), 0.5) else {
-        return (
-            false,
-            "The client debug endpoint did not become available.".to_string(),
-        );
+        return Err("The client debug endpoint did not become available.".to_string());
     };
     let Some(ws_url) = page
         .get("webSocketDebuggerUrl")
         .and_then(Value::as_str)
         .map(str::to_string)
     else {
-        return (
-            false,
-            "The client debug endpoint did not become available.".to_string(),
-        );
+        return Err("The client debug endpoint did not become available.".to_string());
     };
     let Ok(mut session) = CDPSession::new(&ws_url, 15.0) else {
-        return (false, "Could not connect to the client debug endpoint.".to_string());
+        return Err("Could not connect to the client debug endpoint.".to_string());
     };
     let _ = session.call("Runtime.enable", None, 10.0);
     let mut probe = json!({});
@@ -444,15 +428,11 @@ fn send_prompt_impl(
     loop {
         if Instant::now() >= deadline {
             if matched_target {
-                return (
-                    false,
-                    format!("{conv} did not finish loading; not sending yet."),
-                );
+                return Err(format!("{conv} did not finish loading; not sending yet."));
             }
-            return (
-                false,
-                format!("{conv} did not open; not sending into another chat."),
-            );
+            return Err(format!(
+                "{conv} did not open; not sending into another chat."
+            ));
         }
         match session.evaluate(&probe_js(), true, 20.0) {
             Ok(value) => {
@@ -465,17 +445,17 @@ fn send_prompt_impl(
                     log(&format!("Renderer probe failed, reconnecting: {err}"));
                     session.close();
                     let Some(new_page) = cdp::wait_for_page(port, 20.0, 0.5) else {
-                        return (false, "The client window disappeared.".to_string());
+                        return Err("The client window disappeared.".to_string());
                     };
                     let Some(new_url) = new_page
                         .get("webSocketDebuggerUrl")
                         .and_then(Value::as_str)
                         .map(str::to_string)
                     else {
-                        return (false, "The client window disappeared.".to_string());
+                        return Err("The client window disappeared.".to_string());
                     };
                     let Ok(new_session) = CDPSession::new(&new_url, 15.0) else {
-                        return (false, "Could not reconnect to the client.".to_string());
+                        return Err("Could not reconnect to the client.".to_string());
                     };
                     session = new_session;
                     let _ = session.call("Runtime.enable", None, 10.0);
@@ -507,7 +487,11 @@ fn send_prompt_impl(
                 if link_attempts == 1 {
                     log(&format!(
                         "{} is not open yet; sending the deep link.",
-                        if cont { "Switched conversation" } else { "Target conversation" }
+                        if cont {
+                            "Switched conversation"
+                        } else {
+                            "Target conversation"
+                        }
                     ));
                 } else {
                     log(&format!("Deep link retry {link_attempts}."));
@@ -561,12 +545,38 @@ fn send_prompt_impl(
         let (ready, new_probe) = await_ready(&mut session, session_id, 30.0);
         probe = new_probe;
         if !ready {
-            return (
-                false,
-                format!("{conv} is still loading; not sending yet."),
-            );
+            return Err(format!("{conv} is still loading; not sending yet."));
         }
     }
+    Ok((session, probe))
+}
+
+fn send_prompt_impl(
+    prompt: &str,
+    session_id: &str,
+    port: u16,
+    timeout_secs: f64,
+    log: &mut dyn FnMut(&str),
+    edition: &str,
+    label: &str,
+) -> (bool, String) {
+    let cont = label == "continue prompt";
+    let label_cap = {
+        let mut chars = label.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => String::new(),
+        }
+    };
+    let prompt = prompt.trim().to_string();
+    if prompt.is_empty() {
+        return (false, format!("{label_cap} is empty."));
+    }
+    let (mut session, mut probe) =
+        match connect_ready_session(session_id, port, timeout_secs, log, edition, cont) {
+            Ok(found) => found,
+            Err(msg) => return (false, msg),
+        };
 
     let needle = first_line(&prompt, 20);
     let existing = probe_str(&probe, "composerText").trim().to_string();
@@ -732,4 +742,451 @@ fn send_prompt_impl(
         false,
         format!("The {label} was typed but not submitted."),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Rich prompts: attachments and quoted replies through the client's own
+// composer input API (the same draft blocks, attachment upload and message
+// quote references the WorkBuddy composer uses).
+// ---------------------------------------------------------------------------
+
+/// One ordered piece of an outgoing queued prompt.
+#[derive(Debug, Clone)]
+pub enum OutgoingPart {
+    Text(String),
+    Attachment {
+        name: String,
+        mime: String,
+        data: Vec<u8>,
+    },
+    Quote {
+        message_id: String,
+        exact: String,
+        start: Option<usize>,
+        end: Option<usize>,
+    },
+}
+
+/// Assistant reply currently rendered in the open conversation.
+#[derive(Debug, Clone)]
+pub struct ConversationMessage {
+    pub message_id: String,
+    pub preview: String,
+    pub text: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Conversation id plus the assistant replies rendered in it.
+#[derive(Debug, Clone)]
+pub struct ConversationMessages {
+    pub conversation_id: String,
+    pub messages: Vec<ConversationMessage>,
+}
+
+const MESSAGES_PROBE_JS: &str = r#"
+(() => {
+  const limit = __LIMIT__;
+  const visible = (el) => {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    const style = window.getComputedStyle(el);
+    return rect.width > 40 && rect.height > 8 &&
+      style.visibility !== 'hidden' && style.display !== 'none';
+  };
+  const holders = Array.from(document.querySelectorAll('[data-conversation-input-id]')).filter(visible);
+  const holder = holders[0] || document.querySelector('[data-conversation-input-id]');
+  const conversationId = holder ? (holder.getAttribute('data-conversation-input-id') || '') : '';
+  const out = [];
+  for (const el of Array.from(document.querySelectorAll('[data-message-id]'))) {
+    if (el.getAttribute('data-message-processing') === 'true' || el.classList.contains('cr-agent--processing')) continue;
+    const content = el.querySelector('[data-assistant-content]');
+    if (!content) continue;
+    const raw = content.textContent || '';
+    const text = raw.trim();
+    if (!text) continue;
+    const start = raw.indexOf(text);
+    const preview = text.replace(/\s+/g, ' ').trim().slice(0, 240);
+    out.push({
+      messageId: el.getAttribute('data-message-id') || '',
+      text,
+      start: start < 0 ? 0 : start,
+      end: (start < 0 ? 0 : start) + text.length,
+      preview,
+    });
+  }
+  return { conversationId, messages: out.slice(-limit) };
+})()
+"#;
+
+/// Read the assistant replies rendered in the open conversation.
+pub fn probe_messages(port: u16, limit: usize) -> Result<ConversationMessages, String> {
+    let page = cdp::wait_for_page(port, 0.8, 0.2).ok_or_else(|| {
+        "WorkBuddy's debug endpoint is not reachable. Open the chat you want to quote from, or use 'Restart client with automation'."
+            .to_string()
+    })?;
+    let Some(ws_url) = page
+        .get("webSocketDebuggerUrl")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return Err("The client debug endpoint did not expose a page.".to_string());
+    };
+    let mut session = CDPSession::new(&ws_url, 8.0)
+        .map_err(|e| format!("Could not connect to the client debug endpoint: {e}"))?;
+    let _ = session.call("Runtime.enable", None, 8.0);
+    let js = MESSAGES_PROBE_JS.replace("__LIMIT__", &limit.clamp(1, 200).to_string());
+    let value = session.evaluate(&js, true, 12.0);
+    session.close();
+    let value = value.map_err(|e| format!("Could not read the conversation: {e}"))?;
+    let conversation_id = value
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if conversation_id.is_empty() || conversation_id.starts_with("__") {
+        return Err("No open conversation was detected in WorkBuddy.".to_string());
+    }
+    let messages = value
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|m| {
+            let message_id = m
+                .get("messageId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let text = m.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            if message_id.is_empty() || text.is_empty() {
+                return None;
+            }
+            Some(ConversationMessage {
+                message_id,
+                preview: m.get("preview").and_then(Value::as_str).unwrap_or("").to_string(),
+                text,
+                start: m.get("start").and_then(Value::as_u64).unwrap_or(0) as usize,
+                end: m.get("end").and_then(Value::as_u64).unwrap_or(0) as usize,
+            })
+        })
+        .collect();
+    Ok(ConversationMessages {
+        conversation_id,
+        messages,
+    })
+}
+
+fn build_rich_spec(session_id: &str, parts: &[OutgoingPart]) -> Value {
+    let mut attachments: Vec<Value> = Vec::new();
+    let mut quotes: Vec<Value> = Vec::new();
+    let mut segments: Vec<Value> = Vec::new();
+    for part in parts {
+        match part {
+            OutgoingPart::Text(text) => {
+                segments.push(json!({ "kind": "text", "text": text }));
+            }
+            OutgoingPart::Attachment { name, mime, data } => {
+                let index = attachments.len();
+                let b64 = base64::engine::general_purpose::STANDARD.encode(data);
+                attachments.push(json!({ "name": name, "mime": mime, "b64": b64 }));
+                segments.push(json!({ "kind": "attachment", "index": index }));
+            }
+            OutgoingPart::Quote {
+                message_id,
+                exact,
+                start,
+                end,
+            } => {
+                let index = quotes.len();
+                quotes.push(json!({
+                    "messageId": message_id,
+                    "exact": exact,
+                    "start": start,
+                    "end": end,
+                }));
+                segments.push(json!({ "kind": "quote", "index": index }));
+            }
+        }
+    }
+    json!({
+        "sessionId": session_id,
+        "attachments": attachments,
+        "quotes": quotes,
+        "segments": segments,
+    })
+}
+
+const RICH_SEND_JS: &str = r#"
+(async () => {
+  const base = location.href.slice(0, location.href.lastIndexOf('/') + 1);
+  const spec = __SPEC__;
+  const fail = (code, message) => ({ ok: false, code: code, message: message || code });
+  let m, ctrl;
+  try {
+    m = await import(base + 'assets/src-DVx5CbQa.js');
+    ctrl = await import(base + 'assets/use-claw-control-Dx50et1B.js');
+  } catch (e) {
+    return fail('api-unavailable', 'The client composer API could not be loaded: ' + e);
+  }
+  const reg = m && m.V;
+  if (!reg || typeof reg.getInput !== 'function') {
+    return fail('api-unavailable', 'The client composer API is not available.');
+  }
+  const api = reg.getInput('conversation:' + spec.sessionId);
+  if (!api || typeof api.setBlocks !== 'function' || typeof api.getDraft !== 'function' || typeof api.send !== 'function') {
+    return fail('input-not-registered', 'The target conversation input is not registered in the client.');
+  }
+  const draft0 = api.getDraft();
+  if (draft0.sessionId !== spec.sessionId) {
+    return fail('session-mismatch', 'The open conversation does not match the queue target.');
+  }
+  const textOf = (blocks) => (blocks || []).filter((b) => b && b.type === 'text').map((b) => b.text || '').join('');
+  if (textOf(draft0.content && draft0.content.blocks).trim().length > 0) {
+    return fail('composer-not-empty', 'The WorkBuddy composer already contains text; leaving it untouched.');
+  }
+  try {
+    for (const r of (draft0.references || [])) api.removeReference(r.id, 'user-dismiss');
+  } catch (e) {}
+  api.setBlocks([]);
+
+  // 1. Attach files through the client's own attachment provider (upload / inline).
+  const attachedIds = [];
+  for (const a of spec.attachments) {
+    if (typeof ctrl.Ky !== 'function') {
+      return fail('api-unavailable', 'The client attachment helper is not available.');
+    }
+    const bin = atob(a.b64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    const file = new File([arr], a.name, { type: a.mime || 'application/octet-stream' });
+    const got = [];
+    let ok = false;
+    try {
+      ok = await ctrl.Ky(api, [file], () => true, (b) => got.push(b));
+    } catch (e) {
+      return fail('attach-failed', 'Could not attach ' + a.name + ': ' + e);
+    }
+    if (!ok) return fail('attach-failed', 'Could not attach ' + a.name + '.');
+    const blockId = got[0] && got[0]._meta && got[0]._meta.blockId;
+    if (!blockId) return fail('attach-failed', 'The attachment block for ' + a.name + ' is missing.');
+    attachedIds.push(blockId);
+  }
+
+  // 2. Wait until every attachment finished processing.
+  let blocks = [];
+  const deadline = Date.now() + 180000;
+  if (attachedIds.length) {
+    for (;;) {
+      const d = api.getDraft();
+      blocks = (d.content && d.content.blocks) || [];
+      let pending = 0;
+      let failed = null;
+      for (const id of attachedIds) {
+        const b = blocks.find((x) => x && x._meta && x._meta.blockId === id);
+        if (!b) { pending++; continue; }
+        const st = b._meta.blockStatus;
+        if (st === 'failed') failed = b._meta.error || 'processing failed';
+        else if (st && st !== 'completed' && st !== 'done') pending++;
+      }
+      if (!pending) {
+        if (failed) return fail('attach-failed', 'An attachment failed to process: ' + failed);
+        break;
+      }
+      if (Date.now() > deadline) return fail('attach-timeout', 'Timed out waiting for the attachments to upload.');
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+  const blockById = {};
+  for (const b of blocks) {
+    const id = b && b._meta && b._meta.blockId;
+    if (id) blockById[id] = b;
+  }
+
+  // 3. Build the ordered document: text runs, attachments, message quotes.
+  const finalBlocks = [];
+  const refs = [];
+  for (const seg of spec.segments) {
+    if (seg.kind === 'text') {
+      const t = seg.text || '';
+      if (!t) continue;
+      const last = finalBlocks[finalBlocks.length - 1];
+      if (last && last.type === 'text') last.text = (last.text || '') + t;
+      else finalBlocks.push({ type: 'text', text: t });
+    } else if (seg.kind === 'attachment') {
+      const b = blockById[attachedIds[seg.index]];
+      if (!b) return fail('attach-missing', 'An attached file disappeared from the composer.');
+      finalBlocks.push(b);
+    } else if (seg.kind === 'quote') {
+      const q = spec.quotes[seg.index] || {};
+      const exact = q.exact || '';
+      const rid = 'message-quote-' + (crypto.randomUUID ? crypto.randomUUID() : (Date.now() + '-' + Math.random().toString(16).slice(2)));
+      const preview = exact.length > 30 ? exact.slice(0, 30) + '\u2026' : exact;
+      const meta = { kind: 'text', messageId: q.messageId || undefined, exact: exact };
+      if (typeof q.start === 'number') { meta.start = q.start; meta.end = q.end; }
+      const dmeta = {
+        blockId: rid, referenceId: rid, displayAsPhrase: true, displayAsContext: false,
+        displayText: preview, type: 'message-quote', messageQuote: true, messageQuoteKind: 'text',
+        messageQuoteReferenceId: rid, sourceMessageId: q.messageId || undefined, originalText: exact,
+      };
+      if (typeof q.start === 'number') { dmeta.messageQuoteStart = q.start; dmeta.messageQuoteEnd = q.end; }
+      const display = { type: 'resource_link', uri: 'message-quote://' + rid, name: preview, _meta: dmeta };
+      const cdata = exact.replace(/\]\]>/g, ']]]]><![CDATA[>');
+      const promptText = '<message_quote type="text"' + (q.messageId ? ' source_message_id="' + q.messageId + '"' : '') +
+        '> <original_text><![CDATA[' + cdata + ']]></original_text> </message_quote>';
+      refs.push({
+        id: rid, type: 'quote',
+        source: { kind: 'message', uri: q.messageId ? 'conversation-message://' + q.messageId : undefined, range: typeof q.start === 'number' ? { start: q.start, end: q.end } : undefined, raw: meta },
+        display: { preview: preview, title: exact, variant: 'message-quote-text' },
+        payload: { displayBlocks: [display], promptText: promptText, meta: { messageQuote: meta } },
+        behavior: { removable: true },
+        createdAt: Date.now(),
+      });
+      finalBlocks.push(display);
+    }
+  }
+  if (finalBlocks.length === 0) return fail('empty', 'Nothing to send.');
+
+  // 4. Place the document in the composer, then send it like the send button does.
+  api.setBlocks(finalBlocks);
+  for (const r of refs) api.addReference(r);
+  const check = api.getDraft();
+  const checkBlocks = (check.content && check.content.blocks) || [];
+  if (!textOf(checkBlocks).trim().length && !checkBlocks.some((b) => b && b.type !== 'text')) {
+    return fail('not-applied', 'The prompt could not be placed in the composer.');
+  }
+  if (refs.length && (check.references || []).length < refs.length) {
+    return fail('not-applied', 'The quoted reply could not be added to the composer.');
+  }
+  let res;
+  try {
+    res = await api.send();
+  } catch (e) {
+    return fail('send-failed', 'Sending failed: ' + e);
+  }
+  if (res && res.ok) return { ok: true, code: 'sent', blocks: finalBlocks.length, refs: refs.length };
+  const code = (res && (res.code || res.reason)) || 'send-failed';
+  return fail(code, 'The client did not send the prompt (' + code + ').');
+})()
+"#;
+
+fn rich_send_js(spec_json: &str) -> String {
+    RICH_SEND_JS.replace("__SPEC__", spec_json)
+}
+
+/// Send a queued prompt that carries attachments or quoted replies.
+pub fn send_parts(
+    parts: &[OutgoingPart],
+    session_id: &str,
+    port: u16,
+    timeout_secs: f64,
+    log: &mut dyn FnMut(&str),
+    edition: &str,
+) -> (bool, String) {
+    let rich = parts
+        .iter()
+        .any(|p| !matches!(p, OutgoingPart::Text(_)));
+    if !rich {
+        let text = parts
+            .iter()
+            .filter_map(|p| match p {
+                OutgoingPart::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return send_prompt_impl(&text, session_id, port, timeout_secs, log, edition, "queued prompt");
+    }
+    let (mut session, _probe) =
+        match connect_ready_session(session_id, port, timeout_secs, log, edition, false) {
+            Ok(found) => found,
+            Err(msg) => return (false, msg),
+        };
+    let spec = build_rich_spec(session_id, parts);
+    let spec_json = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".to_string());
+    let result = session.evaluate(&rich_send_js(&spec_json), true, timeout_secs.max(120.0));
+    session.close();
+    match result {
+        Ok(value) => {
+            if value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                (true, "Queued prompt sent.".to_string())
+            } else {
+                let code = value
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("send-failed");
+                let message = value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("The client refused to send the prompt.");
+                (false, format!("{message} [{code}]"))
+            }
+        }
+        Err(err) => (
+            false,
+            format!("Debug protocol error while sending the prompt: {err}"),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rich_spec_keeps_document_order_and_indexes() {
+        let parts = vec![
+            OutgoingPart::Text("first ".into()),
+            OutgoingPart::Attachment {
+                name: "note.txt".into(),
+                mime: "text/plain".into(),
+                data: b"hello".to_vec(),
+            },
+            OutgoingPart::Quote {
+                message_id: "m-1".into(),
+                exact: "quoted text".into(),
+                start: Some(3),
+                end: Some(14),
+            },
+            OutgoingPart::Text("after".into()),
+        ];
+        let spec = build_rich_spec("conv-9", &parts);
+        assert_eq!(spec["sessionId"], "conv-9");
+        let segs = spec["segments"].as_array().unwrap();
+        assert_eq!(segs.len(), 4);
+        assert_eq!(segs[0]["kind"], "text");
+        assert_eq!(segs[0]["text"], "first ");
+        assert_eq!(segs[1]["kind"], "attachment");
+        assert_eq!(segs[1]["index"], 0);
+        assert_eq!(segs[2]["kind"], "quote");
+        assert_eq!(segs[2]["index"], 0);
+        assert_eq!(segs[3]["kind"], "text");
+        let att = &spec["attachments"][0];
+        assert_eq!(att["name"], "note.txt");
+        assert_eq!(att["b64"], "aGVsbG8=");
+        let quote = &spec["quotes"][0];
+        assert_eq!(quote["messageId"], "m-1");
+        assert_eq!(quote["exact"], "quoted text");
+        assert_eq!(quote["start"], 3);
+        assert_eq!(quote["end"], 14);
+    }
+
+    #[test]
+    fn rich_send_js_embeds_the_spec() {
+        let spec = build_rich_spec("c1", &[OutgoingPart::Text("hi".into())]);
+        let js = rich_send_js(&serde_json::to_string(&spec).unwrap());
+        assert!(js.contains("\"sessionId\":\"c1\""));
+        assert!(js.contains("api.send()"));
+        assert!(js.contains("ctrl.Ky"));
+        assert!(!js.contains("__SPEC__"));
+    }
+
+    #[test]
+    fn messages_probe_selects_rendered_assistant_content() {
+        let js = MESSAGES_PROBE_JS.replace("__LIMIT__", "40");
+        assert!(js.contains("const limit = 40;"));
+        assert!(js.contains("data-assistant-content"));
+        assert!(js.contains("data-message-processing"));
+    }
 }

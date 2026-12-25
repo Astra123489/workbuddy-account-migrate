@@ -340,30 +340,223 @@ impl QuestApp {
     }
 
     // ----------------------------------------------------------- prompt queue
+    /// Composer document trimmed for queueing: empty text segments dropped,
+    /// adjacent text segments joined.
+    pub(super) fn normalized_queue_segments(&self) -> Vec<prompt_queue::Segment> {
+        let mut out: Vec<prompt_queue::Segment> = Vec::new();
+        for seg in &self.queue_segments {
+            match seg {
+                prompt_queue::Segment::Text { text } => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match out.last_mut() {
+                        Some(prompt_queue::Segment::Text { text: prev }) => {
+                            prev.push('\n');
+                            prev.push_str(trimmed);
+                        }
+                        _ => out.push(prompt_queue::Segment::text(trimmed)),
+                    }
+                }
+                other => out.push(other.clone()),
+            }
+        }
+        out
+    }
+
+    /// Insert chips (attachments / quotes) at the end of the composer document,
+    /// keeping the trailing empty text segment as the "cursor at the end".
+    pub(super) fn insert_queue_segments(&mut self, new_segments: Vec<prompt_queue::Segment>) {
+        if new_segments.is_empty() {
+            return;
+        }
+        let n = self.queue_segments.len();
+        let insert_at = if n > 0
+            && matches!(&self.queue_segments[n - 1], prompt_queue::Segment::Text { text } if text.trim().is_empty())
+        {
+            n - 1
+        } else {
+            n
+        };
+        for (k, seg) in new_segments.into_iter().enumerate() {
+            self.queue_segments.insert(insert_at + k, seg);
+        }
+        if !matches!(
+            self.queue_segments.last(),
+            Some(prompt_queue::Segment::Text { .. })
+        ) {
+            self.queue_segments
+                .push(prompt_queue::Segment::text(String::new()));
+        }
+    }
+
     pub(super) fn add_queue_prompt(&mut self) {
-        let draft = std::mem::take(&mut self.queue_draft);
-        if draft.trim().is_empty() {
-            self.queue_draft = draft;
+        let segments = self.normalized_queue_segments();
+        if segments.is_empty() {
+            return;
+        }
+        let preview_text = {
+            let joined = segments
+                .iter()
+                .filter_map(|s| match s {
+                    prompt_queue::Segment::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if joined.trim().is_empty() {
+                "(attachments / quotes only)".to_string()
+            } else {
+                joined
+            }
+        };
+        // Copy attached files into Quest's own folder first, so the queued
+        // prompt keeps working if the original file is moved or deleted.
+        let dir = prompt_queue::new_attachment_dir();
+        let mut stored: Vec<prompt_queue::Segment> = Vec::new();
+        let mut copy_error: Option<String> = None;
+        for (k, seg) in segments.iter().enumerate() {
+            match seg {
+                prompt_queue::Segment::Attachment {
+                    name,
+                    mime,
+                    size,
+                    path,
+                } => {
+                    let dest = dir.join(format!("{}_{}", k, prompt_queue::safe_file_name(name)));
+                    let copied = std::fs::create_dir_all(&dir)
+                        .and_then(|_| std::fs::copy(path, &dest).map(|_| ()));
+                    match copied {
+                        Ok(()) => stored.push(prompt_queue::Segment::Attachment {
+                            name: name.clone(),
+                            mime: mime.clone(),
+                            size: *size,
+                            path: dest.to_string_lossy().into_owned(),
+                        }),
+                        Err(err) => {
+                            copy_error = Some(format!("Could not copy {name} into the queue: {err}"));
+                            break;
+                        }
+                    }
+                }
+                other => stored.push(other.clone()),
+            }
+        }
+        if let Some(err) = copy_error {
+            let _ = std::fs::remove_dir_all(&dir);
+            self.push_toast(ToastKind::Error, "Prompt not queued", err);
             return;
         }
         let mut added: Option<String> = None;
         self.queue.update(|s| {
-            added = s.add(&draft);
+            added = s.add_parts(stored.clone());
         });
-        if let Some(id) = added {
-            let pending = self.queue.snapshot().pending_count();
-            self.push_log(format!(
-                "Queued prompt {id}: {}",
-                truncate(draft.trim(), 60)
-            ));
-            self.push_toast(
-                ToastKind::Success,
-                "Prompt queued",
-                format!("{pending} pending in the queue."),
-            );
-        } else {
-            self.queue_draft = draft;
+        let Some(id) = added else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        self.queue_segments = vec![prompt_queue::Segment::text(String::new())];
+        let pending = self.queue.snapshot().pending_count();
+        let (files, quotes) = stored.iter().fold((0usize, 0usize), |(f, q), seg| match seg {
+            prompt_queue::Segment::Attachment { .. } => (f + 1, q),
+            prompt_queue::Segment::Quote { .. } => (f, q + 1),
+            _ => (f, q),
+        });
+        let mut extras: Vec<String> = Vec::new();
+        if files > 0 {
+            extras.push(format!("{files} file(s)"));
         }
+        if quotes > 0 {
+            extras.push(format!("{quotes} quoted repl{}", if quotes == 1 { "y" } else { "ies" }));
+        }
+        let suffix = if extras.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", extras.join(", "))
+        };
+        self.push_log(format!(
+            "Queued prompt {id}{suffix}: {}",
+            truncate(&preview_text, 60)
+        ));
+        self.push_toast(
+            ToastKind::Success,
+            "Prompt queued",
+            format!("{pending} pending in the queue."),
+        );
+    }
+
+    /// Open the native file picker for attaching text files / images.
+    pub(super) fn pick_queue_files(&mut self) {
+        if self.queue_files_picking {
+            return;
+        }
+        self.queue_files_picking = true;
+        self.spawn(|tx| {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let script = r#"Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Attach files to the queued prompt'; $d.Multiselect = $true; $d.Filter = 'Text and images|*.txt;*.md;*.markdown;*.csv;*.tsv;*.json;*.log;*.xml;*.yaml;*.yml;*.ini;*.cfg;*.toml;*.py;*.rs;*.go;*.js;*.ts;*.tsx;*.jsx;*.html;*.css;*.sql;*.sh;*.ps1;*.bat;*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp|Images|*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp|All files|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $d.FileNames | ForEach-Object { Write-Output $_ } }"#;
+                let picked: Vec<String> = std::process::Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-STA",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        script,
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .ok()
+                    .filter(|out| out.status.success())
+                    .map(|out| {
+                        String::from_utf8_lossy(&out.stdout)
+                            .lines()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let _ = tx.send(Msg::QueueFilesPicked(picked));
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = tx.send(Msg::QueueFilesPicked(Vec::new()));
+            }
+        });
+    }
+
+    /// Read the replies rendered in the open WorkBuddy chat for "Add to conversation".
+    pub(super) fn refresh_queue_quotes(&mut self) {
+        if self.queue_quote_loading {
+            return;
+        }
+        self.queue_quote_loading = true;
+        self.queue_quote_error = None;
+        let port = self.router_cfg.debug_port;
+        self.spawn(move |tx| {
+            let result = client_control::probe_messages(port, 40);
+            let _ = tx.send(Msg::QueueQuoteCandidates(result));
+        });
+    }
+
+    pub(super) fn add_queue_quote(&mut self, message: &client_control::ConversationMessage) {
+        let seg = prompt_queue::Segment::Quote {
+            message_id: message.message_id.clone(),
+            exact: message.text.clone(),
+            start: Some(message.start),
+            end: Some(message.end),
+            conversation_id: self.queue_quote_conversation.clone(),
+        };
+        self.insert_queue_segments(vec![seg]);
+        self.queue_quote_open = false;
+        self.push_log(format!(
+            "Quoted a reply in the queued prompt: {}",
+            truncate(&message.preview, 70)
+        ));
     }
 
     pub(super) fn start_queue(&mut self) {

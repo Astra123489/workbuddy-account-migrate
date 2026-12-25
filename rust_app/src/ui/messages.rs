@@ -589,6 +589,53 @@ impl QuestApp {
                     self.push_log("Folder picker closed without choosing a directory.");
                 }
             }
+            Msg::QueueFilesPicked(paths) => {
+                self.queue_files_picking = false;
+                if paths.is_empty() {
+                    self.push_log("File picker closed without choosing a file.");
+                } else {
+                    let mut added = Vec::new();
+                    for path in paths {
+                        match prompt_queue::attachment_from_path(&path) {
+                            Ok(seg) => added.push(seg),
+                            Err(err) => self.push_toast(
+                                ToastKind::Error,
+                                "Attachment skipped",
+                                err,
+                            ),
+                        }
+                    }
+                    if !added.is_empty() {
+                        let names: Vec<String> = added
+                            .iter()
+                            .map(|s| match s {
+                                prompt_queue::Segment::Attachment { name, .. } => name.clone(),
+                                _ => String::new(),
+                            })
+                            .collect();
+                        let n = added.len();
+                        self.insert_queue_segments(added);
+                        self.push_log(format!(
+                            "Attached {n} file(s) to the prompt: {}",
+                            names.join(", ")
+                        ));
+                    }
+                }
+            }
+            Msg::QueueQuoteCandidates(result) => {
+                self.queue_quote_loading = false;
+                match result {
+                    Ok(found) => {
+                        self.queue_quote_conversation = found.conversation_id;
+                        self.queue_quote_msgs = found.messages;
+                        self.queue_quote_error = None;
+                    }
+                    Err(err) => {
+                        self.queue_quote_msgs.clear();
+                        self.queue_quote_error = Some(err);
+                    }
+                }
+            }
         }
     }
 }
