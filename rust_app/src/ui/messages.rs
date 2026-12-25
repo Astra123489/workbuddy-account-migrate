@@ -622,6 +622,67 @@ impl QuestApp {
                     }
                 }
             }
+            Msg::QueueDraftImported(result) => {
+                self.queue_import_busy = false;
+                match result {
+                    Ok(taken) => {
+                        let draft = prompt_queue::RawDraft {
+                            composer: taken.composer,
+                            blocks: taken.blocks,
+                            references: taken.references,
+                        };
+                        let (files, quotes) = draft.counts();
+                        let preview = draft.text_preview();
+                        let mut added: Option<String> = None;
+                        self.queue.update(|s| {
+                            added = s.add_raw_draft(draft);
+                        });
+                        if let Some(id) = added {
+                            let pending = self.queue.snapshot().pending_count();
+                            let mut extras: Vec<String> = Vec::new();
+                            if files > 0 {
+                                extras.push(format!("{files} file(s)"));
+                            }
+                            if quotes > 0 {
+                                extras.push(format!(
+                                    "{quotes} quoted repl{}",
+                                    if quotes == 1 { "y" } else { "ies" }
+                                ));
+                            }
+                            let suffix = if extras.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [{}]", extras.join(", "))
+                            };
+                            let shown = if preview.trim().is_empty() {
+                                "(attachments / quotes only)".to_string()
+                            } else {
+                                truncate(preview.trim(), 60)
+                            };
+                            self.push_log(format!(
+                                "Queued prompt {id}{suffix} copied from WorkBuddy's prompt box: {shown}"
+                            ));
+                            self.push_toast(
+                                ToastKind::Success,
+                                "Copied from WorkBuddy",
+                                format!(
+                                    "{pending} pending in the queue. WorkBuddy's prompt box was cleared."
+                                ),
+                            );
+                        } else {
+                            self.push_toast(
+                                ToastKind::Error,
+                                "Nothing copied",
+                                "WorkBuddy's prompt box was empty.".to_string(),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.push_log(format!("Copy from WorkBuddy failed: {err}"));
+                        self.push_toast(ToastKind::Error, "Copy from WorkBuddy failed", err);
+                    }
+                }
+            }
             Msg::QueueQuoteCandidates(result) => {
                 self.queue_quote_loading = false;
                 match result {

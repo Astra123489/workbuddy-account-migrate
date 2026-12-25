@@ -51,6 +51,7 @@ impl QuestApp {
         let mut remove_id: Option<String> = None;
         let mut restart_clicked = false;
         let mut attach_clicked = false;
+        let mut import_clicked = false;
         let mut quote_clicked = false;
         let mut refresh_quotes = false;
         let mut close_quotes = false;
@@ -297,7 +298,7 @@ impl QuestApp {
                 Icon::Plus,
                 BLUE,
                 "Add a prompt",
-                "Prompts stay in Quest's queue until the previous one completes. Like WorkBuddy's own composer, attached files and quoted replies sit inline in the prompt text: hover a chip for its remove cross, drag it anywhere in the text.",
+                "Write the prompt here (inline chips: hover to remove, drag to move) or write it in WorkBuddy's own prompt box and press Copy from WorkBuddy to move it into the queue with all its attachments and quotes.",
             );
             ui.add_space(6.0);
 
@@ -323,6 +324,22 @@ impl QuestApp {
             let can_add = !self.normalized_queue_segments().is_empty();
             let has_content = can_add;
             ui.horizontal_wrapped(|ui| {
+                if btn_icon(
+                    ui,
+                    Icon::Download,
+                    if self.queue_import_busy {
+                        "Copying..."
+                    } else {
+                        "Copy from WorkBuddy"
+                    },
+                    ButtonKind::Secondary,
+                    !self.queue_import_busy,
+                )
+                .on_hover_text("Write the prompt in WorkBuddy's own prompt box (text, attachments, Add to conversation quotes, any order), then click here to move it into Quest's queue. WorkBuddy's prompt box is cleared.")
+                .clicked()
+                {
+                    import_clicked = true;
+                }
                 if btn_icon(
                     ui,
                     Icon::File,
@@ -562,6 +579,9 @@ impl QuestApp {
         });
 
         // ----------------------------------------------------------- actions
+        if import_clicked {
+            self.import_queue_prompt_from_workbuddy();
+        }
         if attach_clicked {
             self.pick_queue_files();
         }

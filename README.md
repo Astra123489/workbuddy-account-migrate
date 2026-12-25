@@ -1125,6 +1125,24 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.4.2 (2026-12-25)
+
+- **Copy from WorkBuddy**: write the prompt in WorkBuddy's own prompt box —
+  with its native attachments, "Add to conversation" quotes, drag ordering and
+  anything else the client supports — then press **Copy from WorkBuddy** in the
+  Prompt Queue tab. Quest reads the client's draft (blocks + message-quote
+  references) through the debug port, queues it verbatim, and clears
+  WorkBuddy's prompt box so the queue can drive it. When the queued prompt is
+  sent, the captured blocks and references are replayed into the target
+  conversation's composer unchanged (`setBlocks` + `addReference` + the
+  client's own send action), so the message is exactly what you composed in
+  WorkBuddy. The in-Quest composer (inline chips) remains as the fallback for
+  writing prompts without the client.
+  - Queue items captured this way show the text preview plus file / quoted
+    reply badges and the note "Copied from WorkBuddy's composer (...)".
+  - Errors are reported as toasts/log lines (debug port not reachable, prompt
+    box empty, attachment still processing, ...).
+
 #### WorkBuddy Quest 1.4.1 (2026-12-25)
 
 - **Prompt Queue composer now matches WorkBuddy's composer layout**: the

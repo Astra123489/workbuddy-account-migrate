@@ -253,6 +253,66 @@ pub fn safe_file_name(name: &str) -> String {
     }
 }
 
+/// A composer draft captured verbatim from WorkBuddy's own prompt box
+/// ("Copy from WorkBuddy"): the client's draft blocks and message-quote
+/// references, replayed into the composer unchanged when the prompt is sent.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RawDraft {
+    /// Composer the draft came from (conversation id, or `__home__:...` for a
+    /// new-task composer).
+    #[serde(default)]
+    pub composer: String,
+    /// Draft blocks exactly as WorkBuddy's composer holds them (text, images
+    /// with inline data, file blocks, quote display blocks, ...).
+    #[serde(default)]
+    pub blocks: Vec<serde_json::Value>,
+    /// Message-quote references (the "Add to conversation" chips).
+    #[serde(default)]
+    pub references: Vec<serde_json::Value>,
+}
+
+impl RawDraft {
+    /// True when the draft has no text and no attachments/quotes.
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty() && self.references.is_empty()
+    }
+
+    /// Plain text of the draft's text blocks, for previews.
+    pub fn text_preview(&self) -> String {
+        self.blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn is_quote_block(block: &serde_json::Value) -> bool {
+        block
+            .get("_meta")
+            .and_then(|m| m.get("messageQuote"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    /// (attachments, quoted replies) in the draft.
+    pub fn counts(&self) -> (usize, usize) {
+        let mut files = 0usize;
+        for b in &self.blocks {
+            let ty = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if ty == "image" || (ty == "resource_link" && !Self::is_quote_block(b)) {
+                files += 1;
+            }
+        }
+        let quotes = if self.references.is_empty() {
+            self.blocks.iter().filter(|b| Self::is_quote_block(b)).count()
+        } else {
+            self.references.len()
+        };
+        (files, quotes)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueItem {
     pub id: String,
@@ -270,20 +330,35 @@ pub struct QueueItem {
     /// queued before rich prompts existed: those send `text` alone.
     #[serde(default)]
     pub segments: Vec<Segment>,
+    /// Draft captured verbatim from WorkBuddy's composer ("Copy from
+    /// WorkBuddy"). When set, the prompt is sent by replaying these blocks and
+    /// references instead of rebuilding them from `segments`.
+    #[serde(default)]
+    pub raw_draft: Option<RawDraft>,
 }
 
 impl QueueItem {
     /// Ordered parts to deliver to the client.
     pub fn parts(&self) -> Vec<Segment> {
-        if self.segments.is_empty() {
+        if self.raw_draft.is_some() {
+            Vec::new()
+        } else if self.segments.is_empty() {
             vec![Segment::text(self.text.clone())]
         } else {
             self.segments.clone()
         }
     }
 
+    /// True for items captured from WorkBuddy's composer.
+    pub fn is_raw_draft(&self) -> bool {
+        self.raw_draft.is_some()
+    }
+
     /// (attachments, quotes) counts for badges and summaries.
     pub fn rich_counts(&self) -> (usize, usize) {
+        if let Some(raw) = &self.raw_draft {
+            return raw.counts();
+        }
         let parts = self.parts();
         let files = parts
             .iter()
@@ -403,6 +478,42 @@ impl QueueState {
             updated_ms: now,
             note: String::new(),
             segments: cleaned,
+            raw_draft: None,
+        });
+        Some(id)
+    }
+
+    /// Queue a draft captured verbatim from WorkBuddy's own composer.
+    pub fn add_raw_draft(&mut self, draft: RawDraft) -> Option<String> {
+        if draft.is_empty() {
+            return None;
+        }
+        let text = draft.text_preview();
+        self.next_seq = self.next_seq.saturating_add(1);
+        let id = format!("q{}", self.next_seq);
+        let now = now_ms();
+        let (files, quotes) = draft.counts();
+        let note = if files == 0 && quotes == 0 {
+            "Copied from WorkBuddy's composer.".to_string()
+        } else {
+            let mut bits: Vec<String> = Vec::new();
+            if files > 0 {
+                bits.push(format!("{files} file(s)"));
+            }
+            if quotes > 0 {
+                bits.push(format!("{quotes} quoted repl{}", if quotes == 1 { "y" } else { "ies" }));
+            }
+            format!("Copied from WorkBuddy's composer ({}).", bits.join(", "))
+        };
+        self.items.push(QueueItem {
+            id: id.clone(),
+            text,
+            status: ItemStatus::Pending,
+            created_ms: now,
+            updated_ms: now,
+            note,
+            segments: Vec::new(),
+            raw_draft: Some(draft),
         });
         Some(id)
     }
@@ -990,16 +1101,27 @@ fn worker_main(
             set_queue_owns_turn(true);
             send_log(events, format!("Sending prompt {}...", next.id));
             let mut log_cb = |line: &str| send_log(events, line.to_string());
-            let (ok, msg) = match outgoing_parts(&next) {
-                Ok(parts) => client_control::send_parts(
-                    &parts,
+            let (ok, msg) = if let Some(raw) = next.raw_draft.clone() {
+                client_control::send_raw_draft(
+                    &raw,
                     &session_id,
                     port,
                     180.0,
                     &mut log_cb,
                     edition.as_str(),
-                ),
-                Err(err) => (false, err),
+                )
+            } else {
+                match outgoing_parts(&next) {
+                    Ok(parts) => client_control::send_parts(
+                        &parts,
+                        &session_id,
+                        port,
+                        180.0,
+                        &mut log_cb,
+                        edition.as_str(),
+                    ),
+                    Err(err) => (false, err),
+                }
             };
             if !ok {
                 let reason = format!("Could not send prompt {}: {msg}", next.id);
@@ -1391,6 +1513,7 @@ mod tests {
                 size: 1,
                 path: tmp.path().join("gone.txt").to_string_lossy().into_owned(),
             }],
+            raw_draft: None,
         };
         let err = outgoing_parts(&missing).unwrap_err();
         assert!(err.contains("gone.txt"), "{err}");
@@ -1406,6 +1529,44 @@ mod tests {
         assert_eq!(safe_file_name("  .. "), "file");
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2.0 KB");
+    }
+
+    #[test]
+    fn add_raw_draft_keeps_blocks_references_and_counts() {
+        let draft = RawDraft {
+            composer: "conv-1".into(),
+            blocks: vec![
+                serde_json::json!({"type": "text", "text": "Please review "}),
+                serde_json::json!({"type": "resource_link", "name": "note.txt", "uri": "file:///C:/tmp/note.txt",
+                    "_meta": {"blockId": "b1", "attachmentTransport": "local", "blockStatus": "completed"}}),
+                serde_json::json!({"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo=",
+                    "_meta": {"blockId": "b2", "filename": "shot.png", "attachmentTransport": "local", "blockStatus": "completed"}}),
+                serde_json::json!({"type": "resource_link", "uri": "message-quote://r1", "name": "quoted",
+                    "_meta": {"messageQuote": true, "messageQuoteKind": "text", "blockId": "r1"}}),
+                serde_json::json!({"type": "text", "text": "thanks"}),
+            ],
+            references: vec![serde_json::json!({"id": "r1", "type": "quote"})],
+        };
+        let mut state = QueueState::default();
+        assert!(state.add_raw_draft(RawDraft::default()).is_none());
+        let id = state.add_raw_draft(draft).unwrap();
+        let item = state.items.iter().find(|i| i.id == id).unwrap();
+        assert!(item.is_raw_draft());
+        assert_eq!(item.text, "Please review \nthanks");
+        assert_eq!(item.rich_counts(), (2, 1));
+        assert!(item.rich_summary().contains("2 files"));
+        assert!(item.rich_summary().contains("1 quoted reply"));
+        assert!(item.parts().is_empty(), "raw drafts are not rebuilt from segments");
+        assert!(item.note.contains("Copied from WorkBuddy"));
+        // round-trips through the queue file
+        let encoded = serde_json::to_string(&state).unwrap();
+        let back: QueueState = serde_json::from_str(&encoded).unwrap();
+        let item = back.items.iter().find(|i| i.id == id).unwrap();
+        let raw = item.raw_draft.as_ref().unwrap();
+        assert_eq!(raw.composer, "conv-1");
+        assert_eq!(raw.blocks.len(), 5);
+        assert_eq!(raw.references.len(), 1);
+        assert_eq!(raw.blocks[1]["_meta"]["blockId"], "b1");
     }
 
     #[test]

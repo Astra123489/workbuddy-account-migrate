@@ -1130,6 +1130,238 @@ pub fn send_parts(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Copy from WorkBuddy: take the draft out of the client's own prompt box and
+// replay it into the target conversation when the queued prompt is sent.
+// ---------------------------------------------------------------------------
+
+/// Draft captured from WorkBuddy's own prompt box.
+#[derive(Debug, Clone)]
+pub struct TakenDraft {
+    /// Registry name of the composer it came from (`conversation:<id>` or
+    /// `home-new-task-input`).
+    pub composer: String,
+    pub session_id: String,
+    pub blocks: Vec<Value>,
+    pub references: Vec<Value>,
+}
+
+const TAKE_DRAFT_JS: &str = r#"
+(async () => {
+  const base = location.href.slice(0, location.href.lastIndexOf('/') + 1);
+  let m;
+  try {
+    m = await import(base + 'assets/src-DVx5CbQa.js');
+  } catch (e) {
+    return { ok: false, code: 'api-unavailable', message: 'The client composer API could not be loaded: ' + e };
+  }
+  const reg = m && m.V;
+  if (!reg || typeof reg.list !== 'function' || typeof reg.getInput !== 'function') {
+    return { ok: false, code: 'api-unavailable', message: 'The client composer API is not available.' };
+  }
+  const names = reg.list();
+  const conv = names.find((n) => n.startsWith('conversation:'));
+  const name = conv || names.find((n) => n === 'home-new-task-input') || names[0];
+  if (!name) {
+    return { ok: false, code: 'no-composer', message: 'No WorkBuddy prompt box is open.' };
+  }
+  const api = reg.getInput(name);
+  if (!api || typeof api.getDraft !== 'function') {
+    return { ok: false, code: 'no-composer', message: 'No WorkBuddy prompt box is open.' };
+  }
+  const draft = api.getDraft();
+  const blocks = ((draft && draft.content && draft.content.blocks) || []).filter(
+    (b) => b && !(b.type === 'text' && !String(b.text || '').trim())
+  );
+  const references = (draft && draft.references) || [];
+  if (!blocks.length && !references.length) {
+    return { ok: false, code: 'empty', message: 'The WorkBuddy prompt box is empty.' };
+  }
+  const pending = blocks.some((b) => b._meta && b._meta.blockStatus && b._meta.blockStatus !== 'completed' && b._meta.blockStatus !== 'done');
+  if (pending) {
+    return { ok: false, code: 'processing', message: 'WorkBuddy is still processing an attachment; wait a moment and copy again.' };
+  }
+  // Move the prompt into Quest's queue: clear the client's composer so the
+  // queue can drive it without leftovers.
+  try {
+    api.setBlocks([]);
+    for (const r of references) {
+      if (r && r.id) api.removeReference(r.id, 'user-dismiss');
+    }
+  } catch (e) {}
+  return {
+    ok: true,
+    composer: name,
+    sessionId: (draft && draft.sessionId) || '',
+    blocks: blocks,
+    references: references,
+  };
+})()
+"#;
+
+/// Take the draft currently in WorkBuddy's prompt box (text, attachments,
+/// quoted replies, in the client's own order) and clear the box.
+pub fn take_composer_draft(port: u16) -> Result<TakenDraft, String> {
+    let page = cdp::wait_for_page(port, 0.8, 0.2).ok_or_else(|| {
+        "WorkBuddy's debug endpoint is not reachable. Open the chat whose prompt box you want to copy, or use 'Restart client with automation' in the Prompt Queue tab (or start WorkBuddy with WORKBUDDY_REMOTE_DEBUGGING_PORT=9333)."
+            .to_string()
+    })?;
+    let Some(ws_url) = page
+        .get("webSocketDebuggerUrl")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return Err("The client debug endpoint did not expose a page.".to_string());
+    };
+    let mut session = CDPSession::new(&ws_url, 8.0)
+        .map_err(|e| format!("Could not connect to the client debug endpoint: {e}"))?;
+    let _ = session.call("Runtime.enable", None, 8.0);
+    let value = session.evaluate(TAKE_DRAFT_JS, true, 25.0);
+    session.close();
+    let value = value.map_err(|e| format!("Could not read the WorkBuddy prompt box: {e}"))?;
+    if !value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        let code = value
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("copy-failed");
+        let message = value
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Could not copy the WorkBuddy prompt box.");
+        return Err(format!("{message} [{code}]"));
+    }
+    let blocks = value
+        .get("blocks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let references = value
+        .get("references")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if blocks.is_empty() && references.is_empty() {
+        return Err("The WorkBuddy prompt box is empty.".to_string());
+    }
+    Ok(TakenDraft {
+        composer: value
+            .get("composer")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        session_id: value
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        blocks,
+        references,
+    })
+}
+
+const RAW_SEND_JS: &str = r#"
+(async () => {
+  const base = location.href.slice(0, location.href.lastIndexOf('/') + 1);
+  const spec = __SPEC__;
+  const fail = (code, message) => ({ ok: false, code: code, message: message || code });
+  let m;
+  try {
+    m = await import(base + 'assets/src-DVx5CbQa.js');
+  } catch (e) {
+    return fail('api-unavailable', 'The client composer API could not be loaded: ' + e);
+  }
+  const reg = m && m.V;
+  if (!reg || typeof reg.getInput !== 'function') {
+    return fail('api-unavailable', 'The client composer API is not available.');
+  }
+  const api = reg.getInput('conversation:' + spec.sessionId);
+  if (!api || typeof api.setBlocks !== 'function' || typeof api.getDraft !== 'function' || typeof api.send !== 'function') {
+    return fail('input-not-registered', 'The target conversation input is not registered in the client.');
+  }
+  const draft0 = api.getDraft();
+  if (draft0.sessionId !== spec.sessionId) {
+    return fail('session-mismatch', 'The open conversation does not match the queue target.');
+  }
+  const textOf = (blocks) => (blocks || []).filter((b) => b && b.type === 'text').map((b) => b.text || '').join('');
+  if (textOf(draft0.content && draft0.content.blocks).trim().length > 0) {
+    return fail('composer-not-empty', 'The WorkBuddy composer already contains text; leaving it untouched.');
+  }
+  try {
+    for (const r of (draft0.references || [])) api.removeReference(r.id, 'user-dismiss');
+  } catch (e) {}
+  api.setBlocks(spec.blocks || []);
+  for (const r of (spec.references || [])) {
+    try { api.addReference(r); } catch (e) {}
+  }
+  const check = api.getDraft();
+  const checkBlocks = (check.content && check.content.blocks) || [];
+  if (!textOf(checkBlocks).trim().length && !checkBlocks.some((b) => b && b.type !== 'text')) {
+    return fail('not-applied', 'The prompt could not be placed in the composer.');
+  }
+  let res;
+  try {
+    res = await api.send();
+  } catch (e) {
+    return fail('send-failed', 'Sending failed: ' + e);
+  }
+  if (res && res.ok) {
+    return { ok: true, code: 'sent', blocks: checkBlocks.length, refs: (check.references || []).length };
+  }
+  const code = (res && (res.code || res.reason)) || 'send-failed';
+  return fail(code, 'The client did not send the prompt (' + code + ').');
+})()
+"#;
+
+/// Replay a draft captured from WorkBuddy's own prompt box into the target
+/// conversation and send it through the client's send action.
+pub fn send_raw_draft(
+    draft: &crate::prompt_queue::RawDraft,
+    session_id: &str,
+    port: u16,
+    timeout_secs: f64,
+    log: &mut dyn FnMut(&str),
+    edition: &str,
+) -> (bool, String) {
+    if draft.is_empty() {
+        return (false, "The captured prompt is empty.".to_string());
+    }
+    let (mut session, _probe) =
+        match connect_ready_session(session_id, port, timeout_secs, log, edition, false) {
+            Ok(found) => found,
+            Err(msg) => return (false, msg),
+        };
+    let spec = json!({
+        "sessionId": session_id,
+        "blocks": draft.blocks,
+        "references": draft.references,
+    });
+    let spec_json = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".to_string());
+    let js = RAW_SEND_JS.replace("__SPEC__", &spec_json);
+    let result = session.evaluate(&js, true, timeout_secs.max(120.0));
+    session.close();
+    match result {
+        Ok(value) => {
+            if value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                (true, "Queued prompt sent.".to_string())
+            } else {
+                let code = value
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("send-failed");
+                let message = value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("The client refused to send the prompt.");
+                (false, format!("{message} [{code}]"))
+            }
+        }
+        Err(err) => (
+            false,
+            format!("Debug protocol error while sending the prompt: {err}"),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1180,6 +1412,33 @@ mod tests {
         assert!(js.contains("api.send()"));
         assert!(js.contains("ctrl.Ky"));
         assert!(!js.contains("__SPEC__"));
+    }
+
+    #[test]
+    fn raw_send_js_embeds_blocks_and_references() {
+        let draft = crate::prompt_queue::RawDraft {
+            composer: "conversation:abc".into(),
+            blocks: vec![json!({"type": "text", "text": "hi"})],
+            references: vec![json!({"id": "r1"})],
+        };
+        let spec = json!({"sessionId": "abc", "blocks": draft.blocks, "references": draft.references});
+        let js = RAW_SEND_JS.replace("__SPEC__", &serde_json::to_string(&spec).unwrap());
+        assert!(js.contains("\"sessionId\":\"abc\""));
+        assert!(js.contains("\"references\":[{\"id\":\"r1\"}]"));
+        assert!(js.contains("api.setBlocks(spec.blocks"));
+        assert!(js.contains("api.addReference(r)"));
+        assert!(js.contains("api.send()"));
+        assert!(!js.contains("__SPEC__"));
+    }
+
+    #[test]
+    fn take_draft_js_prefers_the_conversation_composer() {
+        assert!(TAKE_DRAFT_JS.contains("startsWith('conversation:')"));
+        assert!(TAKE_DRAFT_JS.contains("home-new-task-input"));
+        assert!(TAKE_DRAFT_JS.contains("api.getDraft()"));
+        assert!(TAKE_DRAFT_JS.contains("api.setBlocks([])"));
+        assert!(TAKE_DRAFT_JS.contains("removeReference"));
+        assert!(TAKE_DRAFT_JS.contains("blockStatus"));
     }
 
     #[test]

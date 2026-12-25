@@ -174,6 +174,7 @@ pub(super) enum Msg {
     FolderPicked(Option<String>),
     QueueFilesPicked(Vec<String>),
     QueueQuoteCandidates(Result<client_control::ConversationMessages, String>),
+    QueueDraftImported(Result<client_control::TakenDraft, String>),
     Update(UpdateEvent),
 }
 
@@ -382,6 +383,8 @@ pub struct QuestApp {
     queue_quote_msgs: Vec<client_control::ConversationMessage>,
     queue_quote_error: Option<String>,
     queue_quote_conversation: String,
+    /// True while "Copy from WorkBuddy" is reading the client's prompt box.
+    queue_import_busy: bool,
 
     // Process card
     process_running: bool,
@@ -506,6 +509,7 @@ impl QuestApp {
             queue_quote_msgs: Vec::new(),
             queue_quote_error: None,
             queue_quote_conversation: String::new(),
+            queue_import_busy: false,
             process_running: false,
             process_count: 0,
             process_names: Vec::new(),

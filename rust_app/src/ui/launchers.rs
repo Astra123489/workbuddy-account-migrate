@@ -539,6 +539,20 @@ impl QuestApp {
         });
     }
 
+    /// Copy the draft currently in WorkBuddy's own prompt box (text,
+    /// attachments, quoted replies, in the client's order) into the queue.
+    pub(super) fn import_queue_prompt_from_workbuddy(&mut self) {
+        if self.queue_import_busy {
+            return;
+        }
+        self.queue_import_busy = true;
+        let port = self.router_cfg.debug_port;
+        self.spawn(move |tx| {
+            let result = client_control::take_composer_draft(port);
+            let _ = tx.send(Msg::QueueDraftImported(result));
+        });
+    }
+
     /// Read the replies rendered in the open WorkBuddy chat for "Add to conversation".
     pub(super) fn refresh_queue_quotes(&mut self) {
         if self.queue_quote_loading {
