@@ -2,10 +2,9 @@
 //! at a time, resume through quota interruptions with the auto router, and
 //! pause when the user cancels a running prompt.
 //!
-//! The prompt composer mirrors WorkBuddy's own composer: an ordered document of
-//! text, attached files (text files, PNGs, ...) and quoted replies ("Add to
-//! conversation").  Chips can be moved before/after neighbouring blocks and
-//! removed, and are delivered to the client's composer in that same order.
+//! The prompt composer mirrors WorkBuddy's own composer: one text flow with
+//! chips (attached files, quoted replies) embedded inline in the text, moved
+//! by dragging and removed by hovering the chip's cross.
 
 use super::*;
 
@@ -17,143 +16,6 @@ fn queue_status_color(status: prompt_queue::ItemStatus) -> Color32 {
         prompt_queue::ItemStatus::Cancelled => BLUE,
         prompt_queue::ItemStatus::Failed => DANGER,
     }
-}
-
-enum ChipAction {
-    Left(usize),
-    Right(usize),
-    Remove(usize),
-}
-
-#[derive(Clone, Copy)]
-enum ChipGlyph {
-    Left,
-    Right,
-    Remove,
-}
-
-/// Small painted control on a composer chip (chevron left / right, or cross).
-fn chip_button(ui: &mut Ui, glyph: ChipGlyph, tip: &str, enabled: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(17.0, 17.0), egui::Sense::click());
-    let hovered = enabled && resp.hovered();
-    let color = if !enabled {
-        NORI_TEXT_FAINT
-    } else if hovered {
-        TEXT
-    } else {
-        TEXT_SOFT
-    };
-    if hovered {
-        ui.painter().rect_filled(
-            rect,
-            egui::CornerRadius::same(4),
-            NORI_RAISED_HOVER,
-        );
-    }
-    let c = rect.center();
-    let w = 1.4;
-    let stroke = egui::Stroke::new(w, color);
-    match glyph {
-        ChipGlyph::Left => {
-            ui.painter().add(egui::Shape::line(
-                vec![
-                    egui::pos2(c.x + 2.5, c.y - 4.0),
-                    egui::pos2(c.x - 2.0, c.y),
-                    egui::pos2(c.x + 2.5, c.y + 4.0),
-                ],
-                stroke,
-            ));
-        }
-        ChipGlyph::Right => {
-            ui.painter().add(egui::Shape::line(
-                vec![
-                    egui::pos2(c.x - 2.5, c.y - 4.0),
-                    egui::pos2(c.x + 2.0, c.y),
-                    egui::pos2(c.x - 2.5, c.y + 4.0),
-                ],
-                stroke,
-            ));
-        }
-        ChipGlyph::Remove => {
-            let r = 3.4;
-            ui.painter().add(egui::Shape::line(
-                vec![
-                    egui::pos2(c.x - r, c.y - r),
-                    egui::pos2(c.x + r, c.y + r),
-                ],
-                stroke,
-            ));
-            ui.painter().add(egui::Shape::line(
-                vec![
-                    egui::pos2(c.x - r, c.y + r),
-                    egui::pos2(c.x + r, c.y - r),
-                ],
-                stroke,
-            ));
-        }
-    }
-    let resp = resp.on_hover_text(tip);
-    enabled && resp.clicked()
-}
-
-/// One composer chip (attachment or quoted reply) with reorder / remove controls.
-fn queue_chip(
-    ui: &mut Ui,
-    seg: &prompt_queue::Segment,
-    index: usize,
-    total: usize,
-) -> Option<ChipAction> {
-    let (icon, accent) = match seg {
-        prompt_queue::Segment::Attachment { mime, .. } => {
-            if mime.starts_with("image/") {
-                (Icon::Image, BLUE)
-            } else {
-                (Icon::File, GOLD)
-            }
-        }
-        prompt_queue::Segment::Quote { .. } => (Icon::Quote, GREEN_LIGHT),
-        prompt_queue::Segment::Text { .. } => return None,
-    };
-    let label = seg.chip_label();
-    let tooltip = seg.chip_tooltip();
-    let mut action = None;
-    egui::Frame::new()
-        .fill(NORI_RAISED)
-        .stroke(egui::Stroke::new(1.0, NORI_BORDER))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(7, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let _ = icon_tile(ui, icon, accent, 17.0);
-                ui.label(
-                    RichText::new(truncate(&label, 34))
-                        .font(font_bold(11.8))
-                        .color(TEXT),
-                )
-                .on_hover_text(&tooltip);
-                if chip_button(
-                    ui,
-                    ChipGlyph::Left,
-                    "Move before the previous block",
-                    index > 0,
-                ) {
-                    action = Some(ChipAction::Left(index));
-                }
-                if chip_button(
-                    ui,
-                    ChipGlyph::Right,
-                    "Move after the next block",
-                    index + 1 < total,
-                ) {
-                    action = Some(ChipAction::Right(index));
-                }
-                if chip_button(ui, ChipGlyph::Remove, "Remove", true) {
-                    action = Some(ChipAction::Remove(index));
-                }
-            });
-        });
-    action
 }
 
 impl QuestApp {
@@ -435,104 +297,31 @@ impl QuestApp {
                 Icon::Plus,
                 BLUE,
                 "Add a prompt",
-                "Prompts stay in Quest's queue until the previous one completes. Text, attached files and quoted replies are placed into WorkBuddy's own composer in the order shown here.",
+                "Prompts stay in Quest's queue until the previous one completes. Like WorkBuddy's own composer, attached files and quoted replies sit inline in the prompt text: hover a chip for its remove cross, drag it anywhere in the text.",
             );
             ui.add_space(6.0);
 
-            let mut chip_actions: Vec<ChipAction> = Vec::new();
-            let mut editor_focused = false;
-            let total = self.queue_segments.len();
-            let any_text = self.queue_segments.iter().any(
-                |s| matches!(s, prompt_queue::Segment::Text { text } if !text.trim().is_empty()),
-            );
-
+            let mut editor_submitted = false;
             egui::Frame::new()
                 .fill(NORI_FIELD)
                 .stroke(egui::Stroke::new(1.0, NORI_MATTE_EDGE))
                 .corner_radius(egui::CornerRadius::same(RADIUS_LG))
-                .inner_margin(egui::Margin::same(10))
+                .inner_margin(egui::Margin::same(0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let mut i = 0usize;
-                    while i < total {
-                        if self.queue_segments[i].is_text() {
-                            let is_last = i + 1 == total;
-                            let hint = if !any_text && is_last {
-                                "Type or paste the next prompt..."
-                            } else {
-                                ""
-                            };
-                            let text = match &mut self.queue_segments[i] {
-                                prompt_queue::Segment::Text { text } => text,
-                                _ => unreachable!(),
-                            };
-                            let edit = egui::TextEdit::multiline(text)
-                                .desired_rows(1)
-                                .desired_width(f32::INFINITY)
-                                .frame(egui::Frame::NONE)
-                                .hint_text(
-                                    RichText::new(hint)
-                                        .font(font_regular(12.5))
-                                        .color(NORI_TEXT_MUTED),
-                                )
-                                .font(font_regular(12.5))
-                                .text_color(TEXT);
-                            let resp = ui.add(edit);
-                            editor_focused |= resp.has_focus();
-                            i += 1;
-                        } else {
-                            let start = i;
-                            let mut end = i;
-                            while end < total && !self.queue_segments[end].is_text() {
-                                end += 1;
-                            }
-                            ui.add_space(2.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                                for idx in start..end {
-                                    if let Some(action) =
-                                        queue_chip(ui, &self.queue_segments[idx], idx, total)
-                                    {
-                                        chip_actions.push(action);
-                                    }
-                                }
-                            });
-                            ui.add_space(2.0);
-                            i = end;
-                        }
-                    }
+                    let rich = rich_input::rich_input(
+                        ui,
+                        "queue_prompt_editor",
+                        &mut self.queue_segments,
+                        &mut self.queue_editor,
+                        "Type or paste the next prompt...",
+                    );
+                    editor_submitted = rich.submitted;
                 });
-
-            for action in chip_actions {
-                match action {
-                    ChipAction::Left(i) => {
-                        if i > 0 && i < self.queue_segments.len() {
-                            self.queue_segments.swap(i - 1, i);
-                        }
-                    }
-                    ChipAction::Right(i) => {
-                        if i + 1 < self.queue_segments.len() {
-                            self.queue_segments.swap(i, i + 1);
-                        }
-                    }
-                    ChipAction::Remove(i) => {
-                        if i < self.queue_segments.len() {
-                            self.queue_segments.remove(i);
-                        }
-                    }
-                }
-            }
-            if !matches!(
-                self.queue_segments.last(),
-                Some(prompt_queue::Segment::Text { .. })
-            ) {
-                self.queue_segments
-                    .push(prompt_queue::Segment::text(String::new()));
-            }
 
             ui.add_space(8.0);
             let can_add = !self.normalized_queue_segments().is_empty();
-            let has_content = any_text || total > 1;
+            let has_content = can_add;
             ui.horizontal_wrapped(|ui| {
                 if btn_icon(
                     ui,
@@ -545,7 +334,7 @@ impl QuestApp {
                     ButtonKind::Secondary,
                     !self.queue_files_picking,
                 )
-                .on_hover_text("Attach text files, PNGs and other files (up to 25 MB each).")
+                .on_hover_text("Attach text files, PNGs and other files (up to 25 MB each). The chip is inserted at the caret, inline in the text.")
                 .clicked()
                 {
                     attach_clicked = true;
@@ -566,7 +355,7 @@ impl QuestApp {
                     add_clicked = true;
                 }
                 if btn_small(ui, "Clear", ButtonKind::Secondary, has_content).clicked() {
-                    self.queue_segments = vec![prompt_queue::Segment::text(String::new())];
+                    self.reset_queue_draft();
                 }
                 ui.label(
                     RichText::new("Ctrl+Enter also adds the prompt.")
@@ -574,10 +363,7 @@ impl QuestApp {
                         .color(MUTED),
                 );
             });
-            if editor_focused
-                && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter))
-                && can_add
-            {
+            if editor_submitted && can_add {
                 add_clicked = true;
             }
 

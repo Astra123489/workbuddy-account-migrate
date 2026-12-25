@@ -1,6 +1,6 @@
 [package]
 name = "workbuddy-quest"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2024"
 description = "Native Rust WorkBuddy account migration, router, credits and usage dashboard"
 license = "MIT"
@@ -37,6 +37,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Memory",
     "Win32_System_Console",
+    "Win32_System_JobObjects",
     "Win32_Storage_FileSystem",
 ] }
 

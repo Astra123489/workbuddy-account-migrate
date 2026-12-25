@@ -285,6 +285,14 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // If Quest was started from inside WorkBuddy's process tree (its terminal,
+    // a tool process, a chat link...), move to a fresh instance outside that
+    // tree first: an account switch kills WorkBuddy, and WorkBuddy's
+    // kill-on-close job object / tree kill would otherwise close Quest too.
+    if workbuddy_quest::process::relocate_out_of_workbuddy_tree() {
+        return Ok(());
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1240.0, 760.0])

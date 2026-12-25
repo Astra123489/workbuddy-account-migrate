@@ -148,6 +148,248 @@ pub struct ProcessInfo {
     pub pid: u32,
 }
 
+/// One process in a Toolhelp snapshot: executable name, PID and parent PID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcNode {
+    pub name: String,
+    pub pid: u32,
+    pub ppid: u32,
+}
+
+/// Environment marker set on the relaunched instance so it does not relocate
+/// itself again.
+pub const DETACHED_ENV: &str = "WORKBUDDY_QUEST_DETACHED";
+
+/// Walk the parent chain of `own_pid` and return the PID of the nearest
+/// WorkBuddy client ancestor, if any.  When Quest was started from inside
+/// WorkBuddy (its terminal, a tool process, a chat link...), switching accounts
+/// kills WorkBuddy and WorkBuddy's kill-on-close job object / tree kill would
+/// take Quest down with it — unless Quest first moves itself out of that tree.
+pub fn workbuddy_ancestor_pid(tree: &[ProcNode], own_pid: u32) -> Option<u32> {
+    let mut cur = own_pid;
+    for _ in 0..64 {
+        let node = tree.iter().find(|n| n.pid == cur)?;
+        if cur != own_pid && is_client_process_name(&node.name) {
+            return Some(node.pid);
+        }
+        if node.ppid == 0 || node.ppid == node.pid || node.ppid == cur {
+            return None;
+        }
+        cur = node.ppid;
+    }
+    None
+}
+
+/// PIDs of every ancestor of `own_pid` (parents, grandparents, ...).
+pub fn ancestor_pids(tree: &[ProcNode], own_pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut cur = own_pid;
+    for _ in 0..64 {
+        let Some(node) = tree.iter().find(|n| n.pid == cur) else {
+            break;
+        };
+        if node.ppid == 0 || node.ppid == node.pid || node.ppid == cur || out.contains(&node.ppid) {
+            break;
+        }
+        out.push(node.ppid);
+        cur = node.ppid;
+    }
+    out
+}
+
+/// `taskkill` arguments for one PID.  A tree kill (`/T`) is skipped when the
+/// target is one of our own ancestors: killing the tree of a parent would
+/// terminate this process as well.
+pub fn taskkill_args(pid: u32, tree: bool) -> Vec<String> {
+    let mut args = vec!["/F".to_string()];
+    if tree {
+        args.push("/T".to_string());
+    }
+    args.push("/PID".to_string());
+    args.push(pid.to_string());
+    args
+}
+
+/// True when the GUI should relaunch itself outside WorkBuddy's process tree.
+/// Returns the WorkBuddy ancestor PID when relocation is needed.
+pub fn relocation_target(tree: &[ProcNode], own_pid: u32, already_detached: bool) -> Option<u32> {
+    if already_detached {
+        return None;
+    }
+    workbuddy_ancestor_pid(tree, own_pid)
+}
+
+/// Decide whether this instance must relaunch itself detached: either a
+/// WorkBuddy client is one of its ancestors (tree kill / job of that client),
+/// or it lives in a kill-on-close job object (the kind WorkBuddy's runtime
+/// creates for its child processes, so killing WorkBuddy kills every member
+/// even when the parent chain has already been broken).
+pub fn should_relocate(
+    already_detached: bool,
+    workbuddy_ancestor: Option<u32>,
+    in_kill_on_close_job: bool,
+) -> bool {
+    !already_detached && (workbuddy_ancestor.is_some() || in_kill_on_close_job)
+}
+
+/// True when this process is assigned to a job object that terminates its
+/// members when the job closes (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+#[cfg(windows)]
+fn in_kill_on_close_job() -> bool {
+    use windows_sys::Win32::System::JobObjects::{
+        IsProcessInJob, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let mut in_job: i32 = 0;
+        if IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) == 0
+            || in_job == 0
+        {
+            return false;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        let mut ret: u32 = 0;
+        let ok = QueryInformationJobObject(
+            std::ptr::null_mut(),
+            JobObjectExtendedLimitInformation,
+            &mut info as *mut _ as *mut std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            &mut ret,
+        );
+        ok != 0 && (info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn in_kill_on_close_job() -> bool {
+    false
+}
+
+/// True when this process is assigned to a kill-on-close job object (for
+/// example because Quest was started from inside WorkBuddy or its terminal).
+/// Such a process is terminated when the job closes, even if Quest itself is
+/// not the one being switched.
+pub fn running_in_kill_on_close_job() -> bool {
+    in_kill_on_close_job()
+}
+
+#[cfg(windows)]
+fn win_process_tree_snapshot() -> Vec<ProcNode> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut found = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return found;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut entry);
+        while ok != 0 {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            found.push(ProcNode {
+                name: String::from_utf16_lossy(&entry.szExeFile[..len]),
+                pid: entry.th32ProcessID,
+                ppid: entry.th32ParentProcessID,
+            });
+            ok = Process32NextW(snap, &mut entry);
+        }
+        CloseHandle(snap);
+    }
+    found
+}
+
+#[cfg(not(windows))]
+fn win_process_tree_snapshot() -> Vec<ProcNode> {
+    Vec::new()
+}
+
+/// Script that waits for this instance to exit, then starts the executable
+/// again with the detached marker set, and deletes itself.
+#[cfg(windows)]
+fn relocation_script(exe: &str, args: &[String], delay_secs: u32) -> String {
+    let safe = exe.replace('"', "");
+    let mut arg_line = String::new();
+    for a in args {
+        arg_line.push_str(&format!(" \"{}\"", a.replace('"', "")));
+    }
+    let pings = delay_secs.max(1) + 1; // `ping -n N` waits N-1 seconds
+    format!(
+        "@echo off\r\nsetlocal\r\nping -n {pings} 127.0.0.1 >nul\r\nset \"{DETACHED_ENV}=1\"\r\nstart \"\" \"{safe}\"{arg_line}\r\n(goto) 2>nul & del \"%~f0\"\r\n"
+    )
+}
+
+/// If Quest was launched from inside WorkBuddy's process tree, start a fresh
+/// instance outside it (detached from WorkBuddy's job object) and return true
+/// so the in-tree instance can exit.  The new instance carries
+/// [`DETACHED_ENV`] and therefore will not relocate again.
+///
+/// This is what keeps Quest alive when an account switch kills WorkBuddy.
+#[cfg(windows)]
+pub fn relocate_out_of_workbuddy_tree() -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if std::env::var_os(DETACHED_ENV).is_some() {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let tree = win_process_tree_snapshot();
+    let own_pid = std::process::id();
+    let ancestor = workbuddy_ancestor_pid(&tree, own_pid);
+    if !should_relocate(false, ancestor, in_kill_on_close_job()) {
+        return false;
+    }
+    let exe_str = exe.to_string_lossy().into_owned();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let script_path = std::env::temp_dir().join(format!(
+        "workbuddy-quest-relaunch-{own_pid}.cmd"
+    ));
+    if fs::write(&script_path, relocation_script(&exe_str, &args, 2)).is_err() {
+        return false;
+    }
+    let spawn_with = |flags: u32| -> bool {
+        Command::new("cmd")
+            .arg("/C")
+            .arg(&script_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(flags)
+            .spawn()
+            .is_ok()
+    };
+    if spawn_with(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB) {
+        return true;
+    }
+    // The job object did not allow breakaway: let the desktop shell start the
+    // script outside our job.
+    Command::new("explorer.exe")
+        .arg(&script_path)
+        .spawn()
+        .is_ok()
+}
+
+#[cfg(not(windows))]
+pub fn relocate_out_of_workbuddy_tree() -> bool {
+    false
+}
+
 #[cfg(windows)]
 fn win_process_snapshot() -> Vec<(String, u32)> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -316,13 +558,15 @@ pub fn kill_workbuddy_processes() -> (usize, String) {
 
     #[cfg(windows)]
     let killed = {
+        let own_ancestors = ancestor_pids(&win_process_tree_snapshot(), own_pid);
         let failures = win_terminate_pids(&pids, 1.5);
         let mut killed = pids.len().saturating_sub(failures.len());
         for pid in failures {
-            match hidden_command("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .output()
-            {
+            // Never tree-kill one of our own ancestors: /T would terminate
+            // this process too when Quest was started from inside WorkBuddy.
+            let tree = !own_ancestors.contains(&pid);
+            let args = taskkill_args(pid, tree);
+            match hidden_command("taskkill").args(&args).output() {
                 Ok(out) if out.status.success() => killed += 1,
                 Ok(out) => errors.push(format!("PID {pid}: taskkill exited {}", out.status.code().unwrap_or(-1))),
                 Err(e) => errors.push(format!("PID {pid}: {e}")),
@@ -862,5 +1106,160 @@ mod tests {
         let sanitized = restart_script(r#"C:\bad"path\x.exe"#, 2);
         assert!(!sanitized.contains(r#""C:\bad"path\x.exe""#), "{sanitized}");
         assert!(sanitized.contains(r#"C:\badpath\x.exe"#), "{sanitized}");
+    }
+
+    fn proc(name: &str, pid: u32, ppid: u32) -> ProcNode {
+        ProcNode {
+            name: name.to_string(),
+            pid,
+            ppid,
+        }
+    }
+
+    #[test]
+    fn workbuddy_ancestor_detects_client_in_the_parent_chain() {
+        // WorkBuddy -> bash -> sandbox -> quest
+        let tree = vec![
+            proc("explorer.exe", 10, 0),
+            proc("WorkBuddyAI-app.exe", 20, 10),
+            proc("bash.exe", 30, 20),
+            proc("workbuddy-quest.exe", 40, 30),
+        ];
+        assert_eq!(workbuddy_ancestor_pid(&tree, 40), Some(20));
+        // Direct child of the client (terminal / tool process).
+        let tree = vec![
+            proc("WorkBuddyAI-app.exe", 20, 10),
+            proc("workbuddy-quest.exe", 40, 20),
+        ];
+        assert_eq!(workbuddy_ancestor_pid(&tree, 40), Some(20));
+        assert_eq!(ancestor_pids(&tree, 40), vec![20, 10]);
+    }
+
+    #[test]
+    fn workbuddy_ancestor_ignores_shell_and_self_launched_chains() {
+        // Started by the desktop shell (shortcut, Flow Launcher, explorer).
+        let tree = vec![
+            proc("explorer.exe", 10, 0),
+            proc("Flow.Launcher.exe", 15, 10),
+            proc("workbuddy-quest.exe", 40, 15),
+        ];
+        assert_eq!(workbuddy_ancestor_pid(&tree, 40), None);
+        // The client launched by Quest is a child, not an ancestor.
+        let tree = vec![
+            proc("explorer.exe", 10, 0),
+            proc("workbuddy-quest.exe", 40, 10),
+            proc("WorkBuddyAI-app.exe", 50, 40),
+        ];
+        assert_eq!(workbuddy_ancestor_pid(&tree, 40), None);
+        // Lookalike names are not the client.
+        let tree = vec![
+            proc("workbuddy-quest.exe", 41, 0),
+            proc("workbuddy-quest.exe", 40, 41),
+        ];
+        assert_eq!(workbuddy_ancestor_pid(&tree, 40), None);
+    }
+
+    #[test]
+    fn workbuddy_ancestor_survives_cycles_and_missing_parents() {
+        let tree = vec![
+            proc("workbuddy-quest.exe", 40, 41),
+            proc("bash.exe", 41, 40),
+        ];
+        assert_eq!(workbuddy_ancestor_pid(&tree, 40), None);
+        // Parent PID no longer exists (process exited).
+        let tree = vec![proc("workbuddy-quest.exe", 40, 999)];
+        assert_eq!(workbuddy_ancestor_pid(&tree, 40), None);
+        assert_eq!(ancestor_pids(&tree, 40), vec![999]);
+        // Self-parented node.
+        let tree = vec![proc("workbuddy-quest.exe", 40, 40)];
+        assert_eq!(workbuddy_ancestor_pid(&tree, 40), None);
+    }
+
+    #[test]
+    fn relocation_target_respects_the_detached_marker() {
+        let tree = vec![
+            proc("WorkBuddyAI-app.exe", 20, 10),
+            proc("workbuddy-quest.exe", 40, 20),
+        ];
+        assert_eq!(relocation_target(&tree, 40, false), Some(20));
+        assert_eq!(
+            relocation_target(&tree, 40, true),
+            None,
+            "the relaunched instance must not relocate again"
+        );
+        let tree = vec![
+            proc("explorer.exe", 10, 0),
+            proc("workbuddy-quest.exe", 40, 10),
+        ];
+        assert_eq!(relocation_target(&tree, 40, false), None);
+    }
+
+    #[test]
+    fn relocation_covers_broken_parent_chains_in_kill_on_close_jobs() {
+        // Launched through a short-lived shell: the parent is already gone, so
+        // the ancestor walk finds nothing, but the process is still inside the
+        // kill-on-close job of WorkBuddy's runtime.
+        let tree = vec![proc("workbuddy-quest.exe", 40, 999)];
+        assert_eq!(workbuddy_ancestor_pid(&tree, 40), None);
+        assert!(should_relocate(
+            false,
+            workbuddy_ancestor_pid(&tree, 40),
+            true
+        ));
+        // Normal desktop launch: no job, no WorkBuddy ancestor -> nothing to do.
+        assert!(!should_relocate(false, None, false));
+        // Ancestor chain without a job still needs relocation (tree kill).
+        assert!(should_relocate(false, Some(20), false));
+        // Already relaunched: never again, even inside a job.
+        assert!(!should_relocate(true, Some(20), true));
+    }
+
+    #[test]
+    fn taskkill_never_tree_kills_own_ancestors() {
+        assert_eq!(taskkill_args(1234, true), vec!["/F", "/T", "/PID", "1234"]);
+        assert_eq!(taskkill_args(1234, false), vec!["/F", "/PID", "1234"]);
+        // An account switch must not use /T on a WorkBuddy process that is our
+        // own ancestor (that tree kill would terminate Quest itself).
+        let tree = vec![
+            proc("WorkBuddyAI-app.exe", 20, 10),
+            proc("bash.exe", 30, 20),
+            proc("workbuddy-quest.exe", 40, 30),
+        ];
+        let own = 40;
+        let ancestors = ancestor_pids(&tree, own);
+        let target = workbuddy_ancestor_pid(&tree, own).unwrap();
+        assert!(ancestors.contains(&target));
+        let args = taskkill_args(target, !ancestors.contains(&target));
+        assert!(!args.contains(&"/T".to_string()), "{args:?}");
+        // An unrelated WorkBuddy process may still be tree-killed.
+        let other = 55;
+        let args = taskkill_args(other, !ancestors.contains(&other));
+        assert!(args.contains(&"/T".to_string()), "{args:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relocation_script_starts_detached_and_cleans_up() {
+        let script = relocation_script(
+            r#"C:\Users\Me\AppData\Local\WorkBuddy Quest\workbuddy-quest.exe"#,
+            &[],
+            2,
+        );
+        assert!(script.contains("ping -n 3 127.0.0.1 >nul"), "{script}");
+        assert!(
+            script.contains("set \"WORKBUDDY_QUEST_DETACHED=1\""),
+            "{script}"
+        );
+        assert!(
+            script.contains(
+                r#"start "" "C:\Users\Me\AppData\Local\WorkBuddy Quest\workbuddy-quest.exe""#
+            ),
+            "{script}"
+        );
+        assert!(script.contains(r#"del "%~f0""#), "{script}");
+        // Arguments survive and embedded quotes cannot break out.
+        let script = relocation_script(r#"C:\bad"path\x.exe"#, &["--check-update".into()], 1);
+        assert!(!script.contains(r#""C:\bad"path\x.exe""#), "{script}");
+        assert!(script.contains(r#""--check-update""#), "{script}");
     }
 }

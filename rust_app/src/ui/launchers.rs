@@ -340,23 +340,28 @@ impl QuestApp {
     }
 
     // ----------------------------------------------------------- prompt queue
-    /// Composer document trimmed for queueing: empty text segments dropped,
-    /// adjacent text segments joined.
+    /// Composer document trimmed for queueing: the document's outer whitespace
+    /// is trimmed, whitespace-only text runs between chips are dropped, and
+    /// adjacent text runs are joined.  The chip order is preserved exactly.
     pub(super) fn normalized_queue_segments(&self) -> Vec<prompt_queue::Segment> {
+        let n = self.queue_segments.len();
         let mut out: Vec<prompt_queue::Segment> = Vec::new();
-        for seg in &self.queue_segments {
+        for (i, seg) in self.queue_segments.iter().enumerate() {
             match seg {
                 prompt_queue::Segment::Text { text } => {
-                    let trimmed = text.trim();
-                    if trimmed.is_empty() {
+                    let mut t = text.as_str();
+                    if i == 0 {
+                        t = t.trim_start();
+                    }
+                    if i + 1 == n {
+                        t = t.trim_end();
+                    }
+                    if t.is_empty() {
                         continue;
                     }
                     match out.last_mut() {
-                        Some(prompt_queue::Segment::Text { text: prev }) => {
-                            prev.push('\n');
-                            prev.push_str(trimmed);
-                        }
-                        _ => out.push(prompt_queue::Segment::text(trimmed)),
+                        Some(prompt_queue::Segment::Text { text: prev }) => prev.push_str(t),
+                        _ => out.push(prompt_queue::Segment::text(t)),
                     }
                 }
                 other => out.push(other.clone()),
@@ -365,30 +370,25 @@ impl QuestApp {
         out
     }
 
-    /// Insert chips (attachments / quotes) at the end of the composer document,
-    /// keeping the trailing empty text segment as the "cursor at the end".
+    /// Empty the composer (segments and caret).
+    pub(super) fn reset_queue_draft(&mut self) {
+        self.queue_segments = vec![prompt_queue::Segment::text(String::new())];
+        self.queue_editor = rich_input::EditorState::default();
+    }
+
+    /// Insert chips (attachments / quotes) at the caret, inline in the text —
+    /// exactly where WorkBuddy inserts them when you attach a file or use
+    /// "Add to conversation".
     pub(super) fn insert_queue_segments(&mut self, new_segments: Vec<prompt_queue::Segment>) {
         if new_segments.is_empty() {
             return;
         }
-        let n = self.queue_segments.len();
-        let insert_at = if n > 0
-            && matches!(&self.queue_segments[n - 1], prompt_queue::Segment::Text { text } if text.trim().is_empty())
-        {
-            n - 1
-        } else {
-            n
-        };
-        for (k, seg) in new_segments.into_iter().enumerate() {
-            self.queue_segments.insert(insert_at + k, seg);
+        let mut caret = self.queue_editor.caret;
+        for seg in new_segments {
+            caret = rich_input::insert_chip(&mut self.queue_segments, caret, seg);
         }
-        if !matches!(
-            self.queue_segments.last(),
-            Some(prompt_queue::Segment::Text { .. })
-        ) {
-            self.queue_segments
-                .push(prompt_queue::Segment::text(String::new()));
-        }
+        self.queue_editor.caret = caret;
+        self.queue_editor.drag = None;
     }
 
     pub(super) fn add_queue_prompt(&mut self) {
@@ -456,7 +456,7 @@ impl QuestApp {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         };
-        self.queue_segments = vec![prompt_queue::Segment::text(String::new())];
+        self.reset_queue_draft();
         let pending = self.queue.snapshot().pending_count();
         let (files, quotes) = stored.iter().fold((0usize, 0usize), |(f, q), seg| match seg {
             prompt_queue::Segment::Attachment { .. } => (f + 1, q),
@@ -493,12 +493,13 @@ impl QuestApp {
         }
         self.queue_files_picking = true;
         self.spawn(|tx| {
+            let mut picked: Vec<String> = Vec::new();
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let script = r#"Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Attach files to the queued prompt'; $d.Multiselect = $true; $d.Filter = 'Text and images|*.txt;*.md;*.markdown;*.csv;*.tsv;*.json;*.log;*.xml;*.yaml;*.yml;*.ini;*.cfg;*.toml;*.py;*.rs;*.go;*.js;*.ts;*.tsx;*.jsx;*.html;*.css;*.sql;*.sh;*.ps1;*.bat;*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp|Images|*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp|All files|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $d.FileNames | ForEach-Object { Write-Output $_ } }"#;
-                let picked: Vec<String> = std::process::Command::new("powershell.exe")
+                match std::process::Command::new("powershell.exe")
                     .args([
                         "-NoProfile",
                         "-STA",
@@ -509,23 +510,32 @@ impl QuestApp {
                     ])
                     .creation_flags(CREATE_NO_WINDOW)
                     .output()
-                    .ok()
-                    .filter(|out| out.status.success())
-                    .map(|out| {
-                        String::from_utf8_lossy(&out.stdout)
-                            .lines()
-                            .map(str::trim)
-                            .filter(|line| !line.is_empty())
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let _ = tx.send(Msg::QueueFilesPicked(picked));
+                {
+                    Ok(out) => {
+                        if out.status.success() {
+                            picked = String::from_utf8_lossy(&out.stdout)
+                                .lines()
+                                .map(str::trim)
+                                .filter(|line| !line.is_empty())
+                                .map(str::to_string)
+                                .collect();
+                        } else {
+                            let err = String::from_utf8_lossy(&out.stderr);
+                            let _ = tx.send(Msg::Log(format!(
+                                "File picker helper failed ({}): {}",
+                                out.status,
+                                err.trim()
+                            )));
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Msg::Log(format!(
+                            "Could not start the file picker: {err}"
+                        )));
+                    }
+                }
             }
-            #[cfg(not(windows))]
-            {
-                let _ = tx.send(Msg::QueueFilesPicked(Vec::new()));
-            }
+            let _ = tx.send(Msg::QueueFilesPicked(picked));
         });
     }
 

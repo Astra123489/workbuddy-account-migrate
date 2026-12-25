@@ -1125,6 +1125,35 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.4.1 (2026-12-25)
+
+- **Prompt Queue composer now matches WorkBuddy's composer layout**: the
+  prompt is one inline text flow with chips embedded in it — attached files
+  and quoted replies sit *inside* the text (text before and after a chip),
+  not on a separate row. Chips are repositioned by **dragging** them anywhere
+  in the text (a drop caret shows where they land, the original spot shows a
+  placeholder) and removed by hovering the chip, which turns its icon into a
+  cross — no arrow buttons. Typing, Backspace/Delete (which also removes the
+  chip next to the caret), arrows, Home/End, paste and Ctrl+Enter all work on
+  the inline document; attachments and quotes are inserted at the caret, the
+  same way WorkBuddy inserts its phrase chips.
+- **Quest no longer closes when switching accounts**: when Quest was started
+  from inside WorkBuddy's process tree (WorkBuddy's terminal, a tool process,
+  a chat link...), killing WorkBuddy for an account switch also killed Quest
+  through WorkBuddy's kill-on-close job object / tree kill. Quest now detects
+  at startup that it is inside a WorkBuddy descendant chain or a kill-on-close
+  job and relaunches itself detached outside that tree; the kill path also no
+  longer uses `taskkill /T` on one of its own ancestors. If Quest still ends
+  up in a kill-on-close job (nested jobs, e.g. inside a sandboxed shell), the
+  Activity Log says so at startup so it is visible instead of mysterious.
+  New unit tests lock this in: WorkBuddy ancestor detection (direct parent,
+  multi-level chain, shell-launched chain, lookalike names, cycles, dead
+  parents), relocation decision (ancestor, kill-on-close job, detached marker),
+  `taskkill` never tree-killing own ancestors, and the relaunch script.
+- **File picker diagnostics**: if the Windows file dialog helper fails, the
+  Activity Log now shows its exit code / error instead of silently reporting
+  "closed without choosing a file".
+
 #### WorkBuddy Quest 1.4.0 (2026-12-25)
 
 - **Prompt Queue composer matches WorkBuddy's composer**: the "Add a prompt"

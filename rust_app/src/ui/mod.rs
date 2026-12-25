@@ -9,6 +9,7 @@ pub mod widgets;
 mod launchers;
 mod messages;
 mod modals;
+mod rich_input;
 mod shell;
 mod tab_backups;
 mod tab_dashboard;
@@ -369,8 +370,11 @@ pub struct QuestApp {
     queue: Arc<prompt_queue::QueueRuntime>,
     queue_tx: Sender<prompt_queue::QueueEvent>,
     queue_rx: Receiver<prompt_queue::QueueEvent>,
-    /// Ordered composer document of the prompt being written (text, files, quotes).
+    /// Inline composer document of the prompt being written (text with embedded
+    /// attachment / quote chips, mirroring WorkBuddy's composer).
     queue_segments: Vec<prompt_queue::Segment>,
+    /// Caret, hover and drag state of the inline composer.
+    queue_editor: rich_input::EditorState,
     queue_confirm_restart: bool,
     queue_files_picking: bool,
     queue_quote_open: bool,
@@ -494,6 +498,7 @@ impl QuestApp {
             queue_tx,
             queue_rx,
             queue_segments: vec![prompt_queue::Segment::text(String::new())],
+            queue_editor: rich_input::EditorState::default(),
             queue_confirm_restart: false,
             queue_files_picking: false,
             queue_quote_open: false,
@@ -524,6 +529,11 @@ impl QuestApp {
             last_update_check: Instant::now(),
         };
         app.push_log("WorkBuddy Quest started.");
+        if process::running_in_kill_on_close_job() {
+            app.push_log(
+                "Quest is running inside another program's job object (it was started from WorkBuddy or its terminal). Switching accounts closes WorkBuddy and can close Quest with it; start Quest from its shortcut or launcher instead.",
+            );
+        }
         // Use the caps synced on the previous run before the first evaluation.
         quota_sync::load_cache_into_memory();
         app.poll_processes();
