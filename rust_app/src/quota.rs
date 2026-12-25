@@ -1095,6 +1095,42 @@ pub fn get_credit_events(
     events
 }
 
+/// Any quota 429 (free or credit, any model) at or after `since_ms`.
+#[derive(Debug, Clone)]
+pub struct QuotaErrorHit {
+    pub ts_ms: f64,
+    pub model_id: String,
+    pub kind: String,
+    pub subcategory: String,
+    pub conversation_id: String,
+}
+
+/// Every quota 429 log record at or after `since_ms`, oldest first.
+pub fn quota_errors_since(
+    edition: Edition,
+    custom_dir: Option<&str>,
+    since_ms: f64,
+) -> Vec<QuotaErrorHit> {
+    let (raw, _markers) = collect_raw_log_events(edition, custom_dir, 2);
+    let mut hits: Vec<QuotaErrorHit> = raw
+        .into_iter()
+        .filter(|event| event.ts_ms >= since_ms)
+        .map(|event| QuotaErrorHit {
+            ts_ms: event.ts_ms,
+            model_id: event.model_id,
+            kind: event.kind,
+            subcategory: event.subcategory.unwrap_or_default(),
+            conversation_id: event.conversation_id,
+        })
+        .collect();
+    hits.sort_by(|a, b| {
+        a.ts_ms
+            .partial_cmp(&b.ts_ms)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    hits
+}
+
 /// Find the 429 that produced this cap file by time and reset instant.
 pub fn match_cap_event<'a>(
     events: &'a [QuotaEvent],

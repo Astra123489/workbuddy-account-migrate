@@ -13,6 +13,7 @@ mod shell;
 mod tab_backups;
 mod tab_dashboard;
 mod tab_merge;
+mod tab_queue;
 mod tab_router;
 mod tab_session;
 mod tab_tasks;
@@ -33,6 +34,7 @@ use crate::credits::{AccountCredit, CreditsClient};
 use crate::migrate;
 use crate::paths::{self, Edition};
 use crate::process;
+use crate::prompt_queue;
 use crate::quota;
 use crate::quota_sync;
 use crate::router::{AccountRouter, AccountSnapshot, RouterConfig, RouterState};
@@ -53,16 +55,18 @@ pub(super) enum Tab {
     Merge,
     Session,
     Tasks,
+    Queue,
     Backups,
     Router,
 }
 
 impl Tab {
-    pub(super) const ALL: [Tab; 6] = [
+    pub(super) const ALL: [Tab; 7] = [
         Tab::Dashboard,
         Tab::Merge,
         Tab::Session,
         Tab::Tasks,
+        Tab::Queue,
         Tab::Backups,
         Tab::Router,
     ];
@@ -74,6 +78,7 @@ impl Tab {
             Tab::Merge => "Merge",
             Tab::Session => "Session",
             Tab::Tasks => "Tasks",
+            Tab::Queue => "Queue",
             Tab::Backups => "Backups",
             Tab::Router => "Router",
         }
@@ -85,6 +90,7 @@ impl Tab {
             Tab::Merge => "Account Merge",
             Tab::Session => "Session Migration",
             Tab::Tasks => "Tasks & Todos",
+            Tab::Queue => "Prompt Queue",
             Tab::Backups => "Backup Vault",
             Tab::Router => "Auto Router",
         }
@@ -96,6 +102,7 @@ impl Tab {
             Tab::Merge => Icon::Merge,
             Tab::Session => Icon::Session,
             Tab::Tasks => Icon::Tasks,
+            Tab::Queue => Icon::ArrowRight,
             Tab::Backups => Icon::Backups,
             Tab::Router => Icon::Router,
         }
@@ -108,6 +115,7 @@ impl Tab {
             Tab::Merge => GREEN_LIGHT,
             Tab::Session => PURPLE,
             Tab::Tasks => GOLD,
+            Tab::Queue => BLUE,
             Tab::Backups => ORANGE,
             Tab::Router => BLUE,
         }
@@ -354,6 +362,12 @@ pub struct QuestApp {
     checkin_summary: Option<Vec<AccountCredit>>,
     checkin_open: bool,
     quota_sync: quota_sync::SyncSettings,
+    // Prompt queue
+    queue: Arc<prompt_queue::QueueRuntime>,
+    queue_tx: Sender<prompt_queue::QueueEvent>,
+    queue_rx: Receiver<prompt_queue::QueueEvent>,
+    queue_draft: String,
+    queue_confirm_restart: bool,
 
     // Process card
     process_running: bool,
@@ -392,6 +406,8 @@ impl QuestApp {
         let custom_dir = cfg.custom_dir.clone();
         let use_custom = !custom_dir.trim().is_empty();
         let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
+        let (queue_tx, queue_rx) = mpsc::channel::<prompt_queue::QueueEvent>();
+        let queue = prompt_queue::QueueRuntime::new();
         let update_settings = UpdateSettings::load();
         let mut app = Self {
             tab: Tab::Dashboard,
@@ -464,6 +480,11 @@ impl QuestApp {
             checkin_summary: None,
             checkin_open: false,
             quota_sync: quota_sync::SyncSettings::load(),
+            queue,
+            queue_tx,
+            queue_rx,
+            queue_draft: String::new(),
+            queue_confirm_restart: false,
             process_running: false,
             process_count: 0,
             process_names: Vec::new(),
@@ -851,6 +872,7 @@ impl QuestApp {
                     self.refresh_tasks();
                 }
             }
+            Tab::Queue => {}
             Tab::Backups => {
                 if !self.backups_loaded && !self.is_busy("backups") {
                     self.refresh_backups();

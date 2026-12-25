@@ -1125,6 +1125,33 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.3.0 (2026-12-25)
+
+- **Prompt Queue (Quest-side prompt queue)**: queue prompts in Quest instead of
+  WorkBuddy — WorkBuddy's own queue fires every queued prompt at once when a
+  model quota is exhausted (and sometimes drops them). The new **Prompt Queue**
+  tab keeps the queue in Quest and drives the open conversation through the
+  client debug port, one prompt at a time:
+  - **Success** — the turn finishes with no quota error → the prompt is marked
+    Done and the next queued prompt is sent.
+  - **Quota exhausted** — a `quota_token_limit` / `quota_balance_exhausted`
+    429 for the conversation is detected → the auto router runs its normal
+    flow (switch account / use credits / back to free), Quest waits for the
+    client to restart, sends the continue prompt itself (the router's generic
+    continue is suppressed while a queued prompt is in flight) and keeps the
+    same prompt in flight until the resumed turn completes.
+  - **User cancelled** — the client logs `runner.run DONE ... cancelled=true`
+    → the prompt is marked Cancelled and the queue pauses so you can Retry it
+    or Resume.
+  - **Failed** — send errors, the client closing/crashing, or repeated quota
+    interruptions pause the queue with the reason.
+  - UI: Start / Pause / Resume / Stop, add-prompt box (Ctrl+Enter), per-item
+    status (Pending / In flight / Done / Cancelled / Failed) with Retry /
+    Remove, Clear finished, target conversation, pause reason callout, and
+    **Restart client with automation** for a client started without the debug
+    port. Queue state persists in `prompt_queue.json` in the app folder. The
+    queue waits for a running turn to finish before sending the next prompt.
+
 #### WorkBuddy Quest 1.2.0 (2026-12-25)
 
 - **Cross-device quota sync through a private GitHub Gist**: WorkBuddy only

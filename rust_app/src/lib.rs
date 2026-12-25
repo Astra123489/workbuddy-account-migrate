@@ -12,6 +12,7 @@ pub mod db;
 pub mod migrate;
 pub mod paths;
 pub mod process;
+pub mod prompt_queue;
 pub mod quota;
 pub mod quota_sync;
 pub mod router;

@@ -339,6 +339,115 @@ impl QuestApp {
         });
     }
 
+    // ----------------------------------------------------------- prompt queue
+    pub(super) fn add_queue_prompt(&mut self) {
+        let draft = std::mem::take(&mut self.queue_draft);
+        if draft.trim().is_empty() {
+            self.queue_draft = draft;
+            return;
+        }
+        let mut added: Option<String> = None;
+        self.queue.update(|s| {
+            added = s.add(&draft);
+        });
+        if let Some(id) = added {
+            let pending = self.queue.snapshot().pending_count();
+            self.push_log(format!(
+                "Queued prompt {id}: {}",
+                truncate(draft.trim(), 60)
+            ));
+            self.push_toast(
+                ToastKind::Success,
+                "Prompt queued",
+                format!("{pending} pending in the queue."),
+            );
+        } else {
+            self.queue_draft = draft;
+        }
+    }
+
+    pub(super) fn start_queue(&mut self) {
+        if self.queue.is_running() {
+            return;
+        }
+        let has_active = self.queue.snapshot().active().is_some();
+        if has_active {
+            self.queue.update(|s| {
+                s.paused = false;
+                s.pause_reason.clear();
+            });
+        } else {
+            self.queue.update(|s| s.reset_for_start());
+        }
+        let edition = self.edition;
+        let custom = self.custom_dir_opt();
+        let port = self.router_cfg.debug_port;
+        prompt_queue::start_worker(
+            self.queue.clone(),
+            edition,
+            custom,
+            port,
+            self.queue_tx.clone(),
+        );
+    }
+
+    pub(super) fn pause_queue(&mut self) {
+        self.queue.update(|s| {
+            s.paused = true;
+            s.pause_reason = "Paused by you.".to_string();
+        });
+        self.push_log("Prompt queue paused.");
+    }
+
+    pub(super) fn resume_queue(&mut self) {
+        self.queue.update(|s| {
+            s.paused = false;
+            s.pause_reason.clear();
+        });
+        self.push_log("Prompt queue resumed.");
+        if !self.queue.is_running() {
+            self.start_queue();
+        }
+    }
+
+    pub(super) fn stop_queue(&mut self) {
+        prompt_queue::stop_worker(&self.queue);
+        self.push_log("Stopping the prompt queue...");
+    }
+
+    /// Restart WorkBuddy with the automation debug port (and reopen the
+    /// queue's conversation) so the prompt queue can drive the client.
+    pub(super) fn restart_client_with_automation(&mut self) {
+        if self.is_busy("client_automation")
+            || self.is_busy("process_restart")
+            || self.is_busy("process_launch")
+        {
+            return;
+        }
+        self.queue_confirm_restart = false;
+        self.set_busy("client_automation", true);
+        let session_id = self.queue.snapshot().session_id;
+        let edition = self.edition;
+        let port = self.router_cfg.debug_port;
+        self.push_log("Restarting WorkBuddy with the automation debug port...");
+        self.spawn(move |tx| {
+            let (_killed, kill_msg) = process::kill_workbuddy_processes();
+            thread::sleep(Duration::from_millis(1500));
+            let mut args: Vec<String> = Vec::new();
+            if !session_id.is_empty() {
+                args.push(process::chat_deep_link(&session_id, edition.as_str()));
+            }
+            let env = process::debug_env(port);
+            let (ok, msg) = process::launch_workbuddy("", &args, &env);
+            let summary = format!("{kill_msg} {msg} Automation debug port: {port}.");
+            let _ = tx.send(Msg::TaskDone {
+                key: "client_automation".into(),
+                ok,
+                summary,
+            });
+        });
+    }
+
     // ------------------------------------------------------------- session
     pub(super) fn refresh_sessions(&mut self) {
         if self.is_busy("sessions") {

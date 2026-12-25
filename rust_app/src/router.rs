@@ -1610,6 +1610,31 @@ impl AccountRouter {
         (now_ms() - last_ts) <= (CONTINUE_WINDOW_MIN as f64) * 60.0 * 1000.0
     }
 
+    /// Launch plan for a conversation move.  When the prompt queue owns the
+    /// in-flight turn, keep the debug port available so the queue can resume
+    /// the conversation itself, and let the queue decide when to continue.
+    fn launch_plan_for_move(
+        &self,
+        session_id: &str,
+        interrupted_session_id: &str,
+        recently_active: bool,
+    ) -> (Vec<String>, Vec<(String, String)>, bool) {
+        let (args, mut env, can_continue) = build_launch_plan(
+            &self.config,
+            session_id,
+            interrupted_session_id,
+            recently_active,
+        );
+        if crate::prompt_queue::queue_owns_turn()
+            && env.is_empty()
+            && !session_id.is_empty()
+            && self.config.restore_chat
+        {
+            env = process::debug_env(self.config.debug_port);
+        }
+        (args, env, can_continue)
+    }
+
     fn start_continue_worker(&mut self, session_id: &str, port: u16) {
         let prompt = {
             let custom = self.config.continue_prompt.trim();
@@ -1718,12 +1743,8 @@ impl AccountRouter {
         // 3. Restart the client and reopen the same conversation on credits.
         let recently_active = !interrupted_session_id.is_empty()
             || self.session_recently_active(session_id);
-        let (launch_args, launch_env, can_continue) = build_launch_plan(
-            &self.config,
-            session_id,
-            interrupted_session_id,
-            recently_active,
-        );
+        let (launch_args, launch_env, can_continue) =
+            self.launch_plan_for_move(session_id, interrupted_session_id, recently_active);
         if !launch_args.is_empty() {
             self.log("The client will reopen the conversation on the paid model.");
         }
@@ -1757,7 +1778,11 @@ impl AccountRouter {
         }));
         let _ = self.state.save();
 
-        if launched && self.config.restart_app && can_continue {
+        if launched
+            && self.config.restart_app
+            && can_continue
+            && !crate::prompt_queue::queue_owns_turn()
+        {
             self.start_continue_worker(session_id, self.config.debug_port);
         }
 
@@ -1835,12 +1860,8 @@ impl AccountRouter {
         // 3. Restart the client and reopen the same conversation on free quota.
         let recently_active = !interrupted_session_id.is_empty()
             || self.session_recently_active(session_id);
-        let (launch_args, launch_env, can_continue) = build_launch_plan(
-            &self.config,
-            session_id,
-            interrupted_session_id,
-            recently_active,
-        );
+        let (launch_args, launch_env, can_continue) =
+            self.launch_plan_for_move(session_id, interrupted_session_id, recently_active);
         if !launch_args.is_empty() {
             self.log("The client will reopen the conversation on the free model.");
         }
@@ -1874,7 +1895,11 @@ impl AccountRouter {
         }));
         let _ = self.state.save();
 
-        if launched && self.config.restart_app && can_continue {
+        if launched
+            && self.config.restart_app
+            && can_continue
+            && !crate::prompt_queue::queue_owns_turn()
+        {
             self.start_continue_worker(session_id, self.config.debug_port);
         }
 
@@ -2070,12 +2095,8 @@ impl AccountRouter {
         let mut launched = true;
         let recently_active = !interrupted_session_id.is_empty()
             || (!session_id.is_empty() && self.session_recently_active(&session_id));
-        let (launch_args, launch_env, can_continue) = build_launch_plan(
-            &self.config,
-            &session_id,
-            interrupted_session_id,
-            recently_active,
-        );
+        let (launch_args, launch_env, can_continue) =
+            self.launch_plan_for_move(&session_id, interrupted_session_id, recently_active);
         if !launch_args.is_empty() {
             self.log("The client will reopen the switched conversation.");
         }
@@ -2113,7 +2134,12 @@ impl AccountRouter {
         }));
         let _ = self.state.save();
 
-        if launched && self.config.restart_app && can_continue && !session_id.is_empty() {
+        if launched
+            && self.config.restart_app
+            && can_continue
+            && !session_id.is_empty()
+            && !crate::prompt_queue::queue_owns_turn()
+        {
             let port = self.config.debug_port;
             self.start_continue_worker(&session_id, port);
         }

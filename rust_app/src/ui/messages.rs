@@ -3,6 +3,31 @@
 use super::*;
 
 impl QuestApp {
+    pub(super) fn handle_queue_event(&mut self, event: prompt_queue::QueueEvent) {
+        match event {
+            prompt_queue::QueueEvent::Log(line) => self.push_log(line),
+            prompt_queue::QueueEvent::Notice {
+                title,
+                detail,
+                error,
+            } => {
+                self.push_toast(
+                    if error {
+                        ToastKind::Error
+                    } else {
+                        ToastKind::Success
+                    },
+                    title,
+                    detail,
+                );
+            }
+            prompt_queue::QueueEvent::RouterCheck => {
+                self.push_log("Prompt queue asked the auto router to check quotas.");
+                self.check_now();
+            }
+        }
+    }
+
     pub(super) fn handle_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Log(line) => self.push_log(line),
@@ -393,6 +418,19 @@ impl QuestApp {
                     "commands" => {
                         if ok {
                             self.push_toast(ToastKind::Success, "Task commands generated", "");
+                        } else {
+                            failed(self, &summary);
+                        }
+                    }
+                    "client_automation" => {
+                        if ok {
+                            self.push_toast(
+                                ToastKind::Success,
+                                "Client restarted with automation",
+                                "WorkBuddy is reopening with the debug port.",
+                            );
+                            self.poll_processes();
+                            self.last_process_check = Instant::now();
                         } else {
                             failed(self, &summary);
                         }

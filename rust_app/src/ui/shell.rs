@@ -718,6 +718,7 @@ impl QuestApp {
                         Tab::Merge => self.merge_tab(ui),
                         Tab::Session => self.session_tab(ui),
                         Tab::Tasks => self.tasks_tab(ui),
+                        Tab::Queue => self.queue_tab(ui),
                         Tab::Backups => self.backups_tab(ui),
                         Tab::Router => self.router_tab(ui),
                     }
@@ -763,6 +764,9 @@ impl eframe::App for QuestApp {
         let ctx = root.ctx().clone();
         while let Ok(msg) = self.rx.try_recv() {
             self.handle_msg(msg);
+        }
+        while let Ok(event) = self.queue_rx.try_recv() {
+            self.handle_queue_event(event);
         }
 
         // Periodic process detection (every 4 seconds).

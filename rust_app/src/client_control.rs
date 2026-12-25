@@ -326,7 +326,54 @@ fn await_ready(
     (false, probe)
 }
 
-/// Fill the composer of the active conversation and submit `prompt`.
+/// Read-only probe of the running client renderer (composer / streaming state).
+pub fn probe_client(port: u16) -> Option<Value> {
+    let page = cdp::wait_for_page(port, 0.4, 0.2)?;
+    let ws_url = page
+        .get("webSocketDebuggerUrl")
+        .and_then(Value::as_str)?
+        .to_string();
+    let mut session = CDPSession::new(&ws_url, 6.0).ok()?;
+    let _ = session.call("Runtime.enable", None, 6.0);
+    let value = session.evaluate(&probe_js(), true, 10.0).ok();
+    session.close();
+    value.filter(|v| !v.is_null())
+}
+
+/// Conversation id from a renderer probe (None for a fresh/unsaved chat).
+pub fn conversation_id_from_probe(probe: &Value) -> Option<String> {
+    let id = probe_str(probe, "conversationId");
+    if id.is_empty() || id.starts_with("__") {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+/// Conversation currently open in the client renderer (None for a fresh chat).
+pub fn current_conversation_id(port: u16) -> Option<String> {
+    let probe = probe_client(port)?;
+    conversation_id_from_probe(&probe)
+}
+
+/// True while the agent is generating in the visible conversation.
+pub fn is_streaming(probe: &Value) -> bool {
+    probe_bool(probe, "streaming")
+}
+
+/// Fill the composer of the active conversation and submit a queued prompt.
+pub fn send_prompt(
+    prompt: &str,
+    session_id: &str,
+    port: u16,
+    timeout_secs: f64,
+    log: &mut dyn FnMut(&str),
+    edition: &str,
+) -> (bool, String) {
+    send_prompt_impl(prompt, session_id, port, timeout_secs, log, edition, "queued prompt")
+}
+
+/// Fill the composer of the active conversation and submit the continue prompt.
 pub fn send_continue_prompt(
     prompt: &str,
     session_id: &str,
@@ -335,9 +382,34 @@ pub fn send_continue_prompt(
     log: &mut dyn FnMut(&str),
     edition: &str,
 ) -> (bool, String) {
+    send_prompt_impl(prompt, session_id, port, timeout_secs, log, edition, "continue prompt")
+}
+
+fn send_prompt_impl(
+    prompt: &str,
+    session_id: &str,
+    port: u16,
+    timeout_secs: f64,
+    log: &mut dyn FnMut(&str),
+    edition: &str,
+    label: &str,
+) -> (bool, String) {
+    let cont = label == "continue prompt";
+    let conv = if cont {
+        "The switched conversation"
+    } else {
+        "The conversation"
+    };
+    let label_cap = {
+        let mut chars = label.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => String::new(),
+        }
+    };
     let prompt = prompt.trim().to_string();
     if prompt.is_empty() {
-        return (false, "Continue prompt is empty.".to_string());
+        return (false, format!("{label_cap} is empty."));
     }
     let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(10.0));
     let Some(page) = cdp::wait_for_page(port, timeout_secs.min(60.0), 0.5) else {
@@ -374,12 +446,12 @@ pub fn send_continue_prompt(
             if matched_target {
                 return (
                     false,
-                    "The switched conversation did not finish loading; not sending yet.".to_string(),
+                    format!("{conv} did not finish loading; not sending yet."),
                 );
             }
             return (
                 false,
-                "The switched conversation did not open; not sending into another chat.".to_string(),
+                format!("{conv} did not open; not sending into another chat."),
             );
         }
         match session.evaluate(&probe_js(), true, 20.0) {
@@ -433,7 +505,10 @@ pub fn send_continue_prompt(
                 link_attempts += 1;
                 last_link_at = Some(Instant::now());
                 if link_attempts == 1 {
-                    log("Switched conversation is not open yet; sending the deep link.");
+                    log(&format!(
+                        "{} is not open yet; sending the deep link.",
+                        if cont { "Switched conversation" } else { "Target conversation" }
+                    ));
                 } else {
                     log(&format!("Deep link retry {link_attempts}."));
                 }
@@ -488,7 +563,7 @@ pub fn send_continue_prompt(
         if !ready {
             return (
                 false,
-                "The switched conversation is still loading; not sending yet.".to_string(),
+                format!("{conv} is still loading; not sending yet."),
             );
         }
     }
@@ -537,7 +612,7 @@ pub fn send_continue_prompt(
     if !filled.contains(&needle) {
         return (
             false,
-            "Could not place the continue prompt in the composer.".to_string(),
+            format!("Could not place the {label} in the composer."),
         );
     }
 
@@ -564,7 +639,7 @@ pub fn send_continue_prompt(
         if !filled.contains(&needle) {
             return (
                 false,
-                "Could not place the continue prompt in the composer.".to_string(),
+                format!("Could not place the {label} in the composer."),
             );
         }
         let (ready2, probe2) = await_ready(&mut session, session_id, 30.0);
@@ -590,7 +665,7 @@ pub fn send_continue_prompt(
         }
         if probe_str(&probe, "composerText").trim().is_empty() {
             session.close();
-            return (true, "Continue prompt sent.".to_string());
+            return (true, format!("{label_cap} sent."));
         }
     }
     let (ready, new_probe) = await_ready(&mut session, session_id, 30.0);
@@ -604,7 +679,7 @@ pub fn send_continue_prompt(
     }
     if probe_str(&probe, "composerText").trim().is_empty() {
         session.close();
-        return (true, "Continue prompt sent.".to_string());
+        return (true, format!("{label_cap} sent."));
     }
     log("Enter did not submit; trying the send button.");
     let _ = session.evaluate(&send_js(), true, 20.0);
@@ -617,7 +692,7 @@ pub fn send_continue_prompt(
         }
         if probe_str(&probe, "composerText").trim().is_empty() {
             session.close();
-            return (true, "Continue prompt sent.".to_string());
+            return (true, format!("{label_cap} sent."));
         }
     }
     let (ready, new_probe) = await_ready(&mut session, session_id, 30.0);
@@ -631,7 +706,7 @@ pub fn send_continue_prompt(
     }
     if probe_str(&probe, "composerText").trim().is_empty() {
         session.close();
-        return (true, "Continue prompt sent.".to_string());
+        return (true, format!("{label_cap} sent."));
     }
     let clicked = session
         .evaluate(&click_send_js(), true, 20.0)
@@ -648,13 +723,13 @@ pub fn send_continue_prompt(
             }
             if probe_str(&probe, "composerText").trim().is_empty() {
                 session.close();
-                return (true, "Continue prompt sent.".to_string());
+                return (true, format!("{label_cap} sent."));
             }
         }
     }
     session.close();
     (
         false,
-        "The continue prompt was typed but not submitted.".to_string(),
+        format!("The {label} was typed but not submitted."),
     )
 }

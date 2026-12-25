@@ -351,6 +351,11 @@ pub fn router_log_dir() -> PathBuf {
     app_root().join("auto_router_logs")
 }
 
+/// Quest-side prompt queue state (items, pause flag, target conversation).
+pub fn prompt_queue_file() -> PathBuf {
+    app_root().join("prompt_queue.json")
+}
+
 /// Cross-device quota sync settings (GitHub Gist id, enable flag).
 pub fn quota_sync_settings_file() -> PathBuf {
     app_root().join("quota_sync.json")
