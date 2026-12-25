@@ -1125,6 +1125,20 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.4.3 (2026-12-25)
+
+- **Paste to WorkBuddy (per queued prompt)**: every queued prompt (Pending,
+  Cancelled or Failed) now has a **Paste to WorkBuddy** button next to Remove /
+  Retry. It places that prompt into the currently open WorkBuddy prompt box
+  **without sending it** — text, attachments (uploaded through the client's
+  attachment provider), quoted replies and their order are restored — and
+  focuses the composer so you can edit it in WorkBuddy before sending or
+  copying it back. Works for both kinds of queued items: drafts captured with
+  "Copy from WorkBuddy" (raw blocks + references replayed verbatim) and
+  prompts written in Quest's own composer (rebuilt from segments). The box is
+  left untouched if it already contains text (a toast explains why), and the
+  paste path never calls the client's send action.
+
 #### WorkBuddy Quest 1.4.2 (2026-12-25)
 
 - **Copy from WorkBuddy**: write the prompt in WorkBuddy's own prompt box —

@@ -934,12 +934,20 @@ const RICH_SEND_JS: &str = r#"
   if (!reg || typeof reg.getInput !== 'function') {
     return fail('api-unavailable', 'The client composer API is not available.');
   }
-  const api = reg.getInput('conversation:' + spec.sessionId);
+  let api = null;
+  if (spec.paste) {
+    const names = reg.list();
+    const conv = names.find((n) => n.startsWith('conversation:'));
+    const name = conv || names.find((n) => n === 'home-new-task-input') || names[0];
+    if (name) api = reg.getInput(name);
+  } else {
+    api = reg.getInput('conversation:' + spec.sessionId);
+  }
   if (!api || typeof api.setBlocks !== 'function' || typeof api.getDraft !== 'function' || typeof api.send !== 'function') {
     return fail('input-not-registered', 'The target conversation input is not registered in the client.');
   }
   const draft0 = api.getDraft();
-  if (draft0.sessionId !== spec.sessionId) {
+  if (!spec.paste && draft0.sessionId !== spec.sessionId) {
     return fail('session-mismatch', 'The open conversation does not match the queue target.');
   }
   const textOf = (blocks) => (blocks || []).filter((b) => b && b.type === 'text').map((b) => b.text || '').join('');
@@ -1059,6 +1067,11 @@ const RICH_SEND_JS: &str = r#"
   if (refs.length && (check.references || []).length < refs.length) {
     return fail('not-applied', 'The quoted reply could not be added to the composer.');
   }
+  __FINISH__
+})()
+"#;
+
+const FINISH_SEND_RICH: &str = r#"
   let res;
   try {
     res = await api.send();
@@ -1068,11 +1081,76 @@ const RICH_SEND_JS: &str = r#"
   if (res && res.ok) return { ok: true, code: 'sent', blocks: finalBlocks.length, refs: refs.length };
   const code = (res && (res.code || res.reason)) || 'send-failed';
   return fail(code, 'The client did not send the prompt (' + code + ').');
-})()
+"#;
+
+const FINISH_PASTE_RICH: &str = r#"
+  try { if (api.focus) api.focus(); } catch (e) {}
+  return { ok: true, code: 'pasted', blocks: finalBlocks.length, refs: refs.length };
 "#;
 
 fn rich_send_js(spec_json: &str) -> String {
-    RICH_SEND_JS.replace("__SPEC__", spec_json)
+    RICH_SEND_JS
+        .replace("__SPEC__", spec_json)
+        .replace("__FINISH__", FINISH_SEND_RICH)
+}
+
+fn rich_paste_js(spec_json: &str) -> String {
+    RICH_SEND_JS
+        .replace("__SPEC__", spec_json)
+        .replace("__FINISH__", FINISH_PASTE_RICH)
+}
+
+/// Connect to the client's page target without waiting for a specific
+/// conversation (used by the paste-to-composer actions).
+fn connect_open_page(port: u16, timeout_secs: f64) -> Result<CDPSession, String> {
+    let page = cdp::wait_for_page(port, timeout_secs.min(30.0), 0.3).ok_or_else(|| {
+        "WorkBuddy's debug endpoint is not reachable. Open WorkBuddy with automation (or press 'Restart client with automation' in the Prompt Queue tab)."
+            .to_string()
+    })?;
+    let Some(ws_url) = page
+        .get("webSocketDebuggerUrl")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return Err("The client debug endpoint did not expose a page.".to_string());
+    };
+    let mut session = CDPSession::new(&ws_url, 15.0)
+        .map_err(|e| format!("Could not connect to the client debug endpoint: {e}"))?;
+    let _ = session.call("Runtime.enable", None, 10.0);
+    Ok(session)
+}
+
+fn finish_result(result: Result<Value, cdp::CDPError>) -> (bool, String) {
+    match result {
+        Ok(value) => {
+            if value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                let code = value
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ok");
+                let message = if code == "pasted" {
+                    "Pasted into WorkBuddy's prompt box (not sent).".to_string()
+                } else {
+                    "Queued prompt sent.".to_string()
+                };
+                (true, message)
+            } else {
+                let code = value
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("send-failed");
+                let message = value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("The client refused the request.");
+                (false, format!("{message} [{code}]"))
+            }
+        }
+        Err(err) => (
+            false,
+            format!("Debug protocol error while driving the client: {err}"),
+        ),
+    }
 }
 
 /// Send a queued prompt that carries attachments or quoted replies.
@@ -1107,27 +1185,23 @@ pub fn send_parts(
     let spec_json = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".to_string());
     let result = session.evaluate(&rich_send_js(&spec_json), true, timeout_secs.max(120.0));
     session.close();
-    match result {
-        Ok(value) => {
-            if value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-                (true, "Queued prompt sent.".to_string())
-            } else {
-                let code = value
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .unwrap_or("send-failed");
-                let message = value
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("The client refused to send the prompt.");
-                (false, format!("{message} [{code}]"))
-            }
-        }
-        Err(err) => (
-            false,
-            format!("Debug protocol error while sending the prompt: {err}"),
-        ),
-    }
+    finish_result(result)
+}
+
+/// Paste a queued prompt (text, attachments, quoted replies — in order) into
+/// the currently open WorkBuddy prompt box WITHOUT sending it, so it can be
+/// edited in the client first.
+pub fn paste_parts(parts: &[OutgoingPart], port: u16, timeout_secs: f64) -> (bool, String) {
+    let mut session = match connect_open_page(port, timeout_secs) {
+        Ok(session) => session,
+        Err(msg) => return (false, msg),
+    };
+    let mut spec = build_rich_spec("", parts);
+    spec["paste"] = json!(true);
+    let spec_json = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".to_string());
+    let result = session.evaluate(&rich_paste_js(&spec_json), true, timeout_secs.max(60.0));
+    session.close();
+    finish_result(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -1274,12 +1348,20 @@ const RAW_SEND_JS: &str = r#"
   if (!reg || typeof reg.getInput !== 'function') {
     return fail('api-unavailable', 'The client composer API is not available.');
   }
-  const api = reg.getInput('conversation:' + spec.sessionId);
+  let api = null;
+  if (spec.paste) {
+    const names = reg.list();
+    const conv = names.find((n) => n.startsWith('conversation:'));
+    const name = conv || names.find((n) => n === 'home-new-task-input') || names[0];
+    if (name) api = reg.getInput(name);
+  } else {
+    api = reg.getInput('conversation:' + spec.sessionId);
+  }
   if (!api || typeof api.setBlocks !== 'function' || typeof api.getDraft !== 'function' || typeof api.send !== 'function') {
     return fail('input-not-registered', 'The target conversation input is not registered in the client.');
   }
   const draft0 = api.getDraft();
-  if (draft0.sessionId !== spec.sessionId) {
+  if (!spec.paste && draft0.sessionId !== spec.sessionId) {
     return fail('session-mismatch', 'The open conversation does not match the queue target.');
   }
   const textOf = (blocks) => (blocks || []).filter((b) => b && b.type === 'text').map((b) => b.text || '').join('');
@@ -1298,6 +1380,11 @@ const RAW_SEND_JS: &str = r#"
   if (!textOf(checkBlocks).trim().length && !checkBlocks.some((b) => b && b.type !== 'text')) {
     return fail('not-applied', 'The prompt could not be placed in the composer.');
   }
+  __FINISH__
+})()
+"#;
+
+const FINISH_SEND_RAW: &str = r#"
   let res;
   try {
     res = await api.send();
@@ -1309,8 +1396,24 @@ const RAW_SEND_JS: &str = r#"
   }
   const code = (res && (res.code || res.reason)) || 'send-failed';
   return fail(code, 'The client did not send the prompt (' + code + ').');
-})()
 "#;
+
+const FINISH_PASTE_RAW: &str = r#"
+  try { if (api.focus) api.focus(); } catch (e) {}
+  return { ok: true, code: 'pasted', blocks: checkBlocks.length, refs: (check.references || []).length };
+"#;
+
+fn raw_send_js(spec_json: &str) -> String {
+    RAW_SEND_JS
+        .replace("__SPEC__", spec_json)
+        .replace("__FINISH__", FINISH_SEND_RAW)
+}
+
+fn raw_paste_js(spec_json: &str) -> String {
+    RAW_SEND_JS
+        .replace("__SPEC__", spec_json)
+        .replace("__FINISH__", FINISH_PASTE_RAW)
+}
 
 /// Replay a draft captured from WorkBuddy's own prompt box into the target
 /// conversation and send it through the client's send action.
@@ -1336,30 +1439,36 @@ pub fn send_raw_draft(
         "references": draft.references,
     });
     let spec_json = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".to_string());
-    let js = RAW_SEND_JS.replace("__SPEC__", &spec_json);
+    let js = raw_send_js(&spec_json);
     let result = session.evaluate(&js, true, timeout_secs.max(120.0));
     session.close();
-    match result {
-        Ok(value) => {
-            if value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-                (true, "Queued prompt sent.".to_string())
-            } else {
-                let code = value
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .unwrap_or("send-failed");
-                let message = value
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("The client refused to send the prompt.");
-                (false, format!("{message} [{code}]"))
-            }
-        }
-        Err(err) => (
-            false,
-            format!("Debug protocol error while sending the prompt: {err}"),
-        ),
+    finish_result(result)
+}
+
+/// Replay a draft captured from WorkBuddy's composer into the currently open
+/// prompt box WITHOUT sending it (so it can be edited in the client first).
+pub fn paste_raw_draft(
+    draft: &crate::prompt_queue::RawDraft,
+    port: u16,
+    timeout_secs: f64,
+) -> (bool, String) {
+    if draft.is_empty() {
+        return (false, "The captured prompt is empty.".to_string());
     }
+    let mut session = match connect_open_page(port, timeout_secs) {
+        Ok(session) => session,
+        Err(msg) => return (false, msg),
+    };
+    let spec = json!({
+        "paste": true,
+        "sessionId": "",
+        "blocks": draft.blocks,
+        "references": draft.references,
+    });
+    let spec_json = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".to_string());
+    let result = session.evaluate(&raw_paste_js(&spec_json), true, timeout_secs.max(60.0));
+    session.close();
+    finish_result(result)
 }
 
 #[cfg(test)]
@@ -1415,6 +1524,24 @@ mod tests {
     }
 
     #[test]
+    fn paste_js_variants_place_the_prompt_without_sending() {
+        let spec = json!({"paste": true, "sessionId": "", "blocks": [{"type": "text", "text": "hi"}], "references": []});
+        let js = raw_paste_js(&serde_json::to_string(&spec).unwrap());
+        assert!(js.contains("\"paste\":true"));
+        assert!(js.contains("api.setBlocks(spec.blocks"));
+        assert!(js.contains("code: 'pasted'"));
+        assert!(!js.contains("api.send()"), "paste must never send");
+        let parts = vec![OutgoingPart::Text("hello".into())];
+        let mut rich_spec = build_rich_spec("", &parts);
+        rich_spec["paste"] = json!(true);
+        let js = rich_paste_js(&serde_json::to_string(&rich_spec).unwrap());
+        assert!(js.contains("code: 'pasted'"));
+        assert!(!js.contains("api.send()"), "paste must never send");
+        // The send variants still send.
+        assert!(rich_send_js(&serde_json::to_string(&rich_spec).unwrap()).contains("api.send()"));
+    }
+
+    #[test]
     fn raw_send_js_embeds_blocks_and_references() {
         let draft = crate::prompt_queue::RawDraft {
             composer: "conversation:abc".into(),
@@ -1422,7 +1549,7 @@ mod tests {
             references: vec![json!({"id": "r1"})],
         };
         let spec = json!({"sessionId": "abc", "blocks": draft.blocks, "references": draft.references});
-        let js = RAW_SEND_JS.replace("__SPEC__", &serde_json::to_string(&spec).unwrap());
+        let js = raw_send_js(&serde_json::to_string(&spec).unwrap());
         assert!(js.contains("\"sessionId\":\"abc\""));
         assert!(js.contains("\"references\":[{\"id\":\"r1\"}]"));
         assert!(js.contains("api.setBlocks(spec.blocks"));

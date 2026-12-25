@@ -52,6 +52,7 @@ impl QuestApp {
         let mut restart_clicked = false;
         let mut attach_clicked = false;
         let mut import_clicked = false;
+        let mut paste_id: Option<String> = None;
         let mut quote_clicked = false;
         let mut refresh_quotes = false;
         let mut close_quotes = false;
@@ -520,6 +521,26 @@ impl QuestApp {
                                     if !rich.is_empty() {
                                         let _ = pill(ui, &rich, BLUE);
                                     }
+                                    if !matches!(
+                                        item.status,
+                                        prompt_queue::ItemStatus::InFlight
+                                            | prompt_queue::ItemStatus::Done
+                                    ) && btn_small_icon(
+                                        ui,
+                                        Icon::ArrowRight,
+                                        if self.queue_paste_busy {
+                                            "Pasting..."
+                                        } else {
+                                            "Paste to WorkBuddy"
+                                        },
+                                        ButtonKind::Secondary,
+                                        !self.queue_paste_busy,
+                                    )
+                                    .on_hover_text("Paste this queued prompt into WorkBuddy's prompt box without sending it, so you can edit it there (attachments and quoted replies included).")
+                                    .clicked()
+                                    {
+                                        paste_id = Some(item.id.clone());
+                                    }
                                     if item.status == prompt_queue::ItemStatus::Pending
                                         && btn_small_icon(
                                             ui,
@@ -581,6 +602,9 @@ impl QuestApp {
         // ----------------------------------------------------------- actions
         if import_clicked {
             self.import_queue_prompt_from_workbuddy();
+        }
+        if let Some(id) = paste_id {
+            self.paste_queue_item_to_workbuddy(&id);
         }
         if attach_clicked {
             self.pick_queue_files();

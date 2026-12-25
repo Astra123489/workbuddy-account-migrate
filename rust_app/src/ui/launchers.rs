@@ -553,6 +553,44 @@ impl QuestApp {
         });
     }
 
+    /// Paste one queued prompt into WorkBuddy's prompt box WITHOUT sending it,
+    /// so it can be edited in the client (attachments and quotes included).
+    pub(super) fn paste_queue_item_to_workbuddy(&mut self, id: &str) {
+        if self.queue_paste_busy {
+            return;
+        }
+        let Some(item) = self
+            .queue
+            .snapshot()
+            .items
+            .into_iter()
+            .find(|i| i.id == id)
+        else {
+            return;
+        };
+        self.queue_paste_busy = true;
+        let port = self.router_cfg.debug_port;
+        let item_id = item.id.clone();
+        self.push_log(format!(
+            "Pasting queued prompt {item_id} into WorkBuddy's prompt box (not sent)..."
+        ));
+        self.spawn(move |tx| {
+            let outcome = if let Some(raw) = item.raw_draft.clone() {
+                client_control::paste_raw_draft(&raw, port, 60.0)
+            } else {
+                match prompt_queue::outgoing_parts(&item) {
+                    Ok(parts) => client_control::paste_parts(&parts, port, 60.0),
+                    Err(err) => (false, err),
+                }
+            };
+            let result = if outcome.0 { Ok(outcome.1) } else { Err(outcome.1) };
+            let _ = tx.send(Msg::QueuePasted {
+                id: item_id,
+                result,
+            });
+        });
+    }
+
     /// Read the replies rendered in the open WorkBuddy chat for "Add to conversation".
     pub(super) fn refresh_queue_quotes(&mut self) {
         if self.queue_quote_loading {

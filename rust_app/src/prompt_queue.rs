@@ -680,7 +680,7 @@ fn short_prompt(text: &str) -> String {
 
 /// Turn a queued item into ordered outgoing parts, reading Quest's copies of
 /// the attached files.
-fn outgoing_parts(item: &QueueItem) -> Result<Vec<client_control::OutgoingPart>, String> {
+pub(crate) fn outgoing_parts(item: &QueueItem) -> Result<Vec<client_control::OutgoingPart>, String> {
     let mut out = Vec::new();
     for seg in item.parts() {
         match seg {

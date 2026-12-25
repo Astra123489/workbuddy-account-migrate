@@ -683,6 +683,25 @@ impl QuestApp {
                     }
                 }
             }
+            Msg::QueuePasted { id, result } => {
+                self.queue_paste_busy = false;
+                match result {
+                    Ok(msg) => {
+                        self.push_log(format!("Prompt {id}: {msg}"));
+                        self.push_toast(
+                            ToastKind::Success,
+                            "Pasted into WorkBuddy",
+                            format!(
+                                "Prompt {id} is in WorkBuddy's prompt box (not sent). Edit it there, then send it or copy it back."
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        self.push_log(format!("Pasting prompt {id} failed: {err}"));
+                        self.push_toast(ToastKind::Error, "Paste to WorkBuddy failed", err);
+                    }
+                }
+            }
             Msg::QueueQuoteCandidates(result) => {
                 self.queue_quote_loading = false;
                 match result {
