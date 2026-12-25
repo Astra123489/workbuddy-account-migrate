@@ -878,6 +878,98 @@ pub fn probe_messages(port: u16, limit: usize) -> Result<ConversationMessages, S
     })
 }
 
+/// Text the user selected inside a WorkBuddy reply ("Add to conversation").
+#[derive(Debug, Clone)]
+pub struct ComposerSelection {
+    pub message_id: String,
+    pub conversation_id: String,
+    pub exact: String,
+    pub start: usize,
+    pub end: usize,
+    pub preview: String,
+}
+
+/// Reads the live DOM selection when it sits inside one assistant reply.
+const SELECTION_PROBE_JS: &str = r#"
+(() => {
+  const sel = window.getSelection ? window.getSelection() : null;
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return { selection: null };
+  const range = sel.getRangeAt(0);
+  // WorkBuddy overrides Selection#toString, so read the text from the range.
+  const exact = range.toString();
+  if (!exact || !exact.trim()) return { selection: null };
+  const elementOf = (n) => (n && n.nodeType === 1 ? n : (n ? n.parentElement : null));
+  const startEl = elementOf(range.startContainer);
+  const endEl = elementOf(range.endContainer);
+  if (!startEl || !endEl) return { selection: null };
+  const msgEl = startEl.closest ? startEl.closest('[data-message-id]') : null;
+  const endMsgEl = endEl.closest ? endEl.closest('[data-message-id]') : null;
+  if (!msgEl || !endMsgEl || msgEl !== endMsgEl) return { selection: null };
+  const content = msgEl.querySelector('[data-assistant-content]');
+  if (!content || !content.contains(range.startContainer)) return { selection: null };
+  const pre = document.createRange();
+  pre.selectNodeContents(content);
+  try { pre.setEnd(range.startContainer, range.startOffset); } catch (e) { return { selection: null }; }
+  const start = pre.toString().length;
+  const holder = document.querySelector('[data-conversation-input-id]');
+  return {
+    selection: {
+      messageId: msgEl.getAttribute('data-message-id') || '',
+      conversationId: holder ? (holder.getAttribute('data-conversation-input-id') || '') : '',
+      exact: exact,
+      start: start,
+      end: start + exact.length,
+      preview: exact.replace(/\s+/g, ' ').trim().slice(0, 240),
+    },
+  };
+})()
+"#;
+
+/// Read the text the user currently has selected in a WorkBuddy reply.
+/// Returns `Ok(None)` when there is no usable selection (nothing selected,
+/// selection outside an assistant reply, or several messages selected).
+pub fn probe_selection(port: u16) -> Result<Option<ComposerSelection>, String> {
+    let page = cdp::wait_for_page(port, 0.8, 0.2).ok_or_else(|| {
+        "WorkBuddy's debug endpoint is not reachable. Open the chat you want to quote from, or use 'Restart client with automation'."
+            .to_string()
+    })?;
+    let Some(ws_url) = page
+        .get("webSocketDebuggerUrl")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return Err("The client debug endpoint did not expose a page.".to_string());
+    };
+    let mut session = CDPSession::new(&ws_url, 8.0)
+        .map_err(|e| format!("Could not connect to the client debug endpoint: {e}"))?;
+    let _ = session.call("Runtime.enable", None, 8.0);
+    let value = session.evaluate(SELECTION_PROBE_JS, true, 8.0);
+    session.close();
+    let value = value.map_err(|e| format!("Could not read the selection: {e}"))?;
+    Ok(parse_selection(&value))
+}
+
+fn parse_selection(value: &Value) -> Option<ComposerSelection> {
+    let sel = value.get("selection")?.as_object()?;
+    let message_id = sel.get("messageId").and_then(Value::as_str).unwrap_or("");
+    let exact = sel.get("exact").and_then(Value::as_str).unwrap_or("");
+    if message_id.is_empty() || exact.trim().is_empty() {
+        return None;
+    }
+    Some(ComposerSelection {
+        message_id: message_id.to_string(),
+        conversation_id: sel
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        exact: exact.to_string(),
+        start: sel.get("start").and_then(Value::as_u64).unwrap_or(0) as usize,
+        end: sel.get("end").and_then(Value::as_u64).unwrap_or(0) as usize,
+        preview: sel.get("preview").and_then(Value::as_str).unwrap_or("").to_string(),
+    })
+}
+
 fn build_rich_spec(session_id: &str, parts: &[OutgoingPart]) -> Value {
     let mut attachments: Vec<Value> = Vec::new();
     let mut quotes: Vec<Value> = Vec::new();
@@ -1574,5 +1666,47 @@ mod tests {
         assert!(js.contains("const limit = 40;"));
         assert!(js.contains("data-assistant-content"));
         assert!(js.contains("data-message-processing"));
+    }
+
+    #[test]
+    fn selection_probe_reads_the_selection_inside_one_reply() {
+        assert!(SELECTION_PROBE_JS.contains("getSelection"));
+        assert!(SELECTION_PROBE_JS.contains("isCollapsed"));
+        assert!(SELECTION_PROBE_JS.contains("data-message-id"));
+        assert!(SELECTION_PROBE_JS.contains("data-assistant-content"));
+        assert!(SELECTION_PROBE_JS.contains("data-conversation-input-id"));
+        assert!(SELECTION_PROBE_JS.contains("setEnd(range.startContainer, range.startOffset)"));
+        // WorkBuddy overrides Selection#toString, so the text must come from the range.
+        assert!(SELECTION_PROBE_JS.contains("range.toString()"));
+        assert!(!SELECTION_PROBE_JS.contains("sel.toString()"));
+    }
+
+    #[test]
+    fn parse_selection_requires_a_message_and_text() {
+        let full = json!({
+            "selection": {
+                "messageId": "m-1",
+                "conversationId": "c-1",
+                "exact": "quoted words",
+                "start": 12,
+                "end": 24,
+                "preview": "quoted words"
+            }
+        });
+        let parsed = parse_selection(&full).expect("selection");
+        assert_eq!(parsed.message_id, "m-1");
+        assert_eq!(parsed.conversation_id, "c-1");
+        assert_eq!(parsed.exact, "quoted words");
+        assert_eq!(parsed.start, 12);
+        assert_eq!(parsed.end, 24);
+
+        assert!(parse_selection(&json!({"selection": null})).is_none());
+        assert!(parse_selection(&json!({})).is_none());
+        assert!(
+            parse_selection(&json!({"selection": {"messageId": "", "exact": "x"}})).is_none()
+        );
+        assert!(
+            parse_selection(&json!({"selection": {"messageId": "m-1", "exact": "   "}})).is_none()
+        );
     }
 }

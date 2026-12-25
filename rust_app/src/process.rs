@@ -314,19 +314,111 @@ fn win_process_tree_snapshot() -> Vec<ProcNode> {
     Vec::new()
 }
 
+/// Environment marker set on a relaunched instance that should restart the
+/// client with the automation port as soon as it is up.
+pub const PENDING_RESTART_ENV: &str = "WORKBUDDY_QUEST_PENDING_RESTART";
+
+/// How many times a Quest instance may relaunch itself detached before it
+/// gives up (guards against loops when the outer job forbids breakaway).
+const RELOCATE_ATTEMPTS_ENV: &str = "WORKBUDDY_QUEST_RELOCATE_ATTEMPTS";
+const MAX_RELOCATE_ATTEMPTS: u32 = 2;
+
+fn env_u32(name: &str) -> u32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// True when the detached relaunch budget for this process is not spent yet.
+pub fn detach_attempt_allowed(attempts: u32) -> bool {
+    attempts < MAX_RELOCATE_ATTEMPTS
+}
+
+/// True when killing WorkBuddy would also terminate this process: Quest lives
+/// in WorkBuddy's kill-on-close job object or below it in the process tree.
+/// Restarting the client in-place would then close Quest before it can launch
+/// the client again, so the work has to be handed to a detached copy.
+pub fn shares_workbuddy_job() -> bool {
+    #[cfg(windows)]
+    {
+        if in_kill_on_close_job() {
+            return true;
+        }
+        let tree = win_process_tree_snapshot();
+        workbuddy_ancestor_pid(&tree, std::process::id()).is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// True when this instance was started by a detached relaunch that asked it to
+/// restart the client with automation.
+pub fn pending_restart_requested() -> bool {
+    std::env::var_os(PENDING_RESTART_ENV).is_some()
+}
+
 /// Script that waits for this instance to exit, then starts the executable
 /// again with the detached marker set, and deletes itself.
 #[cfg(windows)]
-fn relocation_script(exe: &str, args: &[String], delay_secs: u32) -> String {
+fn relocation_script_with_env(
+    exe: &str,
+    args: &[String],
+    delay_secs: u32,
+    env: &[(&str, &str)],
+) -> String {
     let safe = exe.replace('"', "");
     let mut arg_line = String::new();
     for a in args {
         arg_line.push_str(&format!(" \"{}\"", a.replace('"', "")));
     }
+    let mut env_lines = String::new();
+    for (k, v) in env {
+        env_lines.push_str(&format!("set \"{k}={v}\"\r\n"));
+    }
     let pings = delay_secs.max(1) + 1; // `ping -n N` waits N-1 seconds
     format!(
-        "@echo off\r\nsetlocal\r\nping -n {pings} 127.0.0.1 >nul\r\nset \"{DETACHED_ENV}=1\"\r\nstart \"\" \"{safe}\"{arg_line}\r\n(goto) 2>nul & del \"%~f0\"\r\n"
+        "@echo off\r\nsetlocal\r\nping -n {pings} 127.0.0.1 >nul\r\nset \"{DETACHED_ENV}=1\"\r\n{env_lines}start \"\" \"{safe}\"{arg_line}\r\n(goto) 2>nul & del \"%~f0\"\r\n"
     )
+}
+
+#[cfg(windows)]
+fn relocation_script(exe: &str, args: &[String], delay_secs: u32) -> String {
+    relocation_script_with_env(exe, args, delay_secs, &[])
+}
+
+/// Start a helper script outside this process's job object so it survives when
+/// the job (or WorkBuddy) closes.
+#[cfg(windows)]
+fn spawn_detached_script(script_path: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let spawn_with = |flags: u32| -> bool {
+        Command::new("cmd")
+            .arg("/C")
+            .arg(script_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(flags)
+            .spawn()
+            .is_ok()
+    };
+    if spawn_with(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB) {
+        return true;
+    }
+    // The job object did not allow breakaway: let the desktop shell start the
+    // script outside our job.
+    Command::new("explorer.exe")
+        .arg(script_path)
+        .spawn()
+        .is_ok()
 }
 
 /// If Quest was launched from inside WorkBuddy's process tree, start a fresh
@@ -337,12 +429,6 @@ fn relocation_script(exe: &str, args: &[String], delay_secs: u32) -> String {
 /// This is what keeps Quest alive when an account switch kills WorkBuddy.
 #[cfg(windows)]
 pub fn relocate_out_of_workbuddy_tree() -> bool {
-    use std::os::windows::process::CommandExt;
-    use std::process::Stdio;
-    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
     if std::env::var_os(DETACHED_ENV).is_some() {
         return false;
     }
@@ -363,30 +449,47 @@ pub fn relocate_out_of_workbuddy_tree() -> bool {
     if fs::write(&script_path, relocation_script(&exe_str, &args, 2)).is_err() {
         return false;
     }
-    let spawn_with = |flags: u32| -> bool {
-        Command::new("cmd")
-            .arg("/C")
-            .arg(&script_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(flags)
-            .spawn()
-            .is_ok()
-    };
-    if spawn_with(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB) {
-        return true;
-    }
-    // The job object did not allow breakaway: let the desktop shell start the
-    // script outside our job.
-    Command::new("explorer.exe")
-        .arg(&script_path)
-        .spawn()
-        .is_ok()
+    spawn_detached_script(&script_path)
 }
 
 #[cfg(not(windows))]
 pub fn relocate_out_of_workbuddy_tree() -> bool {
+    false
+}
+
+/// Start a detached copy of Quest that restarts the client with the automation
+/// debug port on startup (used when this instance shares WorkBuddy's job).
+/// Returns true when the helper was started; the caller should then exit.
+#[cfg(windows)]
+pub fn relaunch_detached_for_client_restart() -> bool {
+    let attempts = env_u32(RELOCATE_ATTEMPTS_ENV);
+    if !detach_attempt_allowed(attempts) {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe_str = exe.to_string_lossy().into_owned();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let next = (attempts + 1).to_string();
+    let script_path = std::env::temp_dir().join(format!(
+        "workbuddy-quest-detach-{}.cmd",
+        std::process::id()
+    ));
+    let script = relocation_script_with_env(
+        &exe_str,
+        &args,
+        1,
+        &[(PENDING_RESTART_ENV, "1"), (RELOCATE_ATTEMPTS_ENV, next.as_str())],
+    );
+    if fs::write(&script_path, script).is_err() {
+        return false;
+    }
+    spawn_detached_script(&script_path)
+}
+
+#[cfg(not(windows))]
+pub fn relaunch_detached_for_client_restart() -> bool {
     false
 }
 
@@ -828,7 +931,12 @@ pub fn launch_workbuddy(
 /// their single-instance lock and SQLite WAL handles, then starts the client
 /// and deletes itself.
 #[cfg(windows)]
-fn restart_script(target: &str, delay_secs: u32) -> String {
+fn restart_script_with(
+    target: &str,
+    delay_secs: u32,
+    args: &[String],
+    env: &[(String, String)],
+) -> String {
     let safe = target.replace('"', "");
     let parent = Path::new(&safe)
         .parent()
@@ -839,10 +947,23 @@ fn restart_script(target: &str, delay_secs: u32) -> String {
     } else {
         format!("cd /d \"{parent}\"\r\n")
     };
+    let mut env_lines = String::new();
+    for (k, v) in env {
+        env_lines.push_str(&format!("set \"{k}={}\"\r\n", v.replace('"', "")));
+    }
+    let mut arg_line = String::new();
+    for a in args {
+        arg_line.push_str(&format!(" \"{}\"", a.replace('"', "")));
+    }
     let pings = delay_secs.max(1) + 1; // `ping -n N` waits N-1 seconds
     format!(
-        "@echo off\r\nsetlocal\r\nping -n {pings} 127.0.0.1 >nul\r\n{cd_line}if exist \"{safe}\" start \"\" \"{safe}\"\r\n(goto) 2>nul & del \"%~f0\"\r\n"
+        "@echo off\r\nsetlocal\r\nping -n {pings} 127.0.0.1 >nul\r\n{cd_line}{env_lines}if exist \"{safe}\" start \"\" \"{safe}\"{arg_line}\r\n(goto) 2>nul & del \"%~f0\"\r\n"
     )
+}
+
+#[cfg(all(windows, test))]
+fn restart_script(target: &str, delay_secs: u32) -> String {
+    restart_script_with(target, delay_secs, &[], &[])
 }
 
 /// Start the relaunch helper detached from this process (and its job object).
@@ -852,42 +973,25 @@ fn restart_script(target: &str, delay_secs: u32) -> String {
 /// WorkBuddy (for example when Quest itself was launched inside WorkBuddy's
 /// kill-on-close job object).
 #[cfg(windows)]
-fn spawn_restart_helper(target: &str, delay_secs: u32) -> bool {
-    use std::os::windows::process::CommandExt;
-    use std::process::Stdio;
-    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
+fn spawn_restart_helper_with(
+    target: &str,
+    delay_secs: u32,
+    args: &[String],
+    env: &[(String, String)],
+) -> bool {
     let script_path = std::env::temp_dir().join(format!(
         "workbuddy-quest-restart-{}.cmd",
         std::process::id()
     ));
-    if fs::write(&script_path, restart_script(target, delay_secs)).is_err() {
+    if fs::write(&script_path, restart_script_with(target, delay_secs, args, env)).is_err() {
         return false;
     }
-    let spawn_with = |flags: u32| -> bool {
-        Command::new("cmd")
-            .arg("/C")
-            .arg(&script_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(flags)
-            .spawn()
-            .is_ok()
-    };
-    if spawn_with(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB) {
-        return true;
-    }
-    if spawn_with(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP) {
-        return true;
-    }
-    // Last resort: let the desktop shell start the script outside our job.
-    Command::new("explorer.exe")
-        .arg(&script_path)
-        .spawn()
-        .is_ok()
+    spawn_detached_script(&script_path)
+}
+
+#[cfg(windows)]
+fn spawn_restart_helper(target: &str, delay_secs: u32) -> bool {
+    spawn_restart_helper_with(target, delay_secs, &[], &[])
 }
 
 /// Terminate running WorkBuddy processes and start a fresh instance.
@@ -933,6 +1037,48 @@ pub fn restart_workbuddy(exe_path: &str) -> (bool, String) {
     } else {
         (false, format!("{kill_msg}\n{launch_msg}"))
     }
+}
+
+/// Restart the client with the automation debug port and reopen the queue's
+/// conversation.
+///
+/// The relaunch helper is started *before* the client is killed so WorkBuddy
+/// always comes back with the debug port, even when Quest itself is terminated
+/// together with the client (Quest running inside WorkBuddy's job object).
+pub fn restart_client_with_automation(
+    session_id: &str,
+    edition: &str,
+    port: u16,
+) -> (bool, String) {
+    let target = find_workbuddy_executable();
+    if target.is_empty() || !Path::new(&target).exists() {
+        return (
+            false,
+            "Could not find the WorkBuddy executable to restart automatically.".to_string(),
+        );
+    }
+    let mut args: Vec<String> = Vec::new();
+    if !session_id.trim().is_empty() {
+        args.push(chat_deep_link(session_id, edition));
+    }
+    let env = debug_env(port);
+    #[cfg(windows)]
+    {
+        if spawn_restart_helper_with(&target, 3, &args, &env) {
+            let (_killed, kill_msg) = kill_workbuddy_processes();
+            return (
+                true,
+                format!("{kill_msg} WorkBuddy is reopening with the automation debug port {port}."),
+            );
+        }
+    }
+    let (_killed, kill_msg) = kill_workbuddy_processes();
+    std::thread::sleep(Duration::from_millis(1500));
+    let (ok, msg) = launch_workbuddy(&target, &args, &env);
+    (
+        ok,
+        format!("{kill_msg} {msg} Automation debug port: {port}."),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1261,5 +1407,64 @@ mod tests {
         let script = relocation_script(r#"C:\bad"path\x.exe"#, &["--check-update".into()], 1);
         assert!(!script.contains(r#""C:\bad"path\x.exe""#), "{script}");
         assert!(script.contains(r#""--check-update""#), "{script}");
+    }
+
+    #[test]
+    fn relocation_script_carries_the_pending_restart_markers() {
+        let script = relocation_script_with_env(
+            r#"C:\Apps\workbuddy-quest.exe"#,
+            &[],
+            1,
+            &[
+                (PENDING_RESTART_ENV, "1"),
+                (RELOCATE_ATTEMPTS_ENV, "2"),
+            ],
+        );
+        assert!(script.contains("set \"WORKBUDDY_QUEST_DETACHED=1\""), "{script}");
+        assert!(
+            script.contains("set \"WORKBUDDY_QUEST_PENDING_RESTART=1\""),
+            "{script}"
+        );
+        assert!(
+            script.contains("set \"WORKBUDDY_QUEST_RELOCATE_ATTEMPTS=2\""),
+            "{script}"
+        );
+        // The pending-restart marker is only set by the relaunch helper, never
+        // by a plain relocation.
+        let plain = relocation_script(r#"C:\Apps\workbuddy-quest.exe"#, &[], 2);
+        assert!(!plain.contains(PENDING_RESTART_ENV), "{plain}");
+    }
+
+    #[test]
+    fn detach_attempts_are_bounded() {
+        assert!(detach_attempt_allowed(0));
+        assert!(detach_attempt_allowed(1));
+        assert!(!detach_attempt_allowed(2));
+        assert!(!detach_attempt_allowed(7));
+    }
+
+    #[test]
+    fn restart_script_with_automation_sets_the_debug_port_and_deep_link() {
+        let args = vec!["workbuddy-ai://chat/abc-123".to_string()];
+        let env = debug_env(9333);
+        let script = restart_script_with(
+            r#"G:\Code\WorkBuddyAI\versions\5.13.4\WorkBuddyAI-app.exe"#,
+            3,
+            &args,
+            &env,
+        );
+        assert!(script.contains("ping -n 4 127.0.0.1 >nul"), "{script}");
+        assert!(
+            script.contains("set \"WORKBUDDY_REMOTE_DEBUGGING_PORT=9333\""),
+            "{script}"
+        );
+        assert!(
+            script.contains(r#"start "" "G:\Code\WorkBuddyAI\versions\5.13.4\WorkBuddyAI-app.exe" "workbuddy-ai://chat/abc-123""#),
+            "{script}"
+        );
+        // No deep link and no debug env for a plain restart.
+        let plain = restart_script(r#"C:\wb\WorkBuddy.exe"#, 3);
+        assert!(!plain.contains("WORKBUDDY_REMOTE_DEBUGGING_PORT"), "{plain}");
+        assert!(!plain.contains("workbuddy-ai://"), "{plain}");
     }
 }

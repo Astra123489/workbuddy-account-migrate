@@ -42,6 +42,7 @@ use crate::quota_sync;
 use crate::router::{AccountRouter, AccountSnapshot, RouterConfig, RouterState};
 use crate::session;
 use crate::update::{self, UpdateEvent, UpdateInfo, UpdateSettings};
+use crate::ui_settings::UiSettings;
 use crate::usage::{self, UsageReport};
 
 use theme::*;
@@ -83,6 +84,35 @@ impl Tab {
             Tab::Queue => "Queue",
             Tab::Backups => "Backups",
             Tab::Router => "Router",
+        }
+    }
+
+    /// Stable key stored in `ui_settings.json`.
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Tab::Dashboard => "dashboard",
+            Tab::Merge => "merge",
+            Tab::Session => "session",
+            Tab::Tasks => "tasks",
+            Tab::Queue => "queue",
+            Tab::Backups => "backups",
+            Tab::Router => "router",
+        }
+    }
+
+    pub(super) fn is_visible(self, settings: &UiSettings) -> bool {
+        !settings.is_hidden(self.key())
+    }
+
+    pub(super) fn description(self) -> &'static str {
+        match self {
+            Tab::Dashboard => "Credits, tokens, savings and the activity heatmap.",
+            Tab::Merge => "Move sessions, groups, memory and connectors between accounts.",
+            Tab::Session => "Copy, move or reassign a single conversation.",
+            Tab::Tasks => "Browse and restore historical task and todo lists.",
+            Tab::Queue => "Queue prompts, paste them into WorkBuddy and restart the client with automation.",
+            Tab::Backups => "Inspect migration backups and roll them back.",
+            Tab::Router => "Automatic account switching, quotas and daily credits.",
         }
     }
 
@@ -174,6 +204,7 @@ pub(super) enum Msg {
     FolderPicked(Option<String>),
     QueueFilesPicked(Vec<String>),
     QueueQuoteCandidates(Result<client_control::ConversationMessages, String>),
+    QueueSelection(Result<Option<client_control::ComposerSelection>, String>),
     QueueDraftImported(Result<client_control::TakenDraft, String>),
     QueuePasted {
         id: String,
@@ -387,6 +418,8 @@ pub struct QuestApp {
     queue_quote_msgs: Vec<client_control::ConversationMessage>,
     queue_quote_error: Option<String>,
     queue_quote_conversation: String,
+    /// True when the picker was opened because nothing was selected in WorkBuddy.
+    queue_quote_no_selection: bool,
     /// True while "Copy from WorkBuddy" is reading the client's prompt box.
     queue_import_busy: bool,
     /// True while a queued prompt is being pasted into WorkBuddy's prompt box.
@@ -411,6 +444,11 @@ pub struct QuestApp {
     quotas_open: bool,
     quota_detail_uid: Option<String>,
     restart_prompt: Option<String>,
+    /// Which sidebar pages are visible (persisted in `ui_settings.json`).
+    ui_settings: UiSettings,
+    settings_open: bool,
+    /// Set when this instance was relaunched detached to restart the client.
+    pending_restart: bool,
 
     // Auto-update
     update_settings: UpdateSettings,
@@ -432,8 +470,17 @@ impl QuestApp {
         let (queue_tx, queue_rx) = mpsc::channel::<prompt_queue::QueueEvent>();
         let queue = prompt_queue::QueueRuntime::new();
         let update_settings = UpdateSettings::load();
+        let ui_settings = UiSettings::load();
+        let mut tab = Tab::Dashboard;
+        if !tab.is_visible(&ui_settings) {
+            tab = Tab::ALL
+                .into_iter()
+                .find(|t| t.is_visible(&ui_settings))
+                .unwrap_or(Tab::Dashboard);
+        }
+        let pending_restart = process::pending_restart_requested();
         let mut app = Self {
-            tab: Tab::Dashboard,
+            tab,
             edition,
             custom_dir,
             use_custom,
@@ -515,6 +562,7 @@ impl QuestApp {
             queue_quote_msgs: Vec::new(),
             queue_quote_error: None,
             queue_quote_conversation: String::new(),
+            queue_quote_no_selection: false,
             queue_import_busy: false,
             queue_paste_busy: false,
             process_running: false,
@@ -533,6 +581,9 @@ impl QuestApp {
             quotas_open: false,
             quota_detail_uid: None,
             restart_prompt: None,
+            ui_settings,
+            settings_open: false,
+            pending_restart,
             update_settings,
             update_info: None,
             update_status: format!("Up to date (v{})", update::CURRENT_VERSION),
@@ -750,6 +801,8 @@ impl QuestApp {
             self.guide_open = false;
         } else if self.about_open {
             self.about_open = false;
+        } else if self.settings_open {
+            self.settings_open = false;
         } else {
             return false;
         }
@@ -777,6 +830,9 @@ impl QuestApp {
         }
         if keep != ModalKind::RestartPrompt {
             self.restart_prompt = None;
+        }
+        if keep != ModalKind::Settings {
+            self.settings_open = false;
         }
     }
 
@@ -812,6 +868,25 @@ impl QuestApp {
     fn open_about(&mut self) {
         self.close_all_other_modals(ModalKind::About);
         self.about_open = true;
+    }
+
+    fn open_settings(&mut self) {
+        self.close_all_other_modals(ModalKind::Settings);
+        self.settings_open = true;
+    }
+
+    /// If the open page was just hidden, move to the first visible page.
+    fn ensure_visible_tab(&mut self) {
+        if self.tab.is_visible(&self.ui_settings) {
+            return;
+        }
+        if let Some(next) = Tab::ALL
+            .into_iter()
+            .find(|t| t.is_visible(&self.ui_settings))
+        {
+            self.tab = next;
+            self.on_tab_opened(next);
+        }
     }
 
     fn open_quotas(&mut self) {
@@ -981,6 +1056,7 @@ enum ModalKind {
     QuotaDetail,
     Checkin,
     RestartPrompt,
+    Settings,
 }
 
 impl Drop for QuestApp {

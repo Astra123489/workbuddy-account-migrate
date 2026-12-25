@@ -702,6 +702,45 @@ impl QuestApp {
                     }
                 }
             }
+            Msg::QueueSelection(result) => {
+                self.queue_quote_loading = false;
+                match result {
+                    Ok(Some(sel)) => {
+                        let seg = prompt_queue::Segment::Quote {
+                            message_id: sel.message_id.clone(),
+                            exact: sel.exact.clone(),
+                            start: Some(sel.start),
+                            end: Some(sel.end),
+                            conversation_id: sel.conversation_id.clone(),
+                        };
+                        self.insert_queue_segments(vec![seg]);
+                        self.queue_quote_open = false;
+                        self.queue_quote_no_selection = false;
+                        self.push_log(format!(
+                            "Quoted the text selected in WorkBuddy: {}",
+                            truncate(&sel.preview, 70)
+                        ));
+                        self.push_toast(
+                            ToastKind::Success,
+                            "Quoted selection",
+                            "The text you selected in WorkBuddy is now a quote chip in the prompt.",
+                        );
+                    }
+                    Ok(None) => {
+                        // Nothing selected in a reply: fall back to picking a
+                        // whole reply, and say why the list opened.
+                        self.queue_quote_no_selection = true;
+                        self.queue_quote_open = true;
+                        self.refresh_queue_quotes();
+                    }
+                    Err(err) => {
+                        self.queue_quote_no_selection = false;
+                        self.queue_quote_open = true;
+                        self.queue_quote_msgs.clear();
+                        self.queue_quote_error = Some(err);
+                    }
+                }
+            }
             Msg::QueueQuoteCandidates(result) => {
                 self.queue_quote_loading = false;
                 match result {

@@ -347,6 +347,11 @@ pub fn update_config_file() -> PathBuf {
     app_root().join("update_config.json")
 }
 
+/// Quest UI preferences (which sidebar pages are visible).
+pub fn ui_settings_file() -> PathBuf {
+    app_root().join("ui_settings.json")
+}
+
 pub fn router_log_dir() -> PathBuf {
     app_root().join("auto_router_logs")
 }

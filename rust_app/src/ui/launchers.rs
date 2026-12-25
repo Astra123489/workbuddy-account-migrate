@@ -621,6 +621,22 @@ impl QuestApp {
         ));
     }
 
+    /// "Add to conversation": quote the text currently selected in the open
+    /// WorkBuddy reply. Falls back to the reply picker when nothing is selected
+    /// in a reply (or the debug port is unreachable).
+    pub(super) fn quote_from_workbuddy(&mut self) {
+        if self.queue_quote_loading {
+            return;
+        }
+        self.queue_quote_loading = true;
+        self.queue_quote_error = None;
+        let port = self.router_cfg.debug_port;
+        self.spawn(move |tx| {
+            let result = client_control::probe_selection(port);
+            let _ = tx.send(Msg::QueueSelection(result));
+        });
+    }
+
     pub(super) fn start_queue(&mut self) {
         if self.queue.is_running() {
             return;
@@ -672,6 +688,11 @@ impl QuestApp {
 
     /// Restart WorkBuddy with the automation debug port (and reopen the
     /// queue's conversation) so the prompt queue can drive the client.
+    ///
+    /// When Quest itself lives inside WorkBuddy's job object (it was started
+    /// from WorkBuddy or its terminal), killing the client would also kill
+    /// Quest before it can relaunch the client. In that case the restart is
+    /// handed to a detached copy of Quest, which performs it safely.
     pub(super) fn restart_client_with_automation(&mut self) {
         if self.is_busy("client_automation")
             || self.is_busy("process_restart")
@@ -680,21 +701,31 @@ impl QuestApp {
             return;
         }
         self.queue_confirm_restart = false;
+        if process::shares_workbuddy_job() {
+            if process::relaunch_detached_for_client_restart() {
+                self.push_log(
+                    "Quest shares WorkBuddy's job object here; handing the restart to a detached copy of Quest...",
+                );
+                thread::sleep(Duration::from_millis(120));
+                std::process::exit(0);
+            }
+            if process::running_in_kill_on_close_job() {
+                // Killing WorkBuddy would close the job and take Quest with it
+                // before the client could be launched again.
+                let msg = "Quest is running inside WorkBuddy's job object and could not detach itself, so restarting the client from here would close both apps. Open Quest from its shortcut or launcher, or start WorkBuddy with automation manually, then try again.";
+                self.push_log(msg);
+                self.push_toast(ToastKind::Error, "Restart skipped", msg);
+                return;
+            }
+        }
         self.set_busy("client_automation", true);
         let session_id = self.queue.snapshot().session_id;
         let edition = self.edition;
         let port = self.router_cfg.debug_port;
         self.push_log("Restarting WorkBuddy with the automation debug port...");
         self.spawn(move |tx| {
-            let (_killed, kill_msg) = process::kill_workbuddy_processes();
-            thread::sleep(Duration::from_millis(1500));
-            let mut args: Vec<String> = Vec::new();
-            if !session_id.is_empty() {
-                args.push(process::chat_deep_link(&session_id, edition.as_str()));
-            }
-            let env = process::debug_env(port);
-            let (ok, msg) = process::launch_workbuddy("", &args, &env);
-            let summary = format!("{kill_msg} {msg} Automation debug port: {port}.");
+            let (ok, summary) =
+                process::restart_client_with_automation(&session_id, edition.as_str(), port);
             let _ = tx.send(Msg::TaskDone {
                 key: "client_automation".into(),
                 ok,

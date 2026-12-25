@@ -18,6 +18,7 @@ pub mod quota_sync;
 pub mod router;
 pub mod session;
 pub mod ui;
+pub mod ui_settings;
 pub mod update;
 pub mod usage;
 

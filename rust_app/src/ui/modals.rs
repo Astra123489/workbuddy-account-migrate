@@ -103,6 +103,8 @@ pub(super) fn draw_modals(app: &mut QuestApp, ctx: &egui::Context) {
         guide_modal(app, ctx);
     } else if app.about_open {
         about_modal(app, ctx);
+    } else if app.settings_open {
+        settings_modal(app, ctx);
     }
 }
 
@@ -1254,5 +1256,105 @@ fn about_modal(app: &mut QuestApp, ctx: &egui::Context) {
     }
     if close {
         app.about_open = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Visible pages (settings)
+// ---------------------------------------------------------------------------
+
+fn settings_modal(app: &mut QuestApp, ctx: &egui::Context) {
+    let backdrop = modal_backdrop(ctx);
+    let mut close = backdrop;
+    let mut changed = false;
+    let mut show_all = false;
+
+    modal_area(ctx, "wb_modal_settings", 600.0, |ui| {
+        modal_header(
+            ui,
+            Icon::Sliders,
+            BLUE,
+            "Visible Pages",
+            "Choose which tools are shown in the sidebar. Hidden pages keep working and their data is untouched — turn them back on whenever you want.",
+        );
+
+        let visible = app.ui_settings.visible_count();
+        let total = crate::ui_settings::TAB_KEYS.len();
+        ui.horizontal(|ui| {
+            let _ = pill(ui, &format!("{visible} of {total} pages shown"), BLUE);
+            if visible < total {
+                let _ = pill(ui, &format!("{} hidden", total - visible), MUTED);
+            }
+        });
+        ui.add_space(4.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("settings_pages_scroll")
+            .max_height(360.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                inset_frame().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    for tab in Tab::ALL {
+                        let key = tab.key();
+                        let mut shown = !app.ui_settings.is_hidden(key);
+                        let is_last = shown && app.ui_settings.visible_count() <= 1;
+                        ui.horizontal(|ui| {
+                            let _ = icon_tile(ui, tab.icon(), tab.accent(), 26.0);
+                            ui.vertical(|ui| {
+                                ui.set_max_width((ui.available_width() - 4.0).max(120.0));
+                                if is_last {
+                                    let mut keep = true;
+                                    let _ = check_row(ui, &mut keep, tab.long_label());
+                                    muted_text(ui, "At least one page must stay visible.");
+                                } else {
+                                    if check_row(ui, &mut shown, tab.long_label())
+                                        && app.ui_settings.set_hidden(key, !shown)
+                                    {
+                                        changed = true;
+                                    }
+                                    muted_text(ui, tab.description());
+                                }
+                            });
+                        });
+                        ui.add_space(2.0);
+                    }
+                });
+            });
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if btn_small_icon(
+                ui,
+                Icon::Refresh,
+                "Show all pages",
+                ButtonKind::Secondary,
+                visible < total,
+            )
+            .clicked()
+            {
+                show_all = true;
+            }
+            if btn(ui, "Done", ButtonKind::Primary, true).clicked() {
+                close = true;
+            }
+            muted_text(ui, "Saved automatically.");
+        });
+    });
+
+    if show_all && app.ui_settings.show_all() {
+        changed = true;
+    }
+    if changed {
+        app.ui_settings.save();
+        app.ensure_visible_tab();
+        app.push_log(format!(
+            "Visible pages updated: {} of {} pages shown.",
+            app.ui_settings.visible_count(),
+            crate::ui_settings::TAB_KEYS.len()
+        ));
+    }
+    if close {
+        app.settings_open = false;
     }
 }

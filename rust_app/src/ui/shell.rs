@@ -334,7 +334,10 @@ impl QuestApp {
 
     fn sidebar_quest_path(&mut self, ui: &mut Ui) {
         section_label(ui, "Tools");
-        let tabs = Tab::ALL;
+        let tabs: Vec<Tab> = Tab::ALL
+            .into_iter()
+            .filter(|tab| tab.is_visible(&self.ui_settings))
+            .collect();
         let last_index = tabs.len().saturating_sub(1);
         ui.spacing_mut().item_spacing.y = 3.0;
         for (index, tab) in tabs.iter().enumerate() {
@@ -396,6 +399,21 @@ impl QuestApp {
                 if guide.clicked() {
                     self.open_guide();
                 }
+                let pages = btn_width(
+                    ui,
+                    Some(Icon::Sliders),
+                    "Pages",
+                    ButtonKind::Secondary,
+                    ButtonSize::Tiny,
+                    true,
+                    btn_w,
+                )
+                .on_hover_text("Choose which pages are visible in the sidebar");
+                if pages.clicked() {
+                    self.open_settings();
+                }
+                ui.end_row();
+
                 let about = btn_width(
                     ui,
                     Some(Icon::Info),
@@ -409,8 +427,6 @@ impl QuestApp {
                 if about.clicked() {
                     self.open_about();
                 }
-                ui.end_row();
-
                 let updates = btn_width(
                     ui,
                     Some(Icon::Download),
@@ -425,6 +441,8 @@ impl QuestApp {
                     self.open_about();
                     self.start_update_check(true);
                 }
+                ui.end_row();
+
                 ui.label(
                     RichText::new(format!("v{}", crate::update::CURRENT_VERSION))
                         .font(font_mono(10.0))
@@ -767,6 +785,13 @@ impl eframe::App for QuestApp {
         }
         while let Ok(event) = self.queue_rx.try_recv() {
             self.handle_queue_event(event);
+        }
+
+        // A detached copy of Quest was started to restart the client with the
+        // automation debug port (the previous instance shared WorkBuddy's job).
+        if self.pending_restart {
+            self.pending_restart = false;
+            self.restart_client_with_automation();
         }
 
         // Periodic process detection (every 4 seconds).

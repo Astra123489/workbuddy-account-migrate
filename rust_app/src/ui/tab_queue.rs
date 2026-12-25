@@ -364,7 +364,7 @@ impl QuestApp {
                     ButtonKind::Secondary,
                     true,
                 )
-                .on_hover_text("Quote a reply from the open WorkBuddy chat, like WorkBuddy's own Add to conversation.")
+                .on_hover_text("Quote the text you selected in a WorkBuddy reply, exactly like WorkBuddy's own Add to conversation. If nothing is selected, pick a whole reply from the list.")
                 .clicked()
                 {
                     quote_clicked = true;
@@ -392,8 +392,13 @@ impl QuestApp {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         let _ = pill_icon(ui, Icon::Quote, "Add to conversation", GREEN_LIGHT);
+                        let quote_hint = if self.queue_quote_no_selection {
+                            "No text was selected in a WorkBuddy reply, so pick a whole reply below — or select text in a reply and press Add to conversation again."
+                        } else {
+                            "Pick a reply rendered in the open WorkBuddy chat. It is quoted exactly like WorkBuddy's Add to conversation chip."
+                        };
                         ui.label(
-                            RichText::new("Pick a reply rendered in the open WorkBuddy chat. It is quoted exactly like WorkBuddy's Add to conversation chip.")
+                            RichText::new(quote_hint)
                                 .font(font_regular(11.3))
                                 .color(MUTED),
                         );
@@ -610,14 +615,14 @@ impl QuestApp {
             self.pick_queue_files();
         }
         if quote_clicked {
-            self.queue_quote_open = true;
-            self.refresh_queue_quotes();
+            self.quote_from_workbuddy();
         }
         if refresh_quotes {
             self.refresh_queue_quotes();
         }
         if close_quotes {
             self.queue_quote_open = false;
+            self.queue_quote_no_selection = false;
         }
         if let Some(idx) = picked_quote {
             if let Some(msg) = self.queue_quote_msgs.get(idx).cloned() {

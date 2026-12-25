@@ -1125,6 +1125,34 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.5.0 (2026-12-25)
+
+- **"Restart client with automation" no longer closes both apps**: the button
+  now starts a detached relaunch helper (which sets the debug port and reopens
+  the queue's conversation) *before* the client is killed, so WorkBuddy always
+  comes back even if Quest itself is terminated together with it. When Quest
+  lives inside WorkBuddy's kill-on-close job object (started from WorkBuddy or
+  its terminal), clicking the button first hands the restart to a detached copy
+  of Quest instead of killing the client in place; if that detach is not
+  possible the button refuses with a clear message rather than closing both
+  apps. Covered by new unit tests for the generated helper scripts and the
+  detach budget.
+- **Settings → Pages (visible sidebar pages)**: a new **Pages** button under
+  Quick Actions opens a "Visible Pages" dialog where every tool (Usage
+  Dashboard, Account Merge, Session Migration, Tasks & Todos, Prompt Queue,
+  Backup Vault, Auto Router) can be shown or hidden. Hidden pages disappear
+  from the sidebar (their data is untouched), the last visible page cannot be
+  hidden, and the choice is saved to `ui_settings.json` in the Quest app
+  folder so it survives restarts.
+- **"Add to conversation" quotes your selection**: with text selected in a
+  WorkBuddy reply, pressing **Add to conversation** in the Prompt Queue now
+  quotes exactly that selected text as an inline quote chip (message id and
+  exact start/end offsets are read from the live page selection, including
+  WorkBuddy's overridden `Selection#toString`), with no picker popping up. Only
+  when nothing is selected in a reply does the reply picker open, now with a
+  line explaining why ("No text was selected in a WorkBuddy reply…") and
+  Refresh / Close buttons.
+
 #### WorkBuddy Quest 1.4.3 (2026-12-25)
 
 - **Paste to WorkBuddy (per queued prompt)**: every queued prompt (Pending,
