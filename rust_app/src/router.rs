@@ -1792,23 +1792,114 @@ impl AccountRouter {
         session_id: Option<&str>,
         interrupted_session_id: &str,
     ) -> (bool, String) {
-        if self.config.dry_run {
+        self.move_conversation_model(
+            true,
+            target_model,
+            target_model_name,
+            session_id,
+            interrupted_session_id,
+            true,
+            false,
+        )
+    }
+
+    /// Move a conversation back to the free model on the same account.
+    ///
+    /// Used when credit routing finds that no saved account has enough credits
+    /// left and the current account still has free quota for the same model.
+    pub fn use_free_for_session(
+        &mut self,
+        target_model: &str,
+        target_model_name: &str,
+        session_id: Option<&str>,
+        interrupted_session_id: &str,
+    ) -> (bool, String) {
+        self.move_conversation_model(
+            false,
+            target_model,
+            target_model_name,
+            session_id,
+            interrupted_session_id,
+            true,
+            false,
+        )
+    }
+
+    /// Switch one conversation between free quota and paid credits because the
+    /// user pressed the header's switch button.
+    ///
+    /// Unlike the router's credit fallbacks this never sends a continue prompt
+    /// after the client restarts: the user is not recovering from a 429, so the
+    /// conversation is only reopened on the other side of the paid line.
+    pub fn switch_conversation_side(
+        &mut self,
+        to_paid: bool,
+        target_model: &str,
+        target_model_name: &str,
+        session_id: &str,
+    ) -> (bool, String) {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
             return (
                 false,
-                "Dry run: credit fallback was not performed.".to_string(),
+                "No conversation was found to switch models.".to_string(),
             );
         }
+        self.move_conversation_model(
+            to_paid,
+            target_model,
+            target_model_name,
+            Some(session_id),
+            "",
+            false,
+            true,
+        )
+    }
+
+    /// Shared body of the credit/free conversation moves: close the client,
+    /// persist the conversation's model, keep the client's paid-line cap state
+    /// in sync, relaunch the client on the same conversation and make sure the
+    /// reopened composer uses the target model.
+    #[allow(clippy::too_many_arguments)]
+    fn move_conversation_model(
+        &mut self,
+        to_paid: bool,
+        target_model: &str,
+        target_model_name: &str,
+        session_id: Option<&str>,
+        interrupted_session_id: &str,
+        auto_continue_ok: bool,
+        manual: bool,
+    ) -> (bool, String) {
+        if self.config.dry_run {
+            let msg = if manual {
+                "Dry run: the model switch was not performed."
+            } else if to_paid {
+                "Dry run: credit fallback was not performed."
+            } else {
+                "Dry run: free-model fallback was not performed."
+            };
+            return (false, msg.to_string());
+        }
         let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
-            return (
-                false,
-                "No conversation was found to switch to paid credits.".to_string(),
-            );
+            let msg = if manual {
+                "No conversation was found to switch models."
+            } else if to_paid {
+                "No conversation was found to switch to paid credits."
+            } else {
+                "No conversation was found to move back to the free model."
+            };
+            return (false, msg.to_string());
         };
         if target_model.trim().is_empty() {
-            return (
-                false,
-                "No paid credit model is mapped for the selected free model.".to_string(),
-            );
+            let msg = if manual {
+                "No target model is mapped for this conversation."
+            } else if to_paid {
+                "No paid credit model is mapped for the selected free model."
+            } else {
+                "No free model is configured for the credit fallback."
+            };
+            return (false, msg.to_string());
         }
         let edition = self.config.edition_value();
         let custom = self.config.custom_dir_opt().map(str::to_string);
@@ -1820,9 +1911,10 @@ impl AccountRouter {
         } else {
             target_model_name.trim().to_string()
         };
+        let side = if to_paid { "paid credits" } else { "free quota" };
 
         self.log(&format!(
-            "Switching conversation {} to {display} using paid credits.",
+            "Switching conversation {} to {display} using {side}.",
             session_id.chars().take(8).collect::<String>()
         ));
 
@@ -1844,17 +1936,23 @@ impl AccountRouter {
                 format!("Could not switch the conversation model: {model_msg}"),
             );
         }
-        // 2b. The client only keeps the conversation on the paid model while
-        // it believes the free line is rate-limited for this account.
+        // 2b. Keep WorkBuddy's paid-line cap state in sync: the client only
+        // keeps the conversation on the paid model while it believes the free
+        // line is rate-limited for this account; moving back to the free model
+        // drops that mark again (restoring a genuine cap if one was active).
         self.sync_paid_line_cap(&ep, &current_uid, target_model, &current_nick);
 
-        // 3. Restart the client and reopen the same conversation on credits.
-        let recently_active = !interrupted_session_id.is_empty()
-            || self.session_recently_active(session_id);
+        // 3. Restart the client and reopen the same conversation on the target side.
+        let recently_active = auto_continue_ok
+            && (!interrupted_session_id.is_empty()
+                || self.session_recently_active(session_id));
         let (launch_args, launch_env, can_continue) =
             self.launch_plan_for_move(session_id, interrupted_session_id, recently_active);
         if !launch_args.is_empty() {
-            self.log("The client will reopen the conversation on the paid model.");
+            self.log(&format!(
+                "The client will reopen the conversation on the {} model.",
+                if to_paid { "paid" } else { "free" }
+            ));
         }
         if !launch_env.is_empty() {
             self.log(&format!(
@@ -1868,144 +1966,34 @@ impl AccountRouter {
             launched = ok;
             self.log(&launch_msg);
         } else {
-            self.log("Restart is disabled; open the client manually to continue on credits.");
+            self.log(&format!(
+                "Restart is disabled; open the client manually to continue on {}.",
+                if to_paid { "credits" } else { "the free model" }
+            ));
         }
 
-        // 4. Remember the fallback so live credit evidence is tracked from now.
+        // 4. Remember which side this account is on.
         let now = now_secs();
         if !current_uid.is_empty() {
-            self.state.using_credit.insert(current_uid.clone(), now);
-            self.state.credit_exhausted.remove(&current_uid);
-        }
-        self.state.history.push(json!({
-            "ts": now,
-            "event": "use_credit",
-            "uid": current_uid,
-            "session_id": session_id,
-            "to_model": target_model,
-        }));
-        let _ = self.state.save();
-
-        let continue_now = launched
-            && self.config.restart_app
-            && can_continue
-            && !crate::prompt_queue::queue_owns_turn();
-        if continue_now {
-            self.start_continue_worker(session_id, self.config.debug_port, target_model, &display);
-        } else if launched && self.config.restart_app {
-            self.start_model_guard(session_id, self.config.debug_port, target_model, &display);
-        }
-
-        let mut summary = format!("Conversation switched to {display} using paid credits.");
-        if self.config.restart_app && !launched {
-            summary.push_str(" WorkBuddy could not be restarted automatically.");
-        }
-        (true, summary)
-    }
-
-    /// Move a conversation back to the free model on the same account.
-    ///
-    /// Used when credit routing finds that no saved account has enough credits
-    /// left and the current account still has free quota for the same model.
-    pub fn use_free_for_session(
-        &mut self,
-        target_model: &str,
-        target_model_name: &str,
-        session_id: Option<&str>,
-        interrupted_session_id: &str,
-    ) -> (bool, String) {
-        if self.config.dry_run {
-            return (
-                false,
-                "Dry run: free-model fallback was not performed.".to_string(),
-            );
-        }
-        let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
-            return (
-                false,
-                "No conversation was found to move back to the free model.".to_string(),
-            );
-        };
-        if target_model.trim().is_empty() {
-            return (
-                false,
-                "No free model is configured for the credit fallback.".to_string(),
-            );
-        }
-        let edition = self.config.edition_value();
-        let custom = self.config.custom_dir_opt().map(str::to_string);
-        let custom_ref = custom.as_deref();
-        let (current_uid, current_nick) = self.current_account();
-        let ep = paths::resolve_edition_with_custom(edition, custom_ref);
-        let display = if target_model_name.trim().is_empty() {
-            quota::display_name_for(target_model, edition, custom_ref)
-        } else {
-            target_model_name.trim().to_string()
-        };
-
-        self.log(&format!(
-            "Switching conversation {} back to {display} free quota.",
-            session_id.chars().take(8).collect::<String>()
-        ));
-
-        // 1. Close the client so the DB is not locked while the model changes.
-        let (_killed, kill_msg) = process::kill_workbuddy_processes();
-        self.log(&kill_msg);
-        thread::sleep(Duration::from_millis(1200));
-
-        // 2. Persist the per-conversation model switch back to the free model.
-        let (model_ok, model_msg) =
-            session::set_session_model(&ep, session_id, target_model, &display);
-        self.log(&model_msg);
-        if !model_ok {
-            if self.config.restart_app {
-                let _ = process::launch_workbuddy("", &[], &[]);
+            if to_paid {
+                self.state.using_credit.insert(current_uid.clone(), now);
+                self.state.credit_exhausted.remove(&current_uid);
+            } else {
+                self.state.using_credit.remove(&current_uid);
+                self.state.using_free.insert(current_uid.clone(), now);
             }
-            return (
-                false,
-                format!("Could not switch the conversation model: {model_msg}"),
-            );
         }
-        // 2b. Drop a credit-mode cap mark for this free line so the client
-        // really uses the free quota again.
-        self.sync_paid_line_cap(&ep, &current_uid, target_model, &current_nick);
-
-        // 3. Restart the client and reopen the same conversation on free quota.
-        let recently_active = !interrupted_session_id.is_empty()
-            || self.session_recently_active(session_id);
-        let (launch_args, launch_env, can_continue) =
-            self.launch_plan_for_move(session_id, interrupted_session_id, recently_active);
-        if !launch_args.is_empty() {
-            self.log("The client will reopen the conversation on the free model.");
-        }
-        if !launch_env.is_empty() {
-            self.log(&format!(
-                "A follow-up message will be sent after the restart (debug port {}).",
-                self.config.debug_port
-            ));
-        }
-        let mut launched = true;
-        if self.config.restart_app {
-            let (ok, launch_msg) = process::launch_workbuddy("", &launch_args, &launch_env);
-            launched = ok;
-            self.log(&launch_msg);
-        } else {
-            self.log("Restart is disabled; open the client manually to continue on the free model.");
-        }
-
-        // 4. Remember that this account is on free quota until credits recover.
-        let now = now_secs();
-        if !current_uid.is_empty() {
-            self.state.using_credit.remove(&current_uid);
-            self.state.using_free.insert(current_uid.clone(), now);
-        }
-        self.state.history.push(json!({
+        let mut event = json!({
             "ts": now,
-            "event": "use_free",
+            "event": if to_paid { "use_credit" } else { "use_free" },
             "uid": current_uid,
             "session_id": session_id,
             "to_model": target_model,
-        }));
+        });
+        if manual {
+            event["via"] = json!("header");
+        }
+        self.state.history.push(event);
         let _ = self.state.save();
 
         let continue_now = launched
@@ -2018,7 +2006,11 @@ impl AccountRouter {
             self.start_model_guard(session_id, self.config.debug_port, target_model, &display);
         }
 
-        let mut summary = format!("Conversation moved back to {display} free quota.");
+        let mut summary = if to_paid {
+            format!("Conversation switched to {display} using paid credits.")
+        } else {
+            format!("Conversation moved back to {display} free quota.")
+        };
         if self.config.restart_app && !launched {
             summary.push_str(" WorkBuddy could not be restarted automatically.");
         }
@@ -2910,6 +2902,44 @@ mod tests {
         ));
         let logs = router.take_logs().join("\n");
         assert!(logs.contains("Cleared the paid-line cap mark for deepseek-v4.1-flash"), "{logs}");
+    }
+
+    #[test]
+    fn manual_header_switch_guards_and_never_auto_continues() {
+        let tmp = TempDir::new("router_manual_switch");
+        let custom = tmp.path().to_string_lossy().into_owned();
+        let (mut router, _) = test_router_in(
+            MODE_FREE_QUOTA,
+            vec![test_snapshot("cur", false, false)],
+            vec![],
+            &custom,
+            true,
+        );
+        // No conversation: refused before touching the client.
+        let (ok, msg) = router.switch_conversation_side(true, "deepseek-v4.1-flash-sg", "", "");
+        assert!(!ok);
+        assert_eq!(msg, "No conversation was found to switch models.");
+
+        // Dry run: refused without killing or relaunching the client.
+        router.config.dry_run = true;
+        let (ok, msg) = router.switch_conversation_side(true, "deepseek-v4.1-flash-sg", "", "sid-1");
+        assert!(!ok);
+        assert_eq!(msg, "Dry run: the model switch was not performed.");
+
+        // The manual switch passes `recently_active = false`, so even with
+        // auto-continue enabled a reopened conversation never gets a
+        // "Continue from where you left off" prompt (only the model guard).
+        let cfg = RouterConfig {
+            auto_continue: true,
+            restore_chat: true,
+            ..RouterConfig::default()
+        };
+        let (_, env, can_continue) =
+            build_launch_plan(&cfg, "sid-1", "", false);
+        assert!(!can_continue, "manual switches must not auto-continue");
+        assert!(env.is_empty());
+        let (_, _, router_continue) = build_launch_plan(&cfg, "sid-1", "sid-1", true);
+        assert!(router_continue, "router fallbacks keep auto-continue");
     }
 
     fn test_snapshot(uid: &str, capped: bool, credit_exhausted: bool) -> AccountSnapshot {

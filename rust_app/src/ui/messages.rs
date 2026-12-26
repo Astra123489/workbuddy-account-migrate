@@ -181,9 +181,75 @@ impl QuestApp {
                     } else {
                     }
                 }
+                self.recompute_header_model();
             }
             Msg::RouterAccounts(accounts) => {
                 self.router_accounts = accounts;
+                self.recompute_header_model();
+            }
+            Msg::HeaderProbe(probe) => {
+                self.set_busy("header_probe", false);
+                self.header_probe = *probe;
+                self.recompute_header_model();
+            }
+            Msg::HeaderSwitchDone {
+                to_paid,
+                ok,
+                message,
+            } => {
+                self.set_busy("header_switch", false);
+                if !message.trim().is_empty() {
+                    self.push_log(message.clone());
+                }
+                if ok {
+                    self.push_toast(
+                        ToastKind::Success,
+                        if to_paid {
+                            "Using paid credits"
+                        } else {
+                            "Using free quota"
+                        },
+                        truncate(&message, 90),
+                    );
+                } else {
+                    self.push_toast(
+                        ToastKind::Error,
+                        "Model switch failed",
+                        truncate(&message, 90),
+                    );
+                }
+                // The DB / cap state just changed: refresh the header and the
+                // router snapshot right away instead of waiting for the timer.
+                self.recompute_header_model();
+                self.last_header_probe = Instant::now() - Duration::from_secs(10);
+                self.refresh_header_probe();
+                self.refresh_router_status();
+            }
+            Msg::CreditOne(credit) => {
+                self.set_busy("credit_one", false);
+                if let Some(credit) = credit {
+                    let credit = *credit;
+                    if !credit.uid.is_empty() {
+                        let keep_known = self
+                            .credits
+                            .iter()
+                            .find(|c| c.uid == credit.uid)
+                            .map(|c| c.balance_ok)
+                            .unwrap_or(false);
+                        // A transient fetch failure must not wipe a balance
+                        // that was already known.
+                        if credit.balance_ok || !keep_known {
+                            if let Some(slot) =
+                                self.credits.iter_mut().find(|c| c.uid == credit.uid)
+                            {
+                                *slot = credit;
+                            } else {
+                                self.credits.push(credit);
+                            }
+                        }
+                    }
+                }
+                self.recompute_header_model();
             }
             Msg::RouterDecision(decision) => {
                 self.set_busy("router", false);

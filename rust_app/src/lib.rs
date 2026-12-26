@@ -10,6 +10,7 @@ pub mod client_control;
 pub mod client_state;
 pub mod credits;
 pub mod db;
+pub mod header_model;
 pub mod migrate;
 pub mod paths;
 pub mod process;

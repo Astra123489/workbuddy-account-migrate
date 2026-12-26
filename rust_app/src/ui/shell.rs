@@ -70,40 +70,135 @@ fn quest_nav_node(ui: &mut Ui, tab: Tab, selected: bool, _is_last: bool) -> bool
     clicked
 }
 
+fn fmt_credit_balance(value: f64) -> String {
+    if (value - value.round()).abs() < 0.005 {
+        format!("{}", value.round() as i64)
+    } else {
+        format!("{value:.2}")
+    }
+}
+
+/// Header model block: selected model name, free quota / paid credits pill
+/// and the switch button next to it. Returns `Some(to_paid)` when pressed.
+fn header_model_block(ui: &mut Ui, h: &crate::header_model::HeaderModel) -> Option<bool> {
+    ui.spacing_mut().item_spacing.x = 8.0;
+    let mut hover = format!("Selected model: {} ({})", h.model_name, h.model_id);
+    if !h.session_title.is_empty() {
+        hover.push_str(&format!("\nConversation: {}", truncate(&h.session_title, 60)));
+    } else if !h.session_id.is_empty() {
+        hover.push_str(&format!("\nConversation: {}", short_id(&h.session_id)));
+    }
+    hover.push_str(match h.source {
+        crate::header_model::ModelSource::Live => "\nSource: live WorkBuddy composer",
+        crate::header_model::ModelSource::Database => "\nSource: latest conversation in WorkBuddy",
+        crate::header_model::ModelSource::RouterConfig => "\nSource: Auto Router model",
+    });
+    let _ = ui
+        .add(
+            egui::Label::new(
+                RichText::new(truncate(&h.model_name, 22))
+                    .font(font_bold(12.5))
+                    .color(NORI_TEXT_STRONG),
+            )
+            .sense(Sense::hover()),
+        )
+        .on_hover_text(hover);
+    if h.paid_line.is_none() {
+        let _ = pill_icon(ui, Icon::Info, "No credit line", MUTED).on_hover_text(
+            "This model has no free-quota / paid-credits pair to switch between.",
+        );
+        return None;
+    }
+    if h.on_paid {
+        let tip = if h.credits.known {
+            format!(
+                "This conversation runs on paid credits ({} left on this account).",
+                fmt_credit_balance(h.credits.balance)
+            )
+        } else {
+            "This conversation runs on paid credits.".to_string()
+        };
+        let _ = pill_icon(ui, Icon::Coin, "Paid credits", GOLD).on_hover_text(tip);
+    } else if h.free.exhausted {
+        let tip = match &h.free.reset_text {
+            Some(reset) => {
+                format!("Free quota is exhausted on this account \u{b7} resets {reset}.")
+            }
+            None => "Free quota is exhausted on this account.".to_string(),
+        };
+        let _ = pill_icon(ui, Icon::Warning, "Free quota", DANGER).on_hover_text(tip);
+    } else {
+        let _ = pill_icon(ui, Icon::Leaf, "Free quota", GREEN)
+            .on_hover_text("This conversation runs on the free daily quota.");
+    }
+    let label = if h.on_paid { "Use free quota" } else { "Use credits" };
+    let kind = if h.on_paid {
+        ButtonKind::Primary
+    } else {
+        ButtonKind::Gold
+    };
+    let enabled = h.can_switch();
+    let resp = btn_tiny_icon(ui, Icon::ArrowRight, label, kind, enabled);
+    let resp = match &h.blocked {
+        Some(reason) => resp.on_hover_text(reason),
+        None if h.on_paid => resp.on_hover_text(
+            "Switch this conversation back to free quota. WorkBuddy restarts and reopens it on the free model.",
+        ),
+        None => resp.on_hover_text(
+            "Switch this conversation to paid credits. WorkBuddy restarts and reopens it on the paid model.",
+        ),
+    };
+    if enabled && resp.clicked() {
+        return Some(!h.on_paid);
+    }
+    None
+}
+
 impl QuestApp {
+    /// Signed-in account uid: read fresh from the client's account snapshot,
+    /// with the diagnostics snapshot and the router decision as fallbacks.
+    pub(super) fn current_account_uid(&self) -> String {
+        let custom = self.custom_dir_opt();
+        let (uid, _) = accounts::current_account(self.edition, custom.as_deref());
+        if !uid.is_empty() {
+            return uid;
+        }
+        if let Some(diag) = &self.diag {
+            if let Some(acc) = diag.accounts.iter().find(|a| a.is_current) {
+                if !acc.user_id.is_empty() {
+                    return acc.user_id.clone();
+                }
+            }
+            if !diag.client_login_uid.is_empty() {
+                return diag.client_login_uid.clone();
+            }
+        }
+        if let Some(decision) = &self.router_decision {
+            return json_text(decision, "current_uid");
+        }
+        String::new()
+    }
+
     /// Current account email, formatted credit balance and availability.
     fn current_account_summary(&self) -> (String, String, Option<bool>) {
-        let mut uid = String::new();
+        let uid = self.current_account_uid();
         let mut email = String::new();
         if let Some(diag) = &self.diag {
             if let Some(acc) = diag
                 .accounts
                 .iter()
-                .find(|a| a.is_current)
-                .or_else(|| {
-                    diag.accounts
-                        .iter()
-                        .find(|a| !diag.client_login_uid.is_empty() && a.user_id == diag.client_login_uid)
-                })
+                .find(|a| !uid.is_empty() && a.user_id == uid)
+                .or_else(|| diag.accounts.iter().find(|a| a.is_current))
             {
-                uid = acc.user_id.clone();
                 email = acc.email.clone();
-            }
-            if uid.is_empty() {
-                uid = diag.client_login_uid.clone();
             }
             if email.is_empty() && !diag.client_nickname.is_empty() {
                 email = diag.client_nickname.clone();
             }
         }
-        if uid.is_empty() || email.is_empty() {
+        if email.is_empty() {
             if let Some(decision) = &self.router_decision {
-                if uid.is_empty() {
-                    uid = json_text(decision, "current_uid");
-                }
-                if email.is_empty() {
-                    email = json_text(decision, "current_email");
-                }
+                email = json_text(decision, "current_email");
             }
         }
         if email.is_empty() {
@@ -136,6 +231,8 @@ impl QuestApp {
     // ------------------------------------------------------------- top HUD
     fn top_hud(&mut self, root: &mut Ui) {
         let (account_email, balance_text, available) = self.current_account_summary();
+        let header = self.header_model.clone();
+        let mut switch_click: Option<bool> = None;
         egui::Panel::top("wb_top_hud")
             .resizable(false)
             .exact_size(60.0)
@@ -198,6 +295,16 @@ impl QuestApp {
                             );
                         });
                     }
+                    if let Some(h) = &header {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            if let Some(to_paid) = header_model_block(ui, h) {
+                                switch_click = Some(to_paid);
+                            }
+                        });
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (status, color) = if !self.process_checked {
                             ("Client unknown", MUTED)
@@ -238,6 +345,9 @@ impl QuestApp {
                     Stroke::new(1.0, NORI_BORDER_SUBTLE),
                 );
             });
+        if let Some(to_paid) = switch_click {
+            self.switch_header_model(to_paid);
+        }
     }
 
     // -------------------------------------------------------------- sidebar
@@ -802,6 +912,19 @@ impl eframe::App for QuestApp {
         // Periodic router status refresh (every 10 seconds).
         if self.last_router_refresh.elapsed() >= Duration::from_secs(10) && !self.is_busy("router") {
             self.refresh_router_status();
+        }
+        // Periodic header model probe (every 3 seconds): live composer model
+        // or the latest conversation, so the header follows the client.
+        if self.last_header_probe.elapsed() >= Duration::from_secs(3) {
+            self.refresh_header_probe();
+        }
+        // Keep the current account's paid-credit balance fresh for the header
+        // (every 60 seconds, or at once when the signed-in account changed).
+        if !self.header_uid.is_empty()
+            && (self.last_credit_uid != self.header_uid
+                || self.last_credit_refresh.elapsed() >= Duration::from_secs(60))
+        {
+            self.refresh_current_credit();
         }
         // Periodic automatic update check (every 6 hours while running).
         if self.update_settings.auto_check

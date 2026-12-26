@@ -61,6 +61,8 @@ pub enum Icon {
     Image,
     File,
     Quote,
+    Leaf,
+    Coin,
 }
 
 pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -409,6 +411,30 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
                 line(&[(x + 0.06, 0.56), (x + 0.06, 0.68), (x + 0.18, 0.84)], w, color);
             }
         }
+        Icon::Leaf => {
+            // Free daily quota: a leaf with a centre vein.
+            closed(
+                &[
+                    (0.14, 0.86),
+                    (0.16, 0.6),
+                    (0.32, 0.34),
+                    (0.56, 0.2),
+                    (0.86, 0.14),
+                    (0.8, 0.44),
+                    (0.62, 0.7),
+                    (0.36, 0.84),
+                ],
+                w,
+                color,
+            );
+            line(&[(0.18, 0.82), (0.6, 0.4)], w * 0.85, color);
+        }
+        Icon::Coin => {
+            // Paid credits: a coin with an S-shaped mark.
+            circle(0.5, 0.5, 0.38, false, color);
+            arc(0.5, 0.42, 0.1, 360.0, 180.0, w * 0.85);
+            arc(0.5, 0.58, 0.1, 180.0, 0.0, w * 0.85);
+        }
     }
 }
 
@@ -715,6 +741,26 @@ pub fn btn_small_icon(
         label,
         kind,
         ButtonSize::Small,
+        enabled,
+        0.0,
+        None,
+    )
+}
+
+/// Compact 26px icon button for the top HUD.
+pub fn btn_tiny_icon(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    kind: ButtonKind,
+    enabled: bool,
+) -> Response {
+    quest_button(
+        ui,
+        Some(icon),
+        label,
+        kind,
+        ButtonSize::Tiny,
         enabled,
         0.0,
         None,

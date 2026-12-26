@@ -362,6 +362,120 @@ pub fn is_streaming(probe: &Value) -> bool {
     probe_bool(probe, "streaming")
 }
 
+/// Live composer model selection of the open conversation (read-only).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LiveComposerModel {
+    /// Real conversation id of the open chat; empty for a new/unsaved chat.
+    pub conversation_id: String,
+    /// Model id the composer's draft selection shows.
+    pub model: String,
+    /// Runtime model id the client resolved for the next send.
+    pub runtime: String,
+    /// True while the agent is generating in the visible conversation.
+    pub streaming: bool,
+}
+
+/// Read-only probe of the composer's model selection (never changes it).
+const COMPOSER_STATE_JS: &str = r#"
+(async () => {
+  const visible = (el) => {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    const style = window.getComputedStyle(el);
+    return rect.width > 40 && rect.height > 8 &&
+      style.visibility !== 'hidden' && style.display !== 'none' &&
+      Number(style.opacity || '1') > 0.05;
+  };
+  const streaming = !!Array.from(document.querySelectorAll('button'))
+    .find((b) => visible(b) && /stop|cancel/i.test(
+      (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')));
+  const holder = document.querySelector('[data-conversation-input-id]');
+  const holderId = holder ? (holder.getAttribute('data-conversation-input-id') || '') : '';
+  const base = location.href.slice(0, location.href.lastIndexOf('/') + 1);
+  let m = null;
+  try { m = await import(base + 'assets/src-DVx5CbQa.js'); } catch (e) {
+    return { ok: false, code: 'api-unavailable', holderId, streaming };
+  }
+  const reg = m && m.V;
+  if (!reg || typeof reg.list !== 'function' || typeof reg.getInput !== 'function') {
+    return { ok: false, code: 'api-unavailable', holderId, streaming };
+  }
+  const names = reg.list() || [];
+  let key = '';
+  if (holderId && names.indexOf('conversation:' + holderId) >= 0) {
+    key = 'conversation:' + holderId;
+  } else {
+    key = names.find((n) => String(n).startsWith('conversation:')) || '';
+  }
+  if (!key) return { ok: false, code: 'no-conversation', holderId, streaming };
+  const api = reg.getInput(key);
+  if (!api || typeof api.getDraft !== 'function') {
+    return { ok: false, code: 'input-not-registered', holderId, streaming };
+  }
+  let model = '';
+  try {
+    const d = api.getDraft() || {};
+    const sel = d.selections && d.selections.model ? d.selections.model : null;
+    model = sel && sel.id ? String(sel.id) : '';
+  } catch (e) {}
+  let runtime = '';
+  try {
+    const p = api.getProviders ? api.getProviders() : null;
+    const pm = p && p.model ? p.model : null;
+    const rt = pm && pm.runtimeSelection ? pm.runtimeSelection.id : '';
+    runtime = rt ? String(rt) : '';
+  } catch (e) {}
+  return {
+    ok: true,
+    code: 'ok',
+    holderId,
+    conversationId: key.slice('conversation:'.length),
+    model,
+    runtime,
+    streaming,
+  };
+})()
+"#;
+
+fn parse_composer_state(value: &Value) -> Option<LiveComposerModel> {
+    if !value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    Some(LiveComposerModel {
+        conversation_id: text("conversationId"),
+        model: text("model"),
+        runtime: text("runtime"),
+        streaming: value
+            .get("streaming")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+/// Read the open conversation's composer model selection from the running
+/// client. Returns `None` when the debug port is not reachable or the client
+/// is not on a conversation composer (home / new chat).
+pub fn probe_composer_model(port: u16) -> Option<LiveComposerModel> {
+    let page = cdp::wait_for_page(port, 0.3, 0.1)?;
+    let ws_url = page
+        .get("webSocketDebuggerUrl")
+        .and_then(Value::as_str)?
+        .to_string();
+    let mut session = CDPSession::new(&ws_url, 4.0).ok()?;
+    let _ = session.call("Runtime.enable", None, 4.0);
+    let value = session.evaluate(COMPOSER_STATE_JS, true, 6.0).ok();
+    session.close();
+    value.and_then(|v| parse_composer_state(&v))
+}
+
 /// Fill the composer of the active conversation and submit a queued prompt.
 pub fn send_prompt(
     prompt: &str,
@@ -2042,5 +2156,41 @@ mod tests {
         assert!(!failed.ok);
         assert_eq!(failed.code, "not-applied");
         assert_eq!(failed.model, "deepseek-v4.1-flash");
+    }
+
+    #[test]
+    fn composer_state_js_only_reads_the_composer_model() {
+        assert!(COMPOSER_STATE_JS.contains("api.getDraft()"));
+        assert!(COMPOSER_STATE_JS.contains("runtimeSelection"));
+        assert!(COMPOSER_STATE_JS.contains("conversation:' + holderId"));
+        assert!(COMPOSER_STATE_JS.contains("streaming"));
+        assert!(!COMPOSER_STATE_JS.contains("setModel"), "the header probe must never change the model");
+        assert!(!COMPOSER_STATE_JS.contains("api.send"), "the header probe must never send");
+    }
+
+    #[test]
+    fn parse_composer_state_reads_model_runtime_and_conversation() {
+        let state = parse_composer_state(&json!({
+            "ok": true, "code": "ok", "conversationId": "30ab005d-2661",
+            "model": "kimi-k3.2-flash-paid", "runtime": "kimi-k3.2-flash-paid",
+            "streaming": false
+        }))
+        .unwrap();
+        assert_eq!(state.conversation_id, "30ab005d-2661");
+        assert_eq!(state.model, "kimi-k3.2-flash-paid");
+        assert_eq!(state.runtime, "kimi-k3.2-flash-paid");
+        assert!(!state.streaming);
+
+        let streaming = parse_composer_state(&json!({
+            "ok": true, "conversationId": "c1", "model": "m", "runtime": "", "streaming": true
+        }))
+        .unwrap();
+        assert!(streaming.streaming);
+        assert_eq!(streaming.runtime, "");
+
+        // Home / new chat or an unreachable input API is not a conversation.
+        assert!(parse_composer_state(&json!({"ok": false, "code": "no-conversation"})).is_none());
+        assert!(parse_composer_state(&json!({"ok": false, "code": "api-unavailable"})).is_none());
+        assert!(parse_composer_state(&json!(null)).is_none());
     }
 }

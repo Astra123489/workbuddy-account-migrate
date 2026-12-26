@@ -77,6 +77,7 @@ impl QuestApp {
             let model = self.router_cfg.model.clone();
             self.clear_credit_cap_marks(edition, custom.as_deref(), &model);
         }
+        self.recompute_header_model();
         self.push_log("Router settings saved.");
         self.push_toast(ToastKind::Success, "Settings saved", "");
     }
@@ -163,6 +164,7 @@ impl QuestApp {
                 &previous.model,
             );
         }
+        self.recompute_header_model();
         true
     }
 
@@ -357,6 +359,154 @@ impl QuestApp {
                 client.fetch_balances(&saved)
             };
             let _ = tx.send(Msg::Credits(results));
+        });
+    }
+
+    // ---------------------------------------------------------- header model
+    /// Probe what the header shows: the live composer model (debug port
+    /// reachable), or the account's latest conversation from the database.
+    pub(super) fn refresh_header_probe(&mut self) {
+        if self.is_busy("header_probe") {
+            return;
+        }
+        self.set_busy("header_probe", true);
+        self.last_header_probe = Instant::now();
+        let edition = self.edition;
+        let custom = self.custom_dir_opt();
+        let uid = self.current_account_uid();
+        let port = self.router_cfg.debug_port;
+        let client_running = self.process_running;
+        self.spawn(move |tx| {
+            let latest = crate::header_model::latest_conversation(&uid, edition, custom.as_deref());
+            let live = if client_running {
+                client_control::probe_composer_model(port).map(|state| {
+                    crate::header_model::LiveComposer {
+                        conversation_id: state.conversation_id,
+                        model: state.model,
+                        runtime: state.runtime,
+                        streaming: state.streaming,
+                    }
+                })
+            } else {
+                None
+            };
+            let mut live_title = String::new();
+            if let Some(open) = live.as_ref() {
+                let id = open.conversation_id.as_str();
+                if !id.is_empty() && latest.as_ref().map(|row| row.id.as_str()) != Some(id) {
+                    if let Some(row) =
+                        crate::router::fetch_session(id, &uid, edition, custom.as_deref())
+                    {
+                        live_title = json_text(&row, "title");
+                    }
+                }
+            }
+            let _ = tx.send(Msg::HeaderProbe(Box::new(crate::header_model::HeaderProbe {
+                live,
+                latest,
+                live_title,
+            })));
+        });
+    }
+
+    /// Recompute the header model block from the last probe, the current
+    /// account's credits and the router's account snapshot.
+    pub(super) fn recompute_header_model(&mut self) {
+        let edition = self.edition;
+        let custom = self.custom_dir_opt();
+        let ep = paths::resolve_edition_with_custom(edition, custom.as_deref());
+        let uid = self.current_account_uid();
+        self.header_uid = uid.clone();
+        let credit = self.credits.iter().find(|c| c.uid == uid);
+        let snapshot = self.router_accounts.iter().find(|a| a.uid == uid);
+        let model = crate::header_model::resolve(&crate::header_model::HeaderInputs {
+            edition,
+            custom_dir: custom.as_deref(),
+            root: &ep.root,
+            account_uid: &uid,
+            probe: &self.header_probe,
+            router_model: &self.router_cfg.model,
+            router_credit_mode: self.router_cfg.mode_is_credit(),
+            credits: crate::header_model::credit_info(credit),
+            snapshot,
+            dry_run: self.router_cfg.dry_run,
+            switching: self.is_busy("header_switch"),
+            now_ms: session::now_ms() as f64,
+        });
+        self.header_model = Some(model);
+    }
+
+    /// Press the header's switch button: move the shown conversation from the
+    /// free model to paid credits or back. Runs on a worker thread because it
+    /// restarts WorkBuddy.
+    pub(super) fn switch_header_model(&mut self, to_paid: bool) {
+        if self.is_busy("header_switch") {
+            return;
+        }
+        let Some(model) = self.header_model.clone() else {
+            return;
+        };
+        if !model.can_switch() {
+            if let Some(reason) = &model.blocked {
+                self.push_toast(ToastKind::Info, "Cannot switch model", truncate(reason, 90));
+            }
+            return;
+        }
+        let session_id = model.session_id.clone();
+        let target_id = model.target_id.clone();
+        let target_name = model.target_name.clone();
+        let cfg = self.router_config_for_run();
+        self.set_busy("header_switch", true);
+        self.recompute_header_model();
+        self.push_log(if to_paid {
+            format!(
+                "Switching conversation {} to {target_name} using paid credits...",
+                short_id(&session_id)
+            )
+        } else {
+            format!(
+                "Switching conversation {} back to {target_name} free quota...",
+                short_id(&session_id)
+            )
+        });
+        self.spawn(move |tx| {
+            let mut router = AccountRouter::new(cfg);
+            let (ok, message) =
+                router.switch_conversation_side(to_paid, &target_id, &target_name, &session_id);
+            for line in router.take_logs() {
+                let _ = tx.send(Msg::Log(line));
+            }
+            let _ = tx.send(Msg::HeaderSwitchDone {
+                to_paid,
+                ok,
+                message,
+            });
+        });
+    }
+
+    /// Refresh only the current account's credit balance for the header.
+    pub(super) fn refresh_current_credit(&mut self) {
+        if self.is_busy("credit_one") || self.is_busy("credits") || self.is_busy("checkin") {
+            return;
+        }
+        let uid = self.current_account_uid();
+        if uid.is_empty() {
+            return;
+        }
+        self.last_credit_refresh = Instant::now();
+        self.last_credit_uid = uid.clone();
+        self.set_busy("credit_one", true);
+        let edition = self.edition;
+        let custom = self.custom_dir_opt();
+        self.spawn(move |tx| {
+            let saved = accounts::get_saved_accounts(edition, custom.as_deref());
+            let Some(account) = saved.into_iter().find(|a| a.uid == uid) else {
+                let _ = tx.send(Msg::CreditOne(None));
+                return;
+            };
+            let mut client = CreditsClient::new(edition, custom.as_deref());
+            let credit = client.fetch_balances(&[account]).into_iter().next();
+            let _ = tx.send(Msg::CreditOne(credit.map(Box::new)));
         });
     }
 

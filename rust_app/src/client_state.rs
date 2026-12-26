@@ -25,6 +25,12 @@ use std::path::{Path, PathBuf};
 /// File name of the client's cap state inside a scoped storage folder.
 pub const CAP_FILE_NAME: &str = "model-rate-limit-cap.json";
 
+/// Sidecar file Quest keeps next to the client's cap file. When a credit-mode
+/// mark overwrites a genuine free-quota cap, the genuine entry is copied here
+/// so the real free-quota state stays known while the mark is active and the
+/// entry can be restored when the mark is cleared. WorkBuddy never reads it.
+pub const PRESERVED_FILE_NAME: &str = "model-rate-limit-cap.quest.json";
+
 /// Marker written on the cap entries Quest creates for credit mode. Quest's
 /// own quota scanner and quota sync skip entries carrying it, so the mark is
 /// never mistaken for a genuine free-quota cap; the client ignores it.
@@ -161,6 +167,89 @@ fn write_cap_file(path: &Path, map: &Map<String, Value>) -> Result<(), String> {
     })
 }
 
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0)
+}
+
+fn preserved_path(cap_path: &Path) -> PathBuf {
+    cap_path.with_file_name(PRESERVED_FILE_NAME)
+}
+
+fn is_marked_entry(entry: &Value) -> bool {
+    entry
+        .get(CREDIT_MODE_MARK)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// The client's normalised shape of a genuine (still active) cap entry:
+/// `{ resetAt, optedIn? }`. Returns `None` when the entry is not a future cap.
+fn genuine_entry(entry: &Value, now: f64) -> Option<Value> {
+    let reset = entry.get("resetAt").and_then(Value::as_f64)?;
+    if !(reset > now) {
+        return None;
+    }
+    let opted = entry
+        .get("optedIn")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(if opted {
+        json!({ "resetAt": reset.round() as i64, "optedIn": true })
+    } else {
+        json!({ "resetAt": reset.round() as i64 })
+    })
+}
+
+fn read_preserved_entry(cap_path: &Path, uid: &str, free_id: &str) -> Option<Value> {
+    let text = fs::read_to_string(preserved_path(cap_path)).ok()?;
+    let data: Value = serde_json::from_str(&text).ok()?;
+    data.get(&account_bucket_key(uid))?
+        .get(free_id.trim())
+        .cloned()
+}
+
+/// Store (`Some`) or drop (`None`) the genuine cap entry preserved for
+/// `free_id` on `uid`. Best effort: losing the sidecar only loses the
+/// preserved state, never the client's own cap file.
+fn write_preserved_entry(cap_path: &Path, uid: &str, free_id: &str, entry: Option<&Value>) {
+    let path = preserved_path(cap_path);
+    let mut map = read_cap_file(&path);
+    let key = account_bucket_key(uid);
+    match entry {
+        Some(value) => {
+            let bucket = map
+                .entry(key)
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !bucket.is_object() {
+                *bucket = Value::Object(Map::new());
+            }
+            bucket
+                .as_object_mut()
+                .expect("bucket object")
+                .insert(free_id.trim().to_string(), value.clone());
+        }
+        None => {
+            let empty = if let Some(bucket) = map.get_mut(&key).and_then(Value::as_object_mut) {
+                bucket.remove(free_id.trim());
+                bucket.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                map.remove(&key);
+            }
+        }
+    }
+    if map.is_empty() {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    let _ = write_cap_file(&path, &map);
+}
+
 /// Mark the free line `free_model_id` as rate-limited on `account_uid` so the
 /// WorkBuddy client keeps using the paid (credits) model for conversations
 /// that are stored on the paid id, even while free quota is available.
@@ -198,14 +287,18 @@ pub fn mark_paid_line_cap(
         .and_then(|v| v.get("optedIn"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let existing_marked = existing
-        .and_then(|v| v.get(CREDIT_MODE_MARK))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let existing_marked = existing.map(is_marked_entry).unwrap_or(false);
     let reset = reset_at_ms.max(0.0);
     if existing_opted && existing_marked && existing_reset >= reset {
         return Ok(false);
     }
+    // A genuine cap (written by the client after a real 429) must survive the
+    // overwrite: remember it so the free quota is still reported as exhausted
+    // while the mark is active and restored when the mark is cleared.
+    let preserved = match existing {
+        Some(entry) if !existing_marked => genuine_entry(entry, now_ms()),
+        _ => None,
+    };
     bucket_obj.insert(
         free_id.to_string(),
         json!({
@@ -214,13 +307,18 @@ pub fn mark_paid_line_cap(
             CREDIT_MODE_MARK: true,
         }),
     );
+    if let Some(genuine) = preserved {
+        write_preserved_entry(&path, account_uid, free_id, Some(&genuine));
+    }
     write_cap_file(&path, &map)?;
     Ok(true)
 }
 
-/// Remove the rate-limit mark for the free line `free_model_id` on
-/// `account_uid`, so the client uses the free quota again. Returns `Ok(true)`
-/// when an entry was removed.
+/// Remove the credit-mode rate-limit mark for the free line `free_model_id`
+/// on `account_uid`, so the client uses the free quota again. When the mark
+/// had overwritten a genuine cap that is still active, that genuine entry is
+/// restored instead of being dropped. Entries Quest did not write are left
+/// untouched. Returns `Ok(true)` when a mark was removed or restored.
 pub fn clear_paid_line_cap(
     root: &Path,
     account_uid: &str,
@@ -238,13 +336,28 @@ pub fn clear_paid_line_cap(
     }
     let mut map = read_cap_file(&path);
     let key = account_bucket_key(account_uid);
-    let mut removed = false;
+    let mut changed = false;
     if let Some(bucket) = map.get_mut(&key).and_then(Value::as_object_mut) {
-        removed = bucket.remove(free_id).is_some();
+        if let Some(entry) = bucket.get(free_id).cloned() {
+            if is_marked_entry(&entry) {
+                changed = true;
+                let restored = read_preserved_entry(&path, account_uid, free_id)
+                    .and_then(|genuine| genuine_entry(&genuine, now_ms()));
+                match restored {
+                    Some(genuine) => {
+                        bucket.insert(free_id.to_string(), genuine);
+                    }
+                    None => {
+                        bucket.remove(free_id);
+                    }
+                }
+            }
+        }
     }
-    if !removed {
+    if !changed {
         return Ok(false);
     }
+    write_preserved_entry(&path, account_uid, free_id, None);
     // Drop an empty account bucket so the file keeps the client's shape.
     let empty_bucket = map
         .get(&key)
@@ -258,6 +371,78 @@ pub fn clear_paid_line_cap(
     Ok(true)
 }
 
+/// Free-quota state of one account for a free line, read from the client's
+/// cap state (the same file the client uses to decide whether a paid model
+/// keeps running on credits).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FreeLineReading {
+    /// The client treats the free line as rate-limited (future `resetAt`).
+    pub capped: bool,
+    /// The free quota is genuinely exhausted (the cap was not created by
+    /// Quest's credit-mode mark, or a genuine cap was preserved under it).
+    pub genuinely_exhausted: bool,
+    /// The cap entry carries Quest's credit-mode mark.
+    pub quest_marked: bool,
+    /// Reset instant of the genuine cap (epoch ms), when known.
+    pub reset_at_ms: Option<f64>,
+}
+
+/// Read the free-line state for `free_model_id` on `account_uid`. Returns
+/// `None` only when the account has no readable cap-state location at all.
+pub fn read_free_line(
+    root: &Path,
+    account_uid: &str,
+    free_model_id: &str,
+) -> Option<FreeLineReading> {
+    let free_id = free_model_id.trim();
+    if account_uid.trim().is_empty() || free_id.is_empty() {
+        return None;
+    }
+    let path = cap_state_path(root, account_uid)?;
+    let now = now_ms();
+    let map = read_cap_file(&path);
+    let Some(entry) = map
+        .get(&account_bucket_key(account_uid))
+        .and_then(|bucket| bucket.get(free_id))
+    else {
+        return Some(FreeLineReading::default());
+    };
+    let reset = entry
+        .get("resetAt")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let marked = is_marked_entry(entry);
+    if !(reset > now) {
+        return Some(FreeLineReading {
+            capped: false,
+            genuinely_exhausted: false,
+            quest_marked: marked,
+            reset_at_ms: None,
+        });
+    }
+    if marked {
+        let genuine = read_preserved_entry(&path, account_uid, free_id)
+            .and_then(|entry| genuine_entry(&entry, now));
+        let genuine_reset = genuine
+            .as_ref()
+            .and_then(|entry| entry.get("resetAt"))
+            .and_then(Value::as_f64);
+        Some(FreeLineReading {
+            capped: true,
+            genuinely_exhausted: genuine.is_some(),
+            quest_marked: true,
+            reset_at_ms: genuine_reset,
+        })
+    } else {
+        Some(FreeLineReading {
+            capped: true,
+            genuinely_exhausted: true,
+            quest_marked: false,
+            reset_at_ms: Some(reset),
+        })
+    }
+}
+
 /// True when `account_uid` currently has a rate-limit mark for `free_model_id`.
 pub fn has_paid_line_cap(root: &Path, account_uid: &str, free_model_id: &str) -> bool {
     let Some(path) = cap_state_path(root, account_uid) else {
@@ -268,11 +453,7 @@ pub fn has_paid_line_cap(root: &Path, account_uid: &str, free_model_id: &str) ->
         .and_then(|bucket| bucket.get(free_model_id.trim()))
         .map(|entry| {
             let reset = entry.get("resetAt").and_then(Value::as_f64).unwrap_or(0.0);
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as f64)
-                .unwrap_or(0.0);
-            reset > now
+            reset > now_ms()
         })
         .unwrap_or(false)
 }
@@ -383,5 +564,134 @@ mod tests {
         assert_eq!(cap_state_path(dir.path(), "someone"), None);
         assert!(mark_paid_line_cap(dir.path(), "someone", "kimi-k3.2-flash", 1.0).is_err());
         assert!(!clear_paid_line_cap(dir.path(), "someone", "kimi-k3.2-flash").unwrap());
+        assert_eq!(read_free_line(dir.path(), "someone", "kimi-k3.2-flash"), None);
+    }
+
+    #[test]
+    fn read_free_line_reports_available_marked_and_genuine_states() {
+        let uid = "5fc2c209-39b3-4f0d-ba2c-239f4b3b0421";
+        let (dir, cap) = fixture(uid, "c7389fe09fa872c0", "{}");
+        let root = dir.path();
+        // No entry at all: free quota is available.
+        let avail = read_free_line(root, uid, "kimi-k3.2-flash").unwrap();
+        assert!(!avail.capped && !avail.genuinely_exhausted && !avail.quest_marked);
+        assert_eq!(avail.reset_at_ms, None);
+
+        // Quest's mark alone: the client is on paid credits, free is available.
+        let mark_reset = now_ms() + 10.0 * 24.0 * 3600.0 * 1000.0;
+        assert!(mark_paid_line_cap(root, uid, "kimi-k3.2-flash", mark_reset).unwrap());
+        let marked = read_free_line(root, uid, "kimi-k3.2-flash").unwrap();
+        assert!(marked.capped && marked.quest_marked);
+        assert!(!marked.genuinely_exhausted, "{marked:?}");
+        assert_eq!(marked.reset_at_ms, None);
+
+        // A genuine cap written by the client: free quota is exhausted.
+        let genuine_reset = now_ms() + 3.0 * 3600.0 * 1000.0;
+        fs::write(
+            &cap,
+            format!(
+                r#"{{"{uid}:":{{"deepseek-v4.1-flash":{{"resetAt":{},"optedIn":true}}}}}}"#,
+                genuine_reset.round() as i64
+            ),
+        )
+        .unwrap();
+        let genuine = read_free_line(root, uid, "deepseek-v4.1-flash").unwrap();
+        assert!(genuine.capped && genuine.genuinely_exhausted && !genuine.quest_marked);
+        assert_eq!(genuine.reset_at_ms, Some(genuine_reset.round() as f64));
+
+        // An expired cap no longer counts.
+        fs::write(
+            &cap,
+            format!(
+                r#"{{"{uid}:":{{"deepseek-v4.1-flash":{{"resetAt":{}}}}}}}"#,
+                (now_ms() - 60_000.0).round() as i64
+            ),
+        )
+        .unwrap();
+        let expired = read_free_line(root, uid, "deepseek-v4.1-flash").unwrap();
+        assert!(!expired.capped && !expired.genuinely_exhausted);
+        assert_eq!(expired.reset_at_ms, None);
+    }
+
+    #[test]
+    fn marking_over_a_genuine_cap_preserves_it_and_clear_restores_it() {
+        let uid = "5fc2c209-39b3-4f0d-ba2c-239f4b3b0421";
+        let genuine_reset = now_ms() + 5.0 * 3600.0 * 1000.0;
+        let cap_json = format!(
+            r#"{{"{uid}:":{{"deepseek-v4.1-flash":{{"resetAt":{},"optedIn":true}}}}}}"#,
+            genuine_reset.round() as i64
+        );
+        let (dir, cap) = fixture(uid, "c7389fe09fa872c0", &cap_json);
+        let root = dir.path();
+
+        // Credit mode marks the free line with a 30-day horizon, overwriting
+        // the genuine entry.
+        let mark_reset = now_ms() + CREDIT_CAP_HORIZON_MS;
+        assert!(mark_paid_line_cap(root, uid, "deepseek-v4.1-flash", mark_reset).unwrap());
+        let value: Value = serde_json::from_str(&fs::read_to_string(&cap).unwrap()).unwrap();
+        let entry = &value[format!("{uid}:")]["deepseek-v4.1-flash"];
+        assert_eq!(entry[CREDIT_MODE_MARK], true);
+        assert!(entry["resetAt"].as_f64().unwrap() >= mark_reset - 1000.0);
+
+        // The genuine cap is still remembered, so the header keeps reporting
+        // the free quota as exhausted.
+        let reading = read_free_line(root, uid, "deepseek-v4.1-flash").unwrap();
+        assert!(reading.capped && reading.quest_marked && reading.genuinely_exhausted);
+        assert_eq!(reading.reset_at_ms, Some(genuine_reset.round() as f64));
+
+        // Clearing the mark restores the genuine cap while it is still active.
+        assert!(clear_paid_line_cap(root, uid, "deepseek-v4.1-flash").unwrap());
+        let value: Value = serde_json::from_str(&fs::read_to_string(&cap).unwrap()).unwrap();
+        let entry = &value[format!("{uid}:")]["deepseek-v4.1-flash"];
+        assert_eq!(entry["resetAt"], genuine_reset.round() as i64);
+        assert_eq!(entry["optedIn"], true);
+        assert!(entry.get(CREDIT_MODE_MARK).is_none(), "{entry}");
+        // The sidecar entry is gone with the mark.
+        assert!(!preserved_path(&cap).is_file());
+        let after = read_free_line(root, uid, "deepseek-v4.1-flash").unwrap();
+        assert!(after.genuinely_exhausted && !after.quest_marked);
+    }
+
+    #[test]
+    fn clearing_restores_nothing_when_the_preserved_cap_already_expired() {
+        let uid = "5fc2c209-39b3-4f0d-ba2c-239f4b3b0421";
+        let genuine_reset = now_ms() + 60_000.0;
+        let cap_json = format!(
+            r#"{{"{uid}:":{{"deepseek-v4.1-flash":{{"resetAt":{}}}}}}}"#,
+            genuine_reset.round() as i64
+        );
+        let (dir, cap) = fixture(uid, "c7389fe09fa872c0", &cap_json);
+        let root = dir.path();
+        let mark_reset = now_ms() + CREDIT_CAP_HORIZON_MS;
+        assert!(mark_paid_line_cap(root, uid, "deepseek-v4.1-flash", mark_reset).unwrap());
+        // Move the preserved reset into the past, as if the quota had reset.
+        let sidecar = preserved_path(&cap);
+        let text = fs::read_to_string(&sidecar).unwrap();
+        let past = (now_ms() - 60_000.0).round() as i64;
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        value[format!("{uid}:")]["deepseek-v4.1-flash"]["resetAt"] = json!(past);
+        fs::write(&sidecar, serde_json::to_string(&value).unwrap()).unwrap();
+
+        assert!(clear_paid_line_cap(root, uid, "deepseek-v4.1-flash").unwrap());
+        let value: Value = serde_json::from_str(&fs::read_to_string(&cap).unwrap()).unwrap();
+        assert!(value.get(format!("{uid}:")).is_none(), "{value}");
+        assert!(!sidecar.is_file());
+    }
+
+    #[test]
+    fn clear_leaves_genuine_entries_it_did_not_write_untouched() {
+        let uid = "5fc2c209-39b3-4f0d-ba2c-239f4b3b0421";
+        let genuine_reset = now_ms() + 5.0 * 3600.0 * 1000.0;
+        let cap_json = format!(
+            r#"{{"{uid}:":{{"kimi-k3.2-flash":{{"resetAt":{}}}}}}}"#,
+            genuine_reset.round() as i64
+        );
+        let (dir, cap) = fixture(uid, "c7389fe09fa872c0", &cap_json);
+        assert!(!clear_paid_line_cap(dir.path(), uid, "kimi-k3.2-flash").unwrap());
+        let value: Value = serde_json::from_str(&fs::read_to_string(&cap).unwrap()).unwrap();
+        assert_eq!(
+            value[format!("{uid}:")]["kimi-k3.2-flash"]["resetAt"],
+            genuine_reset.round() as i64
+        );
     }
 }

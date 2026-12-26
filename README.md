@@ -1125,6 +1125,36 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.6.0 (2026-12-26)
+
+- **Header shows the selected model and whether it runs on free quota or paid
+  credits**: the top HUD now has a model block right after the account: the
+  selected model name (from the live WorkBuddy composer when its debug port is
+  reachable, otherwise the account's latest conversation, otherwise the Auto
+  Router model), a green **Free quota** / gold **Paid credits** pill, and a
+  switch button next to it.
+  - On free quota the button reads **Use credits** (gold); on paid credits it
+    reads **Use free quota** (green). Pressing it moves that conversation to
+    the other side of WorkBuddy's paid line: Quest closes the client, writes
+    the conversation's model and the matching per-account cap mark (or clears
+    it), reopens the same conversation in WorkBuddy, and never sends a
+    continue prompt.
+  - The button is disabled with a hover reason when the other side is not
+    available: **no paid credits on the account** (or the balance is still
+    unknown / unavailable), **free quota exhausted** (shows the reset time),
+    WorkBuddy is still answering, dry run is on, or no conversation exists yet.
+    Models without a free/paid pair show a muted "No credit line" pill instead
+    of a button.
+  - A genuine free-quota cap that the credit-mode mark overwrites is now
+    remembered in a small sidecar next to WorkBuddy's cap state
+    (`model-rate-limit-cap.quest.json`), so the header keeps reporting the free
+    quota as exhausted while credits are forced, and the genuine cap is
+    restored when the mark is cleared. Clearing never removes a cap entry Quest
+    did not write.
+  - The current account's credit balance is refreshed in the background (every
+    60 s, and immediately after the signed-in account changes) so the switch
+    button's enabled state is not stale.
+
 #### WorkBuddy Quest 1.5.1 (2026-12-26)
 
 - **Auto router on credit keeps using credits on the new account**: after a

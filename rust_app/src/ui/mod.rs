@@ -211,6 +211,16 @@ pub(super) enum Msg {
         result: Result<String, String>,
     },
     Update(UpdateEvent),
+    /// Result of one header model probe (live composer + latest conversation).
+    HeaderProbe(Box<crate::header_model::HeaderProbe>),
+    /// Outcome of the header's free <-> paid credits switch.
+    HeaderSwitchDone {
+        to_paid: bool,
+        ok: bool,
+        message: String,
+    },
+    /// Fresh balance of the current account only (header refresh).
+    CreditOne(Option<Box<AccountCredit>>),
 }
 
 // ---------------------------------------------------------------------------
@@ -450,6 +460,15 @@ pub struct QuestApp {
     /// Set when this instance was relaunched detached to restart the client.
     pending_restart: bool,
 
+    // Header model indicator (selected model, free quota vs paid credits)
+    header_probe: crate::header_model::HeaderProbe,
+    header_model: Option<crate::header_model::HeaderModel>,
+    /// Current account uid the header was last resolved for.
+    header_uid: String,
+    last_header_probe: Instant,
+    last_credit_refresh: Instant,
+    last_credit_uid: String,
+
     // Auto-update
     update_settings: UpdateSettings,
     update_info: Option<UpdateInfo>,
@@ -584,6 +603,16 @@ impl QuestApp {
             ui_settings,
             settings_open: false,
             pending_restart,
+            header_probe: crate::header_model::HeaderProbe::default(),
+            header_model: None,
+            header_uid: String::new(),
+            last_header_probe: Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
+            last_credit_refresh: Instant::now()
+                .checked_sub(Duration::from_secs(120))
+                .unwrap_or_else(Instant::now),
+            last_credit_uid: String::new(),
             update_settings,
             update_info: None,
             update_status: format!("Up to date (v{})", update::CURRENT_VERSION),
@@ -604,6 +633,8 @@ impl QuestApp {
         app.refresh_usage(true);
         app.refresh_router_status();
         app.refresh_credits(false);
+        app.recompute_header_model();
+        app.refresh_header_probe();
         if app.quota_sync.enabled {
             app.refresh_quota_sync(false);
         }
@@ -751,6 +782,7 @@ impl QuestApp {
             "restore",
             "rollback",
             "switch",
+            "header_switch",
             "process_restart",
             "process_kill",
         ]
@@ -765,6 +797,7 @@ impl QuestApp {
             ("session", "Migrating session..."),
             ("restore", "Restoring tasks..."),
             ("switch", "Switching login..."),
+            ("header_switch", "Switching model..."),
             ("process_restart", "Restarting WorkBuddy..."),
             ("process_kill", "Closing WorkBuddy..."),
             ("process_launch", "Launching WorkBuddy..."),
@@ -941,8 +974,14 @@ impl QuestApp {
         self.quick_switch_open = false;
         self.quotas_open = false;
         self.quota_detail_uid = None;
+        self.header_probe = crate::header_model::HeaderProbe::default();
+        self.header_model = None;
+        self.last_header_probe = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .unwrap_or_else(Instant::now);
         self.refresh_diagnostics();
         self.refresh_router_status();
+        self.refresh_header_probe();
         match self.tab {
             Tab::Session => {
                 self.refresh_sessions();

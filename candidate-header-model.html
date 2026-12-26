@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Header model / free-vs-credits indicator — WorkBuddy Quest candidates</title>
+<style>
+:root{
+  --bg:#080908; --surface:#0c0e0d; --panel:#111312; --card:#151816; --popover:#1a1d1a; --field:#1a1d1a;
+  --raised:#1f221f; --raised-hover:#2a2e2a; --track:#222622; --inset:#0d0f0e;
+  --border-subtle:#1f221f; --border:#252925; --border-strong:#3a3f39; --edge:rgba(255,255,255,.07); --edge-strong:rgba(255,255,255,.12);
+  --text-strong:#fff; --text:#ebecea; --label:#d3d6d1; --secondary:#acafab; --muted:#919590; --faint:#6f746e;
+  --accent:#6da34d; --accent-bright:#7cb35a; --accent-hover:#578c32; --accent-deep:#3f6c11; --accent-soft:#99bf82;
+  --accent-tint:#25361d; --accent-tint-deep:#182414; --danger:#c93b44; --danger-text:#e7a3a3; --danger-tint:#4a1f1f; --danger-border:#6e2a2a;
+  --gold:#d8a14a; --gold-dark:#8a6423; --info:#8fd0cf; --blue:#7fb4d6; --purple:#d98fd0; --orange:#e08a3c;
+  --ring: color-mix(in srgb, white 20%, var(--raised));
+  --font:'Nunito','Segoe UI Variable Display','Segoe UI',system-ui,sans-serif;
+  --mono:'Cascadia Code','JetBrains Mono',Consolas,monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font-family:var(--font);font-size:13px;line-height:1.45;letter-spacing:.005em}
+.page{max-width:1520px;margin:0 auto;padding:28px 24px 120px}
+.top{display:flex;gap:16px;align-items:flex-end;justify-content:space-between;margin-bottom:8px}
+.top h1{margin:0;font-size:28px;font-weight:700;letter-spacing:-.02em;color:var(--text-strong)}
+.top p{margin:6px 0 0;color:var(--muted);max-width:860px}
+.legend{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0 24px}
+.pill-note{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid var(--border);border-radius:10px;background:var(--panel);color:var(--secondary);font-size:11.5px}
+.pill-note b{color:var(--text-strong)}
+.candidate{background:var(--panel);border:1px solid var(--border);border-radius:18px;margin:0 0 22px;overflow:hidden;transition:border-color .15s,box-shadow .15s}
+.candidate.selected{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 35%,transparent)}
+.cand-head{display:flex;gap:12px;align-items:flex-start;padding:14px 16px;border-bottom:1px solid var(--border-subtle);background:linear-gradient(180deg,rgba(255,255,255,.02),transparent)}
+.cand-num{flex:0 0 auto;min-width:34px;height:34px;border-radius:10px;display:inline-flex;align-items:center;justify-content:center;background:var(--accent-tint);color:var(--accent-soft);font-weight:700;font-size:12px;border:1px solid color-mix(in srgb,var(--accent) 30%,transparent)}
+.cand-num.now{background:var(--raised);color:var(--secondary);border-color:var(--border)}
+.cand-text{flex:1;min-width:0}
+.cand-text h2{margin:1px 0 3px;font-size:14.5px;font-weight:700;color:var(--text-strong)}
+.cand-text p{margin:0;color:var(--muted);font-size:12px}
+.pick{flex:0 0 auto;height:30px;padding:0 12px;border-radius:10px;border:0;background:var(--raised);color:var(--text);font-family:inherit;font-size:12px;font-weight:600;box-shadow:0 0 0 1.5px var(--ring),0 2px 0 var(--ring);cursor:pointer}
+.pick:hover{background:var(--raised-hover)}
+.pick:active{transform:translateY(1px);box-shadow:0 0 0 1.5px var(--ring)}
+.candidate.selected .pick{background:var(--accent);color:#fff;box-shadow:0 2px 0 var(--accent-deep)}
+.cand-body{padding:14px 16px 16px}
+.state-label{display:flex;align-items:center;gap:8px;margin:12px 0 6px;font-size:11px;color:var(--muted);font-weight:700;letter-spacing:.03em;text-transform:uppercase}
+.state-label .dot{width:6px;height:6px;border-radius:50%;background:var(--faint)}
+.state-label .dot.ok{background:var(--accent)}
+.state-label .dot.warn{background:var(--gold)}
+.state-label .dot.bad{background:var(--danger)}
+.hint{color:var(--muted);font-size:11.5px;margin-top:8px}
+
+/* ---------------- real HUD replica (1256px window) ---------------- */
+.frame{width:1256px;max-width:100%;border-radius:12px;overflow:hidden;border:1px solid var(--border-subtle);background:var(--bg);position:relative}
+.hud{display:flex;align-items:center;height:60px;padding:0 16px;background:var(--surface);border-bottom:1px solid var(--border-subtle);gap:0}
+.hud.second-row{height:94px;flex-direction:column;align-items:stretch;padding:0}
+.hud-main{display:flex;align-items:center;height:60px;padding:0 16px;flex:0 0 auto}
+.hud-row2{display:flex;align-items:center;height:34px;padding:0 16px;background:#0a0c0b;border-top:1px solid var(--border-subtle);gap:10px}
+.brand{display:flex;align-items:center;gap:8px;flex:0 0 auto}
+.logo{width:30px;height:30px;border-radius:9px;background:var(--accent-tint);border:1px solid color-mix(in srgb,var(--accent) 40%,transparent);display:flex;align-items:center;justify-content:center}
+.logo svg{display:block}
+.brand-name{font-size:17px;font-weight:800;color:var(--text-strong);line-height:1.15;letter-spacing:-.01em}
+.brand-sub{font-size:10.5px;color:var(--muted);line-height:1.25}
+.vsep{width:1px;height:30px;background:var(--border-subtle);margin:0 10px 0 10px;flex:0 0 auto}
+.vsep.tall{height:34px}
+.acct{display:flex;flex-direction:column;justify-content:center;gap:1px;flex:0 0 auto;min-width:0}
+.acct-line{display:flex;align-items:center;gap:8px}
+.acct-email{font-size:12.5px;font-weight:700;color:var(--text-strong);white-space:nowrap}
+.acct-bal{font-size:11px;color:var(--accent-soft);line-height:1.3;white-space:nowrap}
+.acct-bal.zero{color:var(--danger-text)}
+.pill{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 8px;border-radius:6px;font-size:10px;font-weight:700;letter-spacing:.01em;white-space:nowrap;border:1px solid transparent;line-height:1}
+.pill svg{flex:0 0 auto}
+.pill.green{background:var(--accent-tint);color:var(--accent-soft);border-color:color-mix(in srgb,var(--accent) 28%,transparent)}
+.pill.gold{background:color-mix(in srgb,var(--gold) 14%,transparent);color:var(--gold);border-color:color-mix(in srgb,var(--gold) 28%,transparent)}
+.pill.blue{background:color-mix(in srgb,var(--blue) 12%,transparent);color:var(--blue);border-color:color-mix(in srgb,var(--blue) 26%,transparent)}
+.pill.neutral{background:var(--raised);color:var(--secondary);border-color:var(--border)}
+.pill.danger{background:var(--danger-tint);color:var(--danger-text);border-color:var(--danger-border)}
+.spacer{flex:1 1 auto;min-width:8px}
+.right{display:flex;align-items:center;gap:8px;flex:0 0 auto}
+
+/* model name text */
+.model-name{font-size:12.5px;font-weight:700;color:var(--text-strong);white-space:nowrap}
+.model-name .paid-suffix{color:var(--gold);font-weight:700}
+
+/* small action button (Nori secondary small: height 28, radius 9, raised face, ring + ledge) */
+.act{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 10px;border-radius:8px;border:0;background:var(--raised);color:var(--text);font-family:var(--font);font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap;box-shadow:0 0 0 1.5px color-mix(in srgb, white 20%, var(--raised)),0 2px 0 color-mix(in srgb, white 20%, var(--raised));line-height:1}
+.act:hover{background:var(--raised-hover)}
+.act:active{transform:translateY(1px);box-shadow:0 0 0 1.5px color-mix(in srgb, white 20%, var(--raised))}
+.act.gold{background:var(--gold);color:#181308;box-shadow:0 2px 0 var(--gold-dark)}
+.act.gold:hover{background:#e0ad5c}
+.act.green{background:var(--accent);color:#fff;box-shadow:0 2px 0 var(--accent-deep)}
+.act.green:hover{background:var(--accent-hover)}
+.act[disabled]{background:#232623;color:var(--faint);cursor:not-allowed;box-shadow:0 0 0 1.5px #262926,0 2px 0 #262926}
+.act[disabled]:hover{background:#232623}
+.act[disabled]:active{transform:none}
+
+/* segmented control */
+.seg{display:inline-flex;align-items:center;padding:2px;border-radius:9px;background:var(--inset);border:1px solid var(--border-subtle);gap:2px}
+.seg button{height:22px;padding:0 9px;border:0;border-radius:7px;background:transparent;color:var(--muted);font-family:var(--font);font-size:10.5px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+.seg button:hover:not(.on):not([disabled]){background:var(--raised);color:var(--text)}
+.seg button.on.green{background:var(--accent-tint);color:var(--accent-soft);cursor:default;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}
+.seg button.on.gold{background:color-mix(in srgb,var(--gold) 16%,transparent);color:var(--gold);cursor:default;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--gold) 32%,transparent)}
+.seg button[disabled]{color:var(--faint);cursor:not-allowed;opacity:.75}
+
+/* two-line model block */
+.mblock{display:flex;align-items:center;gap:10px;flex:0 0 auto}
+.mblock .lines{display:flex;flex-direction:column;justify-content:center;gap:1px}
+.mblock .l1{display:flex;align-items:center;gap:8px}
+.mblock .l2{font-size:11px;color:var(--muted);line-height:1.3;white-space:nowrap}
+.mblock .l2 b{color:var(--secondary);font-weight:700}
+
+/* tooltip */
+[data-tip]{position:relative}
+[data-tip]:hover::after{content:attr(data-tip);position:absolute;left:50%;top:calc(100% + 8px);transform:translateX(-50%);background:#1f221f;color:var(--text);font:600 11px var(--font);padding:6px 9px;border-radius:8px;border:1px solid var(--border-strong);white-space:nowrap;z-index:50;box-shadow:0 8px 24px rgba(0,0,0,.5);pointer-events:none}
+/* tiny demo content under the header so it reads as the app */
+.under{height:40px;background:linear-gradient(180deg,var(--bg),#0b0d0c);display:flex;align-items:center;padding:0 16px;gap:10px}
+.under .fake{height:8px;border-radius:4px;background:#141714}
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="top">
+    <div>
+      <h1>Header: selected model · free quota / paid credits · switch</h1>
+      <p>Same 60px top HUD as today (1256px window). Each candidate is shown in the four states the button has to handle: on free quota with credits available, on free quota with 0 credits (button disabled), on paid credits with free quota available, and on paid credits with the free quota exhausted (button disabled). Hover the buttons for the disabled reason; the toggle inside each header works in the board.</p>
+    </div>
+  </div>
+  <div class="legend">
+    <span class="pill-note"><b>NOW</b> reference (no model indicator)</span>
+    <span class="pill-note"><b>1</b> Inline chip + action pill</span>
+    <span class="pill-note"><b>2</b> Model name + Free / Credits segmented switch</span>
+    <span class="pill-note"><b>3</b> Two-line model block + switch button</span>
+    <span class="pill-note"><b>4</b> Second HUD row (model bar)</span>
+  </div>
+
+  <!-- ======================= NOW ======================= -->
+  <div class="candidate" data-cand="now">
+    <div class="cand-head">
+      <div class="cand-num now">NOW</div>
+      <div class="cand-text">
+        <h2>Current header (unchanged)</h2>
+        <p>Brand · account e‑mail + Available pill · “330 credits left” · right-side pills. No model, no free/paid state, no switch.</p>
+      </div>
+    </div>
+    <div class="cand-body" id="now-body"></div>
+  </div>
+
+  <!-- ======================= 1 ======================= -->
+  <div class="candidate" data-cand="1">
+    <div class="cand-head">
+      <div class="cand-num">1</div>
+      <div class="cand-text">
+        <h2>Inline chip + action pill</h2>
+        <p>After the account block: the model name in a quiet chip, a coloured state pill (green <b>Free quota</b> / gold <b>Paid credits</b>) and a small action button right next to it — “Use credits →” on free quota, “Use free quota” on paid credits. Disabled state greys the button and the tooltip says why.</p>
+      </div>
+      <button class="pick" data-pick="1">Pick 1</button>
+    </div>
+    <div class="cand-body" id="c1-body"></div>
+  </div>
+
+  <!-- ======================= 2 ======================= -->
+  <div class="candidate" data-cand="2">
+    <div class="cand-head">
+      <div class="cand-num">2</div>
+      <div class="cand-text">
+        <h2>Model name + Free / Credits segmented switch</h2>
+        <p>The model name followed by a two-segment control <b>[ Free quota | Credits ]</b>: the active segment is highlighted (green for free, gold for credits) and the other segment is the switch. When the other side is not available the segment is dimmed and disabled, so state and switch live in one control.</p>
+      </div>
+      <button class="pick" data-pick="2">Pick 2</button>
+    </div>
+    <div class="cand-body" id="c2-body"></div>
+  </div>
+
+  <!-- ======================= 3 ======================= -->
+  <div class="candidate" data-cand="3">
+    <div class="cand-head">
+      <div class="cand-num">3</div>
+      <div class="cand-text">
+        <h2>Two-line model block + switch button</h2>
+        <p>Mirrors the account block: line 1 = model name + state pill, line 2 = the concrete numbers (“Free quota · resets Tomorrow, 01:30” / “Paid credits · 330 credits left”), and a separate switch button on the right of the block.</p>
+      </div>
+      <button class="pick" data-pick="3">Pick 3</button>
+    </div>
+    <div class="cand-body" id="c3-body"></div>
+  </div>
+
+  <!-- ======================= 4 ======================= -->
+  <div class="candidate" data-cand="4">
+    <div class="cand-head">
+      <div class="cand-num">4</div>
+      <div class="cand-text">
+        <h2>Second HUD row (model bar)</h2>
+        <p>Row 1 stays exactly as today; a slim 34px second row under it carries the model, the free/paid pill, the detail and the switch button on the far right. The account block is not touched at all.</p>
+      </div>
+      <button class="pick" data-pick="4">Pick 4</button>
+    </div>
+    <div class="cand-body" id="c4-body"></div>
+  </div>
+</div>
+
+<script>
+const ICON = {
+  check: '<svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M2.2 6.4l2.5 2.5 5-5.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  power: '<svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M6 1.6v4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M3.2 3.4a3.9 3.9 0 105.6 0" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
+  router: '<svg width="11" height="11" viewBox="0 0 12 12" fill="none"><circle cx="3" cy="3" r="1.4" stroke="currentColor" stroke-width="1.3"/><circle cx="9" cy="9" r="1.4" stroke="currentColor" stroke-width="1.3"/><path d="M4.2 3.9c1.6.6 2.2 1.4 2.8 3.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
+  leaf: '<svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M2.5 9.5c0-4 2.6-6.6 7-7 0 4.6-2.6 7-7 7z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M2.5 9.5L6.8 5.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
+  coin: '<svg width="11" height="11" viewBox="0 0 12 12" fill="none"><circle cx="6" cy="6" r="4.4" stroke="currentColor" stroke-width="1.4"/><path d="M6 3.4v5.2M4.6 4.7h2.2a1.1 1.1 0 010 2.2H5a1.1 1.1 0 000 2.2h2.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>',
+  arrow: '<svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M2.2 6h7.2M6.6 3.2L9.4 6l-2.8 2.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  logo: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 8.6l3.1 3.1L13 4.6" stroke="#99bf82" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  bolt: '<svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M6.8 1.4L2.8 6.7h2.9L5.2 10.6l4-5.3H6.2l.6-3.9z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>',
+  lock: '<svg width="10" height="10" viewBox="0 0 12 12" fill="none"><rect x="2.4" y="5.4" width="7.2" height="5.2" rx="1.2" stroke="currentColor" stroke-width="1.3"/><path d="M4 5.4V4a2 2 0 114 0v1.4" stroke="currentColor" stroke-width="1.3"/></svg>'
+};
+
+const MODEL = 'Kimi-K3.2-Flash';
+
+// state: {mode:'free'|'paid', credits: 330|0, freeOk: true|false, freeDetail:'resets Tomorrow, 01:30'}
+const STATES = [
+  { key:'s1', label:'On free quota · credits available', dot:'ok', mode:'free', credits:330, freeOk:true,  freeDetail:'available now' },
+  { key:'s2', label:'On free quota · paid credits 0 → switch disabled', dot:'bad', mode:'free', credits:0,   freeOk:true,  freeDetail:'available now' },
+  { key:'s3', label:'On paid credits · free quota available', dot:'warn', mode:'paid', credits:330, freeOk:true,  freeDetail:'available now' },
+  { key:'s4', label:'On paid credits · free quota exhausted → switch disabled', dot:'bad', mode:'paid', credits:330, freeOk:false, freeDetail:'resets Tomorrow, 01:30' },
+];
+
+function brand(){
+  return `<div class="brand">
+      <div class="logo">${ICON.logo}</div>
+      <div>
+        <div class="brand-name">WorkBuddy Quest</div>
+        <div class="brand-sub">Account migration &amp; routing toolkit</div>
+      </div>
+    </div>
+    <div class="vsep"></div>`;
+}
+function account(st){
+  const bal = st.credits > 0 ? `${st.credits} credits left` : `0 credits left`;
+  return `<div class="acct">
+      <div class="acct-line">
+        <span class="acct-email">cocthbase007@gmail.com</span>
+        <span class="pill green">${ICON.check}Available</span>
+      </div>
+      <div class="acct-bal ${st.credits > 0 ? '' : 'zero'}">${bal}</div>
+    </div>`;
+}
+function rightPills(){
+  return `<div class="right">
+      <span class="pill green">${ICON.power}Client running</span>
+      <span class="pill blue">${ICON.router}Monitor on</span>
+    </div>`;
+}
+
+// --- candidate 1: inline chip + action pill
+function c1Widget(st, interactive){
+  const free = st.mode === 'free';
+  const canSwitch = free ? st.credits > 0 : st.freeOk;
+  const tip = free ? (st.credits > 0 ? '' : 'No paid credits on this account') : (st.freeOk ? '' : `Free quota exhausted · ${st.freeDetail}`);
+  const label = free ? 'Use credits' : 'Use free quota';
+  const cls = free ? 'gold' : 'green';
+  return `<div class="vsep"></div>
+    <div style="display:flex;align-items:center;gap:8px;flex:0 0 auto">
+      <span class="model-name">${MODEL}</span>
+      <span class="pill ${free ? 'green' : 'gold'}">${free ? ICON.leaf : ICON.coin}${free ? 'Free quota' : 'Paid credits'}</span>
+      <button class="act ${cls}" ${canSwitch ? '' : 'disabled'} ${tip ? `data-tip="${tip}"` : ''} ${canSwitch && interactive ? `data-toggle="${st.key}"` : ''}>${label} ${ICON.arrow}</button>
+    </div>`;
+}
+
+// --- candidate 2: segmented
+function c2Widget(st, interactive){
+  const free = st.mode === 'free';
+  const freeOn = free, paidOn = !free;
+  const paidDisabled = !free && st.credits <= 0;     // on free, credits 0 -> credits segment disabled
+  const freeDisabled = !free && !st.freeOk;          // on paid, free exhausted -> free segment disabled
+  const paidTip = free && st.credits <= 0 ? 'No paid credits on this account' : '';
+  const freeTip = !free && !st.freeOk ? `Free quota exhausted · ${st.freeDetail}` : '';
+  const segFree = `<button class="${freeOn ? 'on green' : ''}" ${freeOn ? '' : (freeDisabled ? 'disabled' : `data-seg="free" data-key="${st.key}"`)} ${freeTip ? `data-tip="${freeTip}"` : ''}>${freeOn ? ICON.leaf : ''}Free quota</button>`;
+  const segPaid = `<button class="${paidOn ? 'on gold' : ''}" ${paidOn ? '' : (paidDisabled ? 'disabled' : `data-seg="paid" data-key="${st.key}"`)} ${paidTip ? `data-tip="${paidTip}"` : ''}>${paidOn ? ICON.coin : ''}Credits</button>`;
+  return `<div class="vsep"></div>
+    <div style="display:flex;align-items:center;gap:9px;flex:0 0 auto">
+      <span class="model-name">${MODEL}</span>
+      <span class="seg" ${interactive ? '' : 'data-static="1"'}>${segFree}${segPaid}</span>
+    </div>`;
+}
+
+// --- candidate 3: two-line block + button
+function c3Widget(st, interactive){
+  const free = st.mode === 'free';
+  const canSwitch = free ? st.credits > 0 : st.freeOk;
+  const tip = free ? (st.credits > 0 ? '' : 'No paid credits on this account') : (st.freeOk ? '' : `Free quota exhausted · ${st.freeDetail}`);
+  const label = free ? 'Switch to credits' : 'Switch to free quota';
+  const cls = free ? 'gold' : 'green';
+  const l2 = free
+    ? `<b>Free quota</b> · ${st.freeDetail} · ${st.credits > 0 ? st.credits + ' credits available' : 'no credits left'}`
+    : `<b>Paid credits</b> · ${st.credits} credits left · free ${st.freeOk ? 'available' : 'exhausted (' + st.freeDetail + ')'}`;
+  return `<div class="vsep tall"></div>
+    <div class="mblock">
+      <div class="lines">
+        <div class="l1">
+          <span class="model-name">${MODEL}</span>
+          <span class="pill ${free ? 'green' : 'gold'}">${free ? ICON.leaf : ICON.coin}${free ? 'Free quota' : 'Paid credits'}</span>
+        </div>
+        <div class="l2">${l2}</div>
+      </div>
+      <button class="act ${cls}" ${canSwitch ? '' : 'disabled'} ${tip ? `data-tip="${tip}"` : ''} ${canSwitch && interactive ? `data-toggle="${st.key}"` : ''}>${label} ${ICON.arrow}</button>
+    </div>`;
+}
+
+function hudClassic(cand, st, interactive){
+  let widget = '';
+  if (cand === 1) widget = c1Widget(st, interactive);
+  if (cand === 2) widget = c2Widget(st, interactive);
+  if (cand === 3) widget = c3Widget(st, interactive);
+  return `<div class="hud">
+      ${brand()}
+      ${account(st)}
+      ${widget}
+      <div class="spacer"></div>
+      ${rightPills()}
+    </div>
+    <div class="under"><div class="fake" style="width:180px"></div><div class="fake" style="width:96px"></div><div class="fake" style="width:240px"></div></div>`;
+}
+
+// --- candidate 4: second row
+function hudTwoRow(st, interactive){
+  const free = st.mode === 'free';
+  const canSwitch = free ? st.credits > 0 : st.freeOk;
+  const tip = free ? (st.credits > 0 ? '' : 'No paid credits on this account') : (st.freeOk ? '' : `Free quota exhausted · ${st.freeDetail}`);
+  const label = free ? 'Switch to paid credits' : 'Switch to free quota';
+  const cls = free ? 'gold' : 'green';
+  const detail = free
+    ? `${st.freeDetail} · ${st.credits > 0 ? st.credits + ' credits available' : 'no credits on this account'}`
+    : `${st.credits} credits left · free quota ${st.freeOk ? 'available' : 'exhausted (' + st.freeDetail + ')'}`;
+  return `<div class="hud second-row">
+      <div class="hud-main">
+        ${brand()}
+        ${account(st)}
+        <div class="spacer"></div>
+        ${rightPills()}
+      </div>
+      <div class="hud-row2">
+        <span style="color:var(--muted);display:inline-flex">${ICON.bolt}</span>
+        <span class="model-name">${MODEL}</span>
+        <span class="pill ${free ? 'green' : 'gold'}">${free ? ICON.leaf : ICON.coin}${free ? 'Free quota' : 'Paid credits'}</span>
+        <span style="font-size:11px;color:var(--muted);white-space:nowrap">${detail}</span>
+        <div class="spacer"></div>
+        <button class="act ${cls}" ${canSwitch ? '' : 'disabled'} ${tip ? `data-tip="${tip}"` : ''} ${canSwitch && interactive ? `data-toggle="${st.key}"` : ''}>${label} ${ICON.arrow}</button>
+      </div>
+    </div>
+    <div class="under"><div class="fake" style="width:180px"></div><div class="fake" style="width:96px"></div><div class="fake" style="width:240px"></div></div>`;
+}
+
+function stateStrip(cand, st, interactive){
+  const html = cand === 4 ? hudTwoRow(st, interactive) : hudClassic(cand, st, interactive);
+  return `<div class="state-label"><span class="dot ${st.dot}"></span>${st.label}</div>
+    <div class="frame" data-state="${st.key}">${html}</div>`;
+}
+
+function renderNow(){
+  const st = STATES[0];
+  document.getElementById('now-body').innerHTML = `<div class="frame">${hudClassic(0, st, false)}</div>`;
+}
+
+const liveState = {}; // per candidate override for interactive toggling
+function renderCandidate(cand){
+  const body = document.getElementById('c' + cand + '-body');
+  body.innerHTML = STATES.map((base) => {
+    const st = Object.assign({}, base, liveState[cand + ':' + base.key] || {});
+    return stateStrip(cand, st, true);
+  }).join('');
+}
+renderNow();
+[1,2,3,4].forEach(renderCandidate);
+
+// interaction: toggle / segment clicks re-render just that state strip
+document.addEventListener('click', (e) => {
+  const t = e.target.closest('[data-toggle],[data-seg]');
+  if (t) {
+    const cand = +t.closest('.candidate').dataset.cand;
+    const frame = t.closest('.frame');
+    const key = frame.dataset.state;
+    const base = STATES.find(s => s.key === key);
+    const cur = Object.assign({}, base, liveState[cand + ':' + key] || {});
+    const wantPaid = t.dataset.toggle ? (cur.mode === 'free') : (t.dataset.seg === 'paid');
+    if (wantPaid && cur.credits <= 0) return;
+    if (!wantPaid && !cur.freeOk) return;
+    liveState[cand + ':' + key] = { mode: wantPaid ? 'paid' : 'free' };
+    const st = Object.assign({}, cur, liveState[cand + ':' + key]);
+    const html = cand === 4 ? hudTwoRow(st, true) : hudClassic(cand, st, true);
+    frame.innerHTML = html;
+    return;
+  }
+  const pick = e.target.closest('.pick');
+  if (pick) {
+    const card = pick.closest('.candidate');
+    document.querySelectorAll('.candidate').forEach(c => c.classList.remove('selected'));
+    document.querySelectorAll('.pick').forEach(b => { if (b.dataset.pick) b.textContent = 'Pick ' + b.dataset.pick; });
+    card.classList.add('selected');
+    pick.textContent = 'Selected ✓';
+  }
+});
+</script>
+</body>
+</html>
