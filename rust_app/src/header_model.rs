@@ -278,10 +278,14 @@ pub fn resolve(input: &HeaderInputs) -> HeaderModel {
     };
 
     // 3. Free-quota state of the account for the selected model's free line.
-    //    Uses the same evidence as the Auto Router accounts & credits table
-    //    (the router's account snapshot: cap state, 429 log events and synced
-    //    caps) plus the client's own cap file, which is fresher and still
-    //    knows a genuine cap that Quest's credit-mode mark overwrote.
+    //    Follows the Auto Router accounts & credits table (the router's
+    //    account snapshot: cap files matched to 429 log events, caps the
+    //    router dropped as inherited from a handed-off conversation, live
+    //    429s and caps synced from other machines) whenever the snapshot has
+    //    this model.  The client's own cap file is only the fallback while the
+    //    snapshot has no entry yet, plus one case the snapshot cannot see: a
+    //    genuine cap Quest's credit-mode mark overwrote, which the client's
+    //    sidecar still remembers.
     let mut free = FreeState::default();
     let free_id = paid_line
         .as_ref()
@@ -308,22 +312,56 @@ pub fn resolve(input: &HeaderInputs) -> HeaderModel {
             None
         };
         let reading = client_state::read_free_line(input.root, input.account_uid, &free_id);
+        // A genuine cap hidden under Quest's credit-mode mark: the quota
+        // scanner skips marked entries, so only the client sidecar knows it.
+        let preserved_genuine = reading
+            .as_ref()
+            .map(|state| state.quest_marked && state.genuinely_exhausted)
+            .unwrap_or(false);
         free.known = snapshot_model.is_some() || reading.is_some();
-        match reading {
-            Some(state) => {
-                free.exhausted = state.genuinely_exhausted || snap_capped;
-                free.reset_at_ms = if state.genuinely_exhausted {
-                    state.reset_at_ms.or(snap_reset)
-                } else if snap_capped {
-                    snap_reset
-                } else {
-                    None
-                };
+        if snapshot_model.is_some() {
+            // The router dropped this account's cap as inherited (it was copied
+            // in from the previous account's 429). A local cap pointing at a
+            // different reset is a new cap this account earned itself.
+            let inherited_reset = snapshot_model
+                .filter(|m| m.evidence == "inherited-cap")
+                .and_then(|m| m.reset_at);
+            let newer_local_cap = inherited_reset
+                .map(|old_reset| {
+                    reading
+                        .as_ref()
+                        .map(|state| {
+                            state.genuinely_exhausted
+                                && state
+                                    .reset_at_ms
+                                    .map(|local| (local - old_reset).abs() > 1000.0)
+                                    .unwrap_or(false)
+                        })
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if snap_capped {
+                free.exhausted = true;
+                free.reset_at_ms = snap_reset.or_else(|| {
+                    reading
+                        .as_ref()
+                        .filter(|state| state.genuinely_exhausted)
+                        .and_then(|state| state.reset_at_ms)
+                });
+            } else if preserved_genuine || newer_local_cap {
+                free.exhausted = true;
+                free.reset_at_ms = reading
+                    .as_ref()
+                    .and_then(|state| state.reset_at_ms)
+                    .or(snap_reset);
             }
-            None => {
-                free.exhausted = snap_capped;
-                free.reset_at_ms = snap_reset;
-            }
+        } else if let Some(state) = reading {
+            free.exhausted = state.genuinely_exhausted;
+            free.reset_at_ms = if state.genuinely_exhausted {
+                state.reset_at_ms
+            } else {
+                None
+            };
         }
         if free.exhausted {
             free.reset_text = free
@@ -531,12 +569,13 @@ mod tests {
         }
     }
 
-    fn snapshot(
+    fn snapshot_with(
         model_key: &str,
         is_capped: bool,
         status: &str,
         reset_at: Option<f64>,
         reset_friendly: Option<&str>,
+        evidence: &str,
     ) -> AccountSnapshot {
         let mut models = BTreeMap::new();
         models.insert(
@@ -556,7 +595,7 @@ mod tests {
                 reset_dt_str: None,
                 cap_present: is_capped,
                 cap_mtime_ms: None,
-                evidence: "none".to_string(),
+                evidence: evidence.to_string(),
                 evidence_ts_ms: None,
             },
         );
@@ -577,6 +616,16 @@ mod tests {
                 credit_evidence_ts_ms: None,
             },
         }
+    }
+
+    fn snapshot(
+        model_key: &str,
+        is_capped: bool,
+        status: &str,
+        reset_at: Option<f64>,
+        reset_friendly: Option<&str>,
+    ) -> AccountSnapshot {
+        snapshot_with(model_key, is_capped, status, reset_at, reset_friendly, "none")
     }
 
     #[test]
@@ -753,6 +802,109 @@ mod tests {
         assert!(model.free.exhausted);
         assert_eq!(model.free.reset_text.as_deref(), Some("Tomorrow, 07:44"));
         assert_eq!(model.free_available(), Some(false));
+    }
+
+    #[test]
+    fn an_inherited_cap_keeps_the_free_quota_available_like_the_router_table() {
+        // The client copied the previous account's cap into this account's
+        // storage when the conversation was handed off. The router dropped it
+        // as inherited (the table says Available), so the header must agree
+        // even though the client's cap file still carries the future reset.
+        let reset: f64 = 1_800_000_000_000.0 + 2.0 * 3600.0 * 1000.0;
+        let cap = format!(
+            r#"{{"{UID}:":{{"{FREE}":{{"resetAt":{}}}}}}}"#,
+            reset.round() as i64
+        );
+        let (dir, custom) = fixture("hm_inherited", &cap);
+        let snap = snapshot_with(
+            FREE,
+            false,
+            "available",
+            Some(reset),
+            None,
+            "inherited-cap",
+        );
+        let probe = live(FREE, FREE);
+        let mut inp = inputs(&dir, &custom, &probe, known(160.87));
+        inp.snapshot = Some(&snap);
+        let model = resolve(&inp);
+        assert!(model.free.known);
+        assert!(!model.free.exhausted, "{:?}", model.free);
+        assert_eq!(model.free.reset_at_ms, None);
+        assert_eq!(model.free_available(), Some(true));
+        assert!(model.account_quota_tip().contains("available"));
+        assert!(model.can_switch(), "{:?}", model.blocked);
+    }
+
+    #[test]
+    fn a_newer_local_cap_still_counts_after_the_router_dropped_an_older_one() {
+        // The router dropped an inherited cap resetting at `old`; the client
+        // now holds a cap resetting at `newer` (a real 429 for this account).
+        let old: f64 = 1_800_000_000_000.0 + 2.0 * 3600.0 * 1000.0;
+        let newer: f64 = 1_800_000_000_000.0 + 9.0 * 3600.0 * 1000.0;
+        let cap = format!(
+            r#"{{"{UID}:":{{"{FREE}":{{"resetAt":{}}}}}}}"#,
+            newer.round() as i64
+        );
+        let (dir, custom) = fixture("hm_inherited_newer", &cap);
+        let snap = snapshot_with(
+            FREE,
+            false,
+            "available",
+            Some(old),
+            None,
+            "inherited-cap",
+        );
+        let probe = live(PAID, PAID);
+        let mut inp = inputs(&dir, &custom, &probe, known(160.87));
+        inp.snapshot = Some(&snap);
+        let model = resolve(&inp);
+        assert!(model.free.exhausted);
+        assert_eq!(model.free.reset_at_ms, Some(newer));
+        assert_eq!(model.free_available(), Some(false));
+        assert!(model.blocked.as_deref().unwrap_or("").starts_with("Free quota exhausted"));
+    }
+
+    #[test]
+    fn an_available_router_snapshot_wins_over_an_unmatched_local_cap() {
+        // The table says Available (no 429 log event backs the cap file);
+        // the header follows the table instead of trusting the bare file.
+        let reset: f64 = 1_800_000_000_000.0 + 2.0 * 3600.0 * 1000.0;
+        let cap = format!(
+            r#"{{"{UID}:":{{"{FREE}":{{"resetAt":{}}}}}}}"#,
+            reset.round() as i64
+        );
+        let (dir, custom) = fixture("hm_unmatched", &cap);
+        let snap = snapshot_with(FREE, false, "available", Some(reset), None, "none");
+        let probe = live(FREE, FREE);
+        let mut inp = inputs(&dir, &custom, &probe, known(160.87));
+        inp.snapshot = Some(&snap);
+        let model = resolve(&inp);
+        assert!(!model.free.exhausted);
+        assert_eq!(model.free_available(), Some(true));
+    }
+
+    #[test]
+    fn a_genuine_cap_under_the_credit_mark_still_counts_with_a_router_snapshot() {
+        // The quota scanner skips Quest's credit-mode mark, so the router
+        // snapshot says Available; the sidecar's preserved genuine cap still
+        // marks the free quota exhausted.
+        let reset: f64 = 1_800_000_000_000.0 + 2.0 * 3600.0 * 1000.0;
+        let cap = format!(
+            r#"{{"{UID}:":{{"{FREE}":{{"resetAt":{},"optedIn":true}}}}}}"#,
+            reset.round() as i64
+        );
+        let (dir, custom) = fixture("hm_mark_snap", &cap);
+        mark_paid_line_cap(dir.path(), UID, FREE, reset + CREDIT_CAP_HORIZON_MS).unwrap();
+        let snap = snapshot(FREE, false, "available", None, None);
+        let probe = live(PAID, PAID);
+        let mut inp = inputs(&dir, &custom, &probe, known(330.0));
+        inp.snapshot = Some(&snap);
+        let model = resolve(&inp);
+        assert!(model.free.exhausted);
+        assert_eq!(model.free.reset_at_ms, Some(reset));
+        assert_eq!(model.free_available(), Some(false));
+        assert!(model.blocked.as_deref().unwrap_or("").starts_with("Free quota exhausted"));
     }
 
     #[test]

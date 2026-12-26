@@ -1125,6 +1125,30 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.7.2 (2026-12-26)
+
+- **Header account pill no longer shows a false "Exhausted"**: the header
+  availability pill and the free/paid pill now follow the same evidence as
+  the Auto Router **Accounts & Credits** table. When a conversation is handed
+  off to a new account, WorkBuddy copies the previous account's rate-limit
+  cap into the new account's client storage; the router already drops that
+  cap as *inherited* (table shows **Available**, evidence `inherited-cap`),
+  but the header read the client cap file directly and reported **Exhausted**
+  even though the free quota was being used normally.
+  - With a router snapshot for the selected model, the header now mirrors the
+    table's state. A newer local cap (a different reset instant than the
+    inherited one) or a genuine cap hidden under Quest's credit-mode mark
+    still counts as exhausted; without a snapshot the client cap file remains
+    the fallback.
+  - Inherited caps are now dropped for **every** model in the snapshot, not
+    only the router's tracked model, so the header stays right when the open
+    conversation uses a different model than the router.
+  - **Quota sync no longer shares inherited caps**: the gist upload skipped
+    entries whose 429 predates the account's activation, and stale entries
+    already published for such an account/model/reset are pruned from the
+    gist on the next sync (so the laptop stops showing the account as
+    exhausted too).
+
 #### WorkBuddy Quest 1.7.1 (2026-12-26)
 
 - **Usage Dashboard: removed the duplicate period cards**: the original

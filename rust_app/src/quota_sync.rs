@@ -204,12 +204,79 @@ pub fn uid_from_storage_dir(name: &str) -> Option<String> {
     }
 }
 
-/// Future cap entries found in this machine's WorkBuddy storage.
-pub fn local_cap_entries(edition: Edition, custom: Option<&str>, now_ms: f64) -> CapMap {
-    let mut caps = CapMap::new();
+/// Local caps split into the entries this machine can vouch for and the
+/// inherited copies that must not be shared. An inherited copy is a cap the
+/// client wrote into this account's storage from a handed-off conversation:
+/// the 429 behind it happened before the account became active, so the cap is
+/// the previous account's exhaustion, not this one's.
+#[derive(Debug, Clone, Default)]
+pub struct LocalCapScan {
+    pub valid: CapMap,
+    pub inherited: CapMap,
+}
+
+/// Per-account activation instant (epoch ms) from the router state's
+/// `last_switch` map.
+fn account_activations() -> HashMap<String, f64> {
+    let text = fs::read_to_string(paths::router_state_file()).unwrap_or_default();
+    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let mut out = HashMap::new();
+    if let Some(map) = value.get("last_switch").and_then(Value::as_object) {
+        for (uid, ts) in map {
+            let ms = ts.as_f64().unwrap_or(0.0) * 1000.0;
+            if ms > 0.0 {
+                out.insert(uid.clone(), ms);
+            }
+        }
+    }
+    out
+}
+
+/// True when the cap `reset_at` in `bucket` (written to the cap file at
+/// `cap_mtime_ms`) is an inherited copy: the matching 429 log event happened
+/// before `activation_ms`, and the cap file was written at or after it.
+fn cap_is_inherited(
+    key: &str,
+    reset_at: f64,
+    bucket: &Value,
+    cap_mtime_ms: f64,
+    activation_ms: Option<f64>,
+    edition: Edition,
+    custom: Option<&str>,
+    events_cache: &mut HashMap<String, Vec<quota::QuotaEvent>>,
+) -> bool {
+    let Some(activation_ms) = activation_ms else {
+        return false;
+    };
+    if cap_mtime_ms <= 0.0 || activation_ms > cap_mtime_ms {
+        return false;
+    }
+    // The quota scanner does not match a bucket with a remaining counter to
+    // a 429 event, so the router never drops such a cap as inherited.
+    if bucket.get("remaining").or_else(|| bucket.get("remain")).is_some() {
+        return false;
+    }
+    let events = events_cache
+        .entry(key.to_string())
+        .or_insert_with(|| quota::get_quota_events(key, edition, custom, 2));
+    let Some(matched) = quota::match_cap_event(events, Some(cap_mtime_ms), Some(reset_at)) else {
+        return false;
+    };
+    matched.ts_ms < activation_ms
+}
+
+/// Scan this machine's cap files using the given account activation instants.
+pub fn scan_local_caps_with(
+    edition: Edition,
+    custom: Option<&str>,
+    now_ms: f64,
+    activations: &HashMap<String, f64>,
+) -> LocalCapScan {
+    let mut scan = LocalCapScan::default();
+    let mut events_cache: HashMap<String, Vec<quota::QuotaEvent>> = HashMap::new();
     let storage = paths::resolve_workbuddy_dir(edition, custom).join("storage");
     let Ok(entries) = fs::read_dir(&storage) else {
-        return caps;
+        return scan;
     };
     let cap_names = ["model-rate-limit-cap.json", "model-rate-limit-cap"];
     for entry in entries.flatten() {
@@ -242,7 +309,14 @@ pub fn local_cap_entries(edition: Edition, custom: Option<&str>, now_ms: f64) ->
                 cap_files.push(candidate);
             }
         }
+        let activation_ms = activations.get(&uid).copied();
         for cap_file in cap_files {
+            let cap_mtime_ms = fs::metadata(&cap_file)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
             let Ok(text) = fs::read_to_string(&cap_file) else {
                 continue;
             };
@@ -262,7 +336,21 @@ pub fn local_cap_entries(edition: Edition, custom: Option<&str>, now_ms: f64) ->
                 if key.is_empty() {
                     continue;
                 }
-                let slot = caps
+                let target = if cap_is_inherited(
+                    &key,
+                    reset_at,
+                    &model_data,
+                    cap_mtime_ms,
+                    activation_ms,
+                    edition,
+                    custom,
+                    &mut events_cache,
+                ) {
+                    &mut scan.inherited
+                } else {
+                    &mut scan.valid
+                };
+                let slot = target
                     .entry(uid.clone())
                     .or_default()
                     .entry(key)
@@ -273,7 +361,39 @@ pub fn local_cap_entries(edition: Edition, custom: Option<&str>, now_ms: f64) ->
             }
         }
     }
-    caps
+    scan
+}
+
+/// Scan this machine's cap files against the router state's activations.
+pub fn scan_local_caps(edition: Edition, custom: Option<&str>, now_ms: f64) -> LocalCapScan {
+    let activations = account_activations();
+    scan_local_caps_with(edition, custom, now_ms, &activations)
+}
+
+/// Future cap entries found in this machine's WorkBuddy storage that this
+/// machine can vouch for (inherited copies excluded).
+pub fn local_cap_entries(edition: Edition, custom: Option<&str>, now_ms: f64) -> CapMap {
+    scan_local_caps(edition, custom, now_ms).valid
+}
+
+/// Drop remote caps this machine knows are only inherited copies: the same
+/// account/model/reset it already classified as inherited locally.
+pub fn prune_inherited(remote: &CapMap, inherited: &CapMap) -> CapMap {
+    let mut out = CapMap::new();
+    for (uid, models) in remote {
+        for (model, reset_at) in models {
+            let inherited_reset = inherited.get(uid).and_then(|m| m.get(model));
+            if let Some(inherited_reset) = inherited_reset {
+                if (inherited_reset - reset_at).abs() < 1.0 {
+                    continue;
+                }
+            }
+            out.entry(uid.clone())
+                .or_default()
+                .insert(model.clone(), *reset_at);
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -445,7 +565,8 @@ pub fn sync_once(
     settings: &mut SyncSettings,
 ) -> Result<SyncOutcome, String> {
     let now = now_ms();
-    let local = local_cap_entries(edition, custom, now);
+    let scan = scan_local_caps(edition, custom, now);
+    let local = scan.valid;
     let local_entries = cap_count(&local);
 
     let mut gist_id = settings.gist_id.trim().to_string();
@@ -453,11 +574,15 @@ pub fn sync_once(
         let seed = encode_doc(&local, now);
         gist_id = find_or_create_gist(settings, &seed)?;
     }
-    let remote = fetch_remote_caps(&gist_id)?;
-    let remote_entries = cap_count(&remote);
+    let remote_raw = fetch_remote_caps(&gist_id)?;
+    let remote_entries = cap_count(&remote_raw);
+    // Caps this machine published earlier that its client only inherited from
+    // another account's 429 are not this account's exhaustion: drop them so
+    // the other machines stop showing a false "Exhausted".
+    let remote = prune_inherited(&remote_raw, &scan.inherited);
 
     let merged = merge_caps(&local, &remote, now);
-    let remote_cleaned = merge_caps(&CapMap::new(), &remote, now);
+    let remote_cleaned = merge_caps(&CapMap::new(), &remote_raw, now);
     let pushed = merged != remote_cleaned;
     if pushed {
         push_remote_caps(&gist_id, &merged, now)?;
@@ -557,6 +682,67 @@ mod tests {
         assert_eq!(uid_from_storage_dir("user-uid1-scope").as_deref(), Some("uid1-scope"));
         assert_eq!(uid_from_storage_dir("user-uid1-personal").as_deref(), Some("uid1"));
         assert_eq!(uid_from_storage_dir("other-folder"), None);
+    }
+
+    #[test]
+    fn prune_inherited_drops_only_the_matching_inherited_reset() {
+        let remote = caps(&[
+            ("u1", "deepseek-v4.1-flash", 5_000.0),
+            ("u1", "kimi-k3.2-flash", 5_000.0),
+            ("u2", "deepseek-v4.1-flash", 7_000.0),
+        ]);
+        let inherited = caps(&[
+            ("u1", "deepseek-v4.1-flash", 5_000.0),
+            ("u2", "deepseek-v4.1-flash", 9_000.0),
+        ]);
+        let pruned = prune_inherited(&remote, &inherited);
+        assert!(!pruned["u1"].contains_key("deepseek-v4.1-flash"));
+        assert_eq!(pruned["u1"]["kimi-k3.2-flash"], 5_000.0);
+        // A different reset is newer evidence from another machine: kept.
+        assert_eq!(pruned["u2"]["deepseek-v4.1-flash"], 7_000.0);
+        assert_eq!(cap_count(&pruned), 2);
+    }
+
+    #[test]
+    fn scan_local_caps_excludes_inherited_copies() {
+        use chrono::{Duration, Local};
+        let tmp = TempDir::new("quota_sync_inherited");
+        let custom = tmp.path().to_string_lossy().into_owned();
+        let event_dt = Local::now() - Duration::hours(1);
+        let stamp = event_dt.format("%-m/%-d/%Y, %-I:%M:%S %p").to_string();
+        let log = format!(
+            "[{stamp}.000] ERROR HTTP 429 {{\"error_category\": \"quota\", \"model\": \"deepseek-v4.1-flash\", \"conversation_id\": \"conv-1\"}}\n\
+             [{stamp}.100] WARN your usage will reset at 2026-12-31 23:00:00 UTC+8\n"
+        );
+        let day = event_dt.format("%Y-%m-%d").to_string();
+        tmp.write(&format!("logs/{day}/app.log"), &log);
+        let events = quota::get_quota_events("deepseek-v4.1-flash", Edition::Intl, Some(&custom), 2);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event_ts = events[0].ts_ms;
+        let reset = events[0].reset_at.unwrap();
+        assert!(reset > now_ms());
+
+        let uid = "3cb4312b-1351-470d-a58e-36f570ec7cbf";
+        tmp.write(
+            &format!("storage/user-{uid}-personal/scoped/abc/model-rate-limit-cap.json"),
+            &json!({ format!("{uid}:"): { "deepseek-v4.1-flash": { "resetAt": reset } } })
+                .to_string(),
+        );
+
+        // The account was already active when the 429 happened: its own cap.
+        let mut before = HashMap::new();
+        before.insert(uid.to_string(), event_ts - 60_000.0);
+        let scan = scan_local_caps_with(Edition::Intl, Some(&custom), now_ms(), &before);
+        assert_eq!(scan.valid[uid]["deepseek-v4.1-flash"], reset);
+        assert!(scan.inherited.is_empty(), "{scan:?}");
+
+        // The account only became active after the 429 and its cap file was
+        // written later: the cap was copied in from the previous account.
+        let mut after = HashMap::new();
+        after.insert(uid.to_string(), event_ts + 60_000.0);
+        let scan = scan_local_caps_with(Edition::Intl, Some(&custom), now_ms(), &after);
+        assert!(scan.valid.is_empty(), "{scan:?}");
+        assert_eq!(scan.inherited[uid]["deepseek-v4.1-flash"], reset);
     }
 
     #[test]

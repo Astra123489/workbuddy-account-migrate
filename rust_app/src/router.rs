@@ -806,31 +806,36 @@ impl AccountRouter {
         }
     }
 
-    /// Ignore caps that were copied in by a handed-off conversation.
-    pub fn drop_inherited_caps(&self, accounts: &mut [AccountSnapshot], model: &str) {
+    /// Ignore caps that were copied in by a handed-off conversation. Applies
+    /// to every model in the snapshot, not only the router's tracked one, so
+    /// the header (which can show another model's free quota) sees the same
+    /// state as the accounts table.
+    pub fn drop_inherited_caps(&self, accounts: &mut [AccountSnapshot]) {
         for acc in accounts.iter_mut() {
             let last_switch = *self.state.last_switch.get(&acc.uid).unwrap_or(&0.0);
-            let Some(state) = acc.quota.models.get_mut(model) else {
-                continue;
-            };
-            if state.evidence != "quota-error" {
-                continue;
-            }
-            let Some(event_ts) = state.evidence_ts_ms else {
-                continue;
-            };
-            let cap_ms = state.cap_mtime_ms.unwrap_or(0.0);
-            if cap_ms <= 0.0 || last_switch <= 0.0 {
+            if last_switch <= 0.0 {
                 continue;
             }
             let activation_ms = last_switch * 1000.0;
-            if event_ts < activation_ms && activation_ms <= cap_ms {
-                state.is_capped = false;
-                state.status = "available".to_string();
-                state.status_str = "Available".to_string();
-                state.evidence = "inherited-cap".to_string();
-                state.reset_friendly = None;
-                state.reset_dt_str = None;
+            for state in acc.quota.models.values_mut() {
+                if state.evidence != "quota-error" {
+                    continue;
+                }
+                let Some(event_ts) = state.evidence_ts_ms else {
+                    continue;
+                };
+                let cap_ms = state.cap_mtime_ms.unwrap_or(0.0);
+                if cap_ms <= 0.0 {
+                    continue;
+                }
+                if event_ts < activation_ms && activation_ms <= cap_ms {
+                    state.is_capped = false;
+                    state.status = "available".to_string();
+                    state.status_str = "Available".to_string();
+                    state.evidence = "inherited-cap".to_string();
+                    state.reset_friendly = None;
+                    state.reset_dt_str = None;
+                }
             }
         }
     }
@@ -888,7 +893,7 @@ impl AccountRouter {
                 quota: account_quota,
             });
         }
-        self.drop_inherited_caps(&mut result, &self.config.model.clone());
+        self.drop_inherited_caps(&mut result);
         result
     }
 
@@ -3031,6 +3036,43 @@ mod tests {
         router.test_current = Some(("cur".to_string(), "cur@example.com".to_string()));
         router.test_accounts = Some(accounts);
         (router, calls)
+    }
+
+    #[test]
+    fn drop_inherited_caps_applies_to_every_model_in_the_snapshot() {
+        let (mut router, _) = test_router("free_quota", vec![], vec![]);
+        // "acc" became active at t=4s; the 429 behind its cap file happened at
+        // t=1s and the client rewrote the file at t=5s (a copied-in cap).
+        router.state.last_switch.insert("acc".to_string(), 4.0);
+        let mut acc = test_snapshot("acc", true, false);
+        let mut base_model = acc.quota.models["deepseek-v4.1-flash"].clone();
+        base_model.is_capped = true;
+        base_model.status = "exhausted".to_string();
+        base_model.evidence = "quota-error".to_string();
+        base_model.evidence_ts_ms = Some(1_000.0);
+        base_model.cap_mtime_ms = Some(5_000.0);
+        for key in ["deepseek-v4.1-flash", "kimi-k3.2-flash"] {
+            acc.quota.models.insert(key.to_string(), base_model.clone());
+        }
+        // "other" was already active when its 429 happened: a genuine cap.
+        router.state.last_switch.insert("other".to_string(), 1.0);
+        let mut other = test_snapshot("other", true, false);
+        let state = other.quota.models.get_mut("deepseek-v4.1-flash").unwrap();
+        state.evidence = "quota-error".to_string();
+        state.evidence_ts_ms = Some(1_000.0);
+        state.cap_mtime_ms = Some(5_000.0);
+
+        let mut accounts = vec![acc, other];
+        router.drop_inherited_caps(&mut accounts);
+        for key in ["deepseek-v4.1-flash", "kimi-k3.2-flash"] {
+            let state = &accounts[0].quota.models[key];
+            assert!(!state.is_capped, "{key}: {state:?}");
+            assert_eq!(state.status, "available");
+            assert_eq!(state.evidence, "inherited-cap");
+        }
+        let kept = &accounts[1].quota.models["deepseek-v4.1-flash"];
+        assert!(kept.is_capped);
+        assert_eq!(kept.evidence, "quota-error");
     }
 
     fn session_fixture_dir(name: &str) -> TempDir {
