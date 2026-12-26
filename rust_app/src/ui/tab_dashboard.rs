@@ -21,99 +21,6 @@ fn clock_time(ms: f64) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
-fn period_card(ui: &mut Ui, width: f32, label: &str, totals: &usage::UsageTotals, accent: Color32) {
-    // Nori Stat card: card surface, 12px radius, hairline border, muted label,
-    // 24px bold value and quiet supporting lines.
-    const HEIGHT: f32 = 148.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, HEIGHT), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    let painter = ui.painter();
-    let radius = CornerRadius::same(RADIUS_LG);
-    painter.rect_filled(rect, radius, CARD);
-    painter.rect_stroke(
-        rect,
-        radius,
-        Stroke::new(1.0, BORDER),
-        StrokeKind::Inside,
-    );
-    let left = rect.left() + 16.0;
-    let hovered = resp.hovered();
-    if hovered {
-        painter.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0, mix(CARD, accent, 0.55)),
-            StrokeKind::Inside,
-        );
-    }
-    painter.text(
-        Pos2::new(left, rect.top() + 14.0),
-        egui::Align2::LEFT_TOP,
-        label,
-        font_bold(11.5),
-        MUTED,
-    );
-    painter.text(
-        Pos2::new(left, rect.top() + 34.0),
-        egui::Align2::LEFT_TOP,
-        format!("~{} cr", usage::format_credits(total_credits(totals))),
-        font_bold(24.0),
-        NORI_TEXT_STRONG,
-    );
-    painter.text(
-        Pos2::new(left, rect.top() + 68.0),
-        egui::Align2::LEFT_TOP,
-        format!("approx. {}", usage::format_usd(totals.total_usd())),
-        font_regular(11.5),
-        GOLD,
-    );
-    painter.hline(
-        rect.left() + 16.0..=rect.right() - 16.0,
-        rect.top() + 92.0,
-        Stroke::new(1.0, NORI_BORDER_SUBTLE),
-    );
-    painter.text(
-        Pos2::new(left, rect.top() + 99.0),
-        egui::Align2::LEFT_TOP,
-        format!(
-            "Paid {} · Free est. {}",
-            usage::format_credits(totals.credits_used),
-            usage::format_credits(totals.free_value)
-        ),
-        font_regular(10.8),
-        MUTED,
-    );
-    painter.text(
-        Pos2::new(left, rect.top() + 115.0),
-        egui::Align2::LEFT_TOP,
-        format!(
-            "{} calls · {} tokens",
-            totals.calls,
-            usage::format_tokens(totals.total_tokens())
-        ),
-        font_regular(10.8),
-        TEXT_SOFT,
-    );
-    painter.text(
-        Pos2::new(left, rect.top() + 131.0),
-        egui::Align2::LEFT_TOP,
-        format!("Saved ~{}", usage::format_usd(totals.saved_usd())),
-        font_bold(10.8),
-        GREEN_LIGHT,
-    );
-    resp.on_hover_text(format!(
-        "{label}\nApproximate value: {} credits ({})\nPaid credits: {}\nFree estimate: {} credits\nCalls: {}\nSaved: ~{}",
-        usage::format_credits(total_credits(totals)),
-        usage::format_usd(totals.total_usd()),
-        usage::format_credits(totals.credits_used),
-        usage::format_credits(totals.free_value),
-        totals.calls,
-        usage::format_usd(totals.saved_usd())
-    ));
-}
-
 /// Compact stat tile used inside the cross-device usage card (no outer card
 /// surface of its own, so it nests cleanly inside `card`).
 fn scope_stat(ui: &mut Ui, width: f32, label: &str, totals: &usage::UsageTotals, accent: Color32) {
@@ -463,26 +370,10 @@ impl QuestApp {
         });
         ui.add_space(8.0);
 
-        // ------------------------------------------------------ period cards
+        // Period totals for this PC also feed the lifetime callout below; the
+        // four stat tiles live in the PC + Laptop Usage card underneath.
         let today = usage::local_today();
         let periods = report.period_totals(today);
-        let labels = [
-            ("today", "Today", GREEN),
-            ("week", "Last 7 days", GREEN_LIGHT),
-            ("month", "Last 30 days", BLUE),
-            ("lifetime", "Lifetime", GOLD),
-        ];
-        let spacing = ui.spacing().item_spacing.x;
-        let avail = ui.available_width();
-        let card_w = ((avail - spacing * 3.0) / 4.0).max(160.0);
-        ui.horizontal_wrapped(|ui| {
-            for (key, label, accent) in labels {
-                if let Some(totals) = periods.get(key) {
-                    period_card(ui, card_w, label, totals, accent);
-                }
-            }
-        });
-        ui.add_space(8.0);
 
         // ------------------------------------------- cross-device usage card
         {

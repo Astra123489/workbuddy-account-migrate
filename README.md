@@ -1125,6 +1125,15 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.7.1 (2026-12-26)
+
+- **Usage Dashboard: removed the duplicate period cards**: the original
+  Today / Last 7 days / Last 30 days / Lifetime row above the **PC + Laptop
+  Usage** card showed the same numbers as the card's **This PC** tab, so that
+  row is gone. The **PC + Laptop Usage** card is now the single period
+  summary at the top of the dashboard (This PC / Laptop / Combined tabs), and
+  the savings callout and the rest of the page are unchanged.
+
 #### WorkBuddy Quest 1.7.0 (2026-12-26)
 
 - **Usage Dashboard: PC + Laptop usage with This PC / Laptop / Combined tabs**:
