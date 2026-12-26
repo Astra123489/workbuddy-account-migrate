@@ -525,8 +525,9 @@ mod tests {
     fn local_cap_entries_reads_scoped_cap_files() {
         let tmp = TempDir::new("quota_sync_local");
         let custom = tmp.path().to_string_lossy().into_owned();
-        let future = now_ms() + 3_600_000.0;
-        let past = now_ms() - 1_000.0;
+        // Whole milliseconds, like the client writes, so the JSON round trip is exact.
+        let future = (now_ms() + 3_600_000.0).round();
+        let past = (now_ms() - 1_000.0).round();
         tmp.write(
             "storage/user-3cb4312b-1351-470d-a58e-36f570ec7cbf-personal/scoped/abc/model-rate-limit-cap.json",
             &json!({

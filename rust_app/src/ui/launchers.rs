@@ -71,8 +71,38 @@ impl QuestApp {
             self.router_cfg = RouterConfig::from_dict(&value);
         }
         self.persist_router_config();
+        if !self.router_cfg.mode_is_credit() {
+            let edition = self.router_cfg.edition_value();
+            let custom = self.router_cfg.custom_dir_opt().map(str::to_string);
+            let model = self.router_cfg.model.clone();
+            self.clear_credit_cap_marks(edition, custom.as_deref(), &model);
+        }
         self.push_log("Router settings saved.");
         self.push_toast(ToastKind::Success, "Settings saved", "");
+    }
+
+    /// Clear the credit-mode cap marks Quest wrote for `model_key` on every
+    /// saved account. Used when leaving credit mode or changing the tracked
+    /// model, so the client does not keep treating a free line as used up.
+    fn clear_credit_cap_marks(&mut self, edition: Edition, custom: Option<&str>, model_key: &str) {
+        let Some((free_id, _)) = quota::paid_line_for_model(model_key, edition, custom) else {
+            return;
+        };
+        let ep = paths::resolve_edition_with_custom(edition, custom);
+        let saved = accounts::get_saved_accounts(edition, custom);
+        let mut cleared = 0usize;
+        for acc in saved {
+            if let Ok(true) =
+                crate::client_state::clear_paid_line_cap(&ep.root, &acc.uid, &free_id)
+            {
+                cleared += 1;
+            }
+        }
+        if cleared > 0 {
+            self.push_log(format!(
+                "Cleared {cleared} credit-mode cap mark(s) for {free_id}."
+            ));
+        }
     }
 
     /// Evaluate quotas without switching (safe status refresh).
@@ -100,13 +130,40 @@ impl QuestApp {
     /// Returns true when something changed (the monitor re-checks at once).
     pub(super) fn sync_shared_router_config(&mut self) -> bool {
         let cfg = self.router_config_for_run();
-        if let Ok(mut shared) = self.shared_cfg.lock() {
-            if *shared != cfg {
-                *shared = cfg;
-                return true;
+        let previous = {
+            let Ok(mut shared) = self.shared_cfg.lock() else {
+                return false;
+            };
+            if *shared == cfg {
+                return false;
             }
+            let prev = shared.clone();
+            *shared = cfg.clone();
+            prev
+        };
+        // Leaving credit mode, or switching the tracked model, must not leave
+        // the client thinking a free line is used up on saved accounts.
+        let prev_custom = previous.custom_dir_opt().map(str::to_string);
+        let cur_custom = cfg.custom_dir_opt().map(str::to_string);
+        if !cfg.mode_is_credit() {
+            self.clear_credit_cap_marks(
+                cfg.edition_value(),
+                cur_custom.as_deref(),
+                &cfg.model,
+            );
         }
-        false
+        if previous.mode != cfg.mode
+            || previous.model != cfg.model
+            || previous.edition != cfg.edition
+            || previous.custom_dir != cfg.custom_dir
+        {
+            self.clear_credit_cap_marks(
+                previous.edition_value(),
+                prev_custom.as_deref(),
+                &previous.model,
+            );
+        }
+        true
     }
 
     /// Run one full router cycle (may switch accounts unless dry-run is on).

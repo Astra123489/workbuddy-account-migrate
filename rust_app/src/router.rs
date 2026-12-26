@@ -1635,7 +1635,13 @@ impl AccountRouter {
         (args, env, can_continue)
     }
 
-    fn start_continue_worker(&mut self, session_id: &str, port: u16) {
+    fn start_continue_worker(
+        &mut self,
+        session_id: &str,
+        port: u16,
+        model_id: &str,
+        model_name: &str,
+    ) {
         let prompt = {
             let custom = self.config.continue_prompt.trim();
             if custom.is_empty() {
@@ -1646,6 +1652,8 @@ impl AccountRouter {
         };
         let edition = self.config.edition.clone();
         let sid = session_id.to_string();
+        let model_id = model_id.to_string();
+        let model_name = model_name.to_string();
         self.log("Waiting for the restarted client to become ready...");
         thread::spawn(move || {
             if !client_control::wait_for_client(port, 180.0) {
@@ -1658,8 +1666,15 @@ impl AccountRouter {
             let mut log = |msg: &str| {
                 append_router_log(msg);
             };
-            let (ok, message) = client_control::send_continue_prompt(
-                &prompt, &sid, port, 150.0, &mut log, &edition,
+            let (ok, message) = client_control::send_continue_prompt_on_model(
+                &prompt,
+                &sid,
+                &model_id,
+                &model_name,
+                port,
+                150.0,
+                &mut log,
+                &edition,
             );
             append_router_log(&format!(
                 "{} {message}",
@@ -1670,10 +1685,100 @@ impl AccountRouter {
                 "ts": now_secs(),
                 "event": "auto_continue",
                 "session_id": sid,
+                "model": model_id,
                 "ok": ok,
             }));
             let _ = state.save();
         });
+    }
+
+    /// After the client was relaunched on `model_id`, keep the moved
+    /// conversation on that model even when no continue prompt is sent
+    /// automatically (so a message typed by the user runs on the same model).
+    fn start_model_guard(
+        &mut self,
+        session_id: &str,
+        port: u16,
+        model_id: &str,
+        model_name: &str,
+    ) {
+        if session_id.trim().is_empty() || model_id.trim().is_empty() {
+            return;
+        }
+        let sid = session_id.to_string();
+        let model_id = model_id.to_string();
+        let model_name = model_name.to_string();
+        thread::spawn(move || {
+            let mut log = |msg: &str| {
+                append_router_log(msg);
+            };
+            let (ok, message) = client_control::ensure_conversation_model(
+                &sid,
+                &model_id,
+                &model_name,
+                port,
+                120.0,
+                &mut log,
+            );
+            if ok {
+                append_router_log(&format!("Model guard: {message}"));
+            } else {
+                append_router_log(&format!("Model guard warning: {message}"));
+            }
+        });
+    }
+
+    /// Keep the WorkBuddy client's paid-line cap state in sync with the model
+    /// the router just moved a conversation to.
+    ///
+    /// WorkBuddy treats a free model and its paid twin as one line and only
+    /// keeps a conversation on the paid id while it believes the free line is
+    /// rate-limited for the signed-in account. In credit mode the router wants
+    /// the paid model to be used even when the new account's free quota is
+    /// available, so the free line is marked as used up for that account;
+    /// moving the conversation to the free model clears that mark again.
+    fn sync_paid_line_cap(
+        &mut self,
+        ep: &paths::EditionPaths,
+        account_uid: &str,
+        model_id: &str,
+        account_label: &str,
+    ) {
+        let edition = self.config.edition_value();
+        let custom = self.config.custom_dir_opt().map(str::to_string);
+        let Some((free_id, paid_id)) =
+            quota::paid_line_for_model(model_id, edition, custom.as_deref())
+        else {
+            return;
+        };
+        let who = if account_label.trim().is_empty() {
+            account_uid
+        } else {
+            account_label.trim()
+        };
+        if model_id.trim().eq_ignore_ascii_case(&paid_id) {
+            let reset_at = now_ms() + crate::client_state::CREDIT_CAP_HORIZON_MS;
+            match crate::client_state::mark_paid_line_cap(&ep.root, account_uid, &free_id, reset_at)
+            {
+                Ok(true) => self.log(&format!(
+                    "Marked {free_id} free quota as used up for {who} so the conversation stays on {model_id} (credits)."
+                )),
+                Ok(false) => {}
+                Err(err) => self.log(&format!(
+                    "Could not mark {free_id} as used up for {who} in WorkBuddy's cap state: {err}"
+                )),
+            }
+        } else {
+            match crate::client_state::clear_paid_line_cap(&ep.root, account_uid, &free_id) {
+                Ok(true) => self.log(&format!(
+                    "Cleared the paid-line cap mark for {free_id} on {who}; the free quota is used again."
+                )),
+                Ok(false) => {}
+                Err(err) => self.log(&format!(
+                    "Could not clear the {free_id} cap mark for {who}: {err}"
+                )),
+            }
+        }
     }
 
     // -------------------------------------------------------------- actions
@@ -1708,7 +1813,7 @@ impl AccountRouter {
         let edition = self.config.edition_value();
         let custom = self.config.custom_dir_opt().map(str::to_string);
         let custom_ref = custom.as_deref();
-        let (current_uid, _) = self.current_account();
+        let (current_uid, current_nick) = self.current_account();
         let ep = paths::resolve_edition_with_custom(edition, custom_ref);
         let display = if target_model_name.trim().is_empty() {
             quota::display_name_for(target_model, edition, custom_ref)
@@ -1739,6 +1844,9 @@ impl AccountRouter {
                 format!("Could not switch the conversation model: {model_msg}"),
             );
         }
+        // 2b. The client only keeps the conversation on the paid model while
+        // it believes the free line is rate-limited for this account.
+        self.sync_paid_line_cap(&ep, &current_uid, target_model, &current_nick);
 
         // 3. Restart the client and reopen the same conversation on credits.
         let recently_active = !interrupted_session_id.is_empty()
@@ -1778,12 +1886,14 @@ impl AccountRouter {
         }));
         let _ = self.state.save();
 
-        if launched
+        let continue_now = launched
             && self.config.restart_app
             && can_continue
-            && !crate::prompt_queue::queue_owns_turn()
-        {
-            self.start_continue_worker(session_id, self.config.debug_port);
+            && !crate::prompt_queue::queue_owns_turn();
+        if continue_now {
+            self.start_continue_worker(session_id, self.config.debug_port, target_model, &display);
+        } else if launched && self.config.restart_app {
+            self.start_model_guard(session_id, self.config.debug_port, target_model, &display);
         }
 
         let mut summary = format!("Conversation switched to {display} using paid credits.");
@@ -1825,7 +1935,7 @@ impl AccountRouter {
         let edition = self.config.edition_value();
         let custom = self.config.custom_dir_opt().map(str::to_string);
         let custom_ref = custom.as_deref();
-        let (current_uid, _) = self.current_account();
+        let (current_uid, current_nick) = self.current_account();
         let ep = paths::resolve_edition_with_custom(edition, custom_ref);
         let display = if target_model_name.trim().is_empty() {
             quota::display_name_for(target_model, edition, custom_ref)
@@ -1856,6 +1966,9 @@ impl AccountRouter {
                 format!("Could not switch the conversation model: {model_msg}"),
             );
         }
+        // 2b. Drop a credit-mode cap mark for this free line so the client
+        // really uses the free quota again.
+        self.sync_paid_line_cap(&ep, &current_uid, target_model, &current_nick);
 
         // 3. Restart the client and reopen the same conversation on free quota.
         let recently_active = !interrupted_session_id.is_empty()
@@ -1895,12 +2008,14 @@ impl AccountRouter {
         }));
         let _ = self.state.save();
 
-        if launched
+        let continue_now = launched
             && self.config.restart_app
             && can_continue
-            && !crate::prompt_queue::queue_owns_turn()
-        {
-            self.start_continue_worker(session_id, self.config.debug_port);
+            && !crate::prompt_queue::queue_owns_turn();
+        if continue_now {
+            self.start_continue_worker(session_id, self.config.debug_port, target_model, &display);
+        } else if launched && self.config.restart_app {
+            self.start_model_guard(session_id, self.config.debug_port, target_model, &display);
         }
 
         let mut summary = format!("Conversation moved back to {display} free quota.");
@@ -2066,8 +2181,8 @@ impl AccountRouter {
         // 2b. Make the moved conversation use the requested target model before
         // the new account starts (the decision names the paid model for credit
         // targets and the free model otherwise).
+        let model_name = quota::display_name_for(&desired_model, edition, custom_ref);
         if !session_id.is_empty() {
-            let model_name = quota::display_name_for(&desired_model, edition, custom_ref);
             let (ok, msg) =
                 session::set_session_model(&ep, &session_id, &desired_model, &model_name);
             self.log(&msg);
@@ -2075,6 +2190,10 @@ impl AccountRouter {
                 self.log("Conversation model could not be updated; continuing with handoff.");
             }
         }
+        // 2c. Credit targets must keep using the paid model on the new account
+        // even when its free quota is available: mark the free line as used up
+        // (free targets clear the mark instead).
+        self.sync_paid_line_cap(&ep, target_uid, &desired_model, &target_email);
 
         // 3. Activate the target credentials + account snapshot.
         let activation = accounts::activate_account_files(target_uid, edition, custom_ref);
@@ -2134,14 +2253,16 @@ impl AccountRouter {
         }));
         let _ = self.state.save();
 
-        if launched
+        let continue_now = launched
             && self.config.restart_app
             && can_continue
             && !session_id.is_empty()
-            && !crate::prompt_queue::queue_owns_turn()
-        {
+            && !crate::prompt_queue::queue_owns_turn();
+        if continue_now {
             let port = self.config.debug_port;
-            self.start_continue_worker(&session_id, port);
+            self.start_continue_worker(&session_id, port, &desired_model, &model_name);
+        } else if launched && self.config.restart_app && !session_id.is_empty() {
+            self.start_model_guard(&session_id, self.config.debug_port, &desired_model, &model_name);
         }
 
         let mut summary = format!("Switched to {target_email}.");
@@ -2743,6 +2864,52 @@ mod tests {
         assert!(ep.memory_dir.join("target_memory.md").exists());
         let logs = router.take_logs().join("\n");
         assert!(logs.contains("Full account merge completed"), "{logs}");
+    }
+
+    #[test]
+    fn credit_target_marks_the_free_line_used_up_and_free_target_clears_it() {
+        let tmp = TempDir::new("router_paid_line_cap");
+        let custom = tmp.path().to_string_lossy().into_owned();
+        let ep = paths::resolve_edition_with_custom(Edition::Intl, Some(&custom));
+        let scoped = ep
+            .root
+            .join("storage")
+            .join("user-target-personal")
+            .join("scoped")
+            .join("scope1");
+        std::fs::create_dir_all(&scoped).unwrap();
+        std::fs::write(scoped.join("model-rate-limit-cap.json"), "{}").unwrap();
+
+        let (mut router, _) = test_router_in(
+            MODE_CREDIT,
+            vec![test_snapshot("target", false, false)],
+            vec![],
+            &custom,
+            true,
+        );
+        // A credit target is the paid model: the account's free line must count
+        // as used up so the client keeps using credits when free quota exists.
+        router.sync_paid_line_cap(&ep, "target", "deepseek-v4.1-flash-sg", "target@example.com");
+        assert!(crate::client_state::has_paid_line_cap(
+            &ep.root,
+            "target",
+            "deepseek-v4.1-flash"
+        ));
+        let logs = router.take_logs().join("\n");
+        assert!(
+            logs.contains("Marked deepseek-v4.1-flash free quota as used up for target@example.com"),
+            "{logs}"
+        );
+
+        // Moving the conversation to the free model clears the mark again.
+        router.sync_paid_line_cap(&ep, "target", "deepseek-v4.1-flash", "target@example.com");
+        assert!(!crate::client_state::has_paid_line_cap(
+            &ep.root,
+            "target",
+            "deepseek-v4.1-flash"
+        ));
+        let logs = router.take_logs().join("\n");
+        assert!(logs.contains("Cleared the paid-line cap mark for deepseek-v4.1-flash"), "{logs}");
     }
 
     fn test_snapshot(uid: &str, capped: bool, credit_exhausted: bool) -> AccountSnapshot {

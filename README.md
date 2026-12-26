@@ -1125,6 +1125,32 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.5.1 (2026-12-26)
+
+- **Auto router on credit keeps using credits on the new account**: after a
+  credit-mode account switch, WorkBuddy Quest now makes sure the moved
+  conversation keeps running on the **paid (credits) model** even when the new
+  account's free quota is available. WorkBuddy treats a free model and its
+  paid twin as one "paid line" and silently maps a stored paid model id back
+  to the free model whenever its per-account cap state says the free line has
+  quota left (the model selector resolves `kimi-k3.2-flash-paid` to
+  `kimi-k3.2-flash`, and the next send persists the free model). Quest now
+  writes the matching "free line used up + opted in" entry into the target
+  account's cap state (`storage/user-<uid>-personal/scoped/<scope>/model-rate-limit-cap.json`)
+  before the client starts, so the client resolves the paid line to the paid
+  model and the conversation stays on credits. The entry carries a
+  `questCreditMode` marker that Quest's own quota detection and quota sync
+  ignore, so it is never mistaken for a real free-quota cap.
+  - Moving the conversation to the free model (credit fallback / free-quota
+    switch) clears the mark again, and switching the router away from credit
+    mode or changing the tracked model clears it on every saved account, so
+    free quota is used normally there.
+  - As a second safeguard the router's continue prompt re-applies the target
+    model through the client's composer (`api.setModel`) right before sending,
+    and a model guard does the same for conversations the router reopens
+    without auto-continue, so a message typed by hand also runs on the paid
+    model.
+
 #### WorkBuddy Quest 1.5.0 (2026-12-25)
 
 - **"Restart client with automation" no longer closes both apps**: the button

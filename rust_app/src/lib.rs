@@ -7,6 +7,7 @@
 pub mod accounts;
 pub mod cdp;
 pub mod client_control;
+pub mod client_state;
 pub mod credits;
 pub mod db;
 pub mod migrate;

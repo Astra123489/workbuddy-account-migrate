@@ -453,6 +453,46 @@ pub fn paid_model_id(free_key: &str, edition: Edition, custom_dir: Option<&str>)
         .map(|(_, paid, _)| (*paid).to_string())
 }
 
+/// Paid line of a model id: returns `(free_model_id, paid_model_id)` when
+/// `model_id` is either side of a WorkBuddy paid line (the `ModelRateLimitCap`
+/// lines, e.g. `kimi-k3.2-flash` <-> `kimi-k3.2-flash-paid`). `free_model_id`
+/// is the id WorkBuddy uses for the free model in its per-account cap state.
+pub fn paid_line_for_model(
+    model_id: &str,
+    edition: Edition,
+    custom_dir: Option<&str>,
+) -> Option<(String, String)> {
+    let low = model_id.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    for entry in model_registry(edition, custom_dir) {
+        let Some(paid_id) = entry.paid_id.clone().filter(|p| !p.trim().is_empty()) else {
+            continue;
+        };
+        if low == entry.key.to_ascii_lowercase()
+            || low == entry.free_id.to_ascii_lowercase()
+            || low == paid_id.to_ascii_lowercase()
+        {
+            return Some((entry.free_id.clone(), paid_id));
+        }
+    }
+    PAID_MODEL_FALLBACKS
+        .iter()
+        .find(|(free_key, paid, _)| {
+            low == free_key.to_ascii_lowercase() || low == paid.to_ascii_lowercase()
+        })
+        .map(|(free_key, paid, _)| (free_key.to_string(), paid.to_string()))
+}
+
+/// True when `model_id` is the paid (credits) side of a paid line.
+pub fn is_paid_model_id(model_id: &str, edition: Edition, custom_dir: Option<&str>) -> bool {
+    let low = model_id.trim().to_ascii_lowercase();
+    paid_line_for_model(model_id, edition, custom_dir)
+        .map(|(_, paid)| paid.to_ascii_lowercase() == low)
+        .unwrap_or(false)
+}
+
 pub fn display_name(model_id: &str) -> String {
     if let Some((key, _)) = TRACKED_FREE_MODELS.iter().find(|(k, _)| *k == model_id) {
         return model_name(key).to_string();
@@ -577,6 +617,16 @@ fn is_bucket(value: &Value) -> bool {
         || obj.contains_key("remain")
 }
 
+/// True for a cap entry Quest itself wrote in credit mode so the WorkBuddy
+/// client keeps using the paid model (`questCreditMode` marker). Those entries
+/// are not real free-quota caps and must not feed quota detection or sync.
+pub fn is_quest_credit_mode_mark(bucket: &Value) -> bool {
+    bucket
+        .get(crate::client_state::CREDIT_MODE_MARK)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// Yield `(model_id, bucket)` from a `model-rate-limit-cap` payload.
 pub fn iter_cap_entries(data: &Value) -> Vec<(String, Value)> {
     let mut out = Vec::new();
@@ -585,10 +635,12 @@ pub fn iter_cap_entries(data: &Value) -> Vec<(String, Value)> {
     };
     for (key, value) in obj {
         if is_bucket(value) {
-            out.push((key.clone(), value.clone()));
+            if !is_quest_credit_mode_mark(value) {
+                out.push((key.clone(), value.clone()));
+            }
         } else if let Some(inner) = value.as_object() {
             for (m_id, m_data) in inner {
-                if is_bucket(m_data) {
+                if is_bucket(m_data) && !is_quest_credit_mode_mark(m_data) {
                     out.push((m_id.clone(), m_data.clone()));
                 }
             }
@@ -1663,6 +1715,23 @@ mod tests {
     }
 
     #[test]
+    fn quest_credit_mode_marks_are_not_treated_as_free_quota_caps() {
+        let payload = serde_json::json!({
+            "uid-1:": {
+                "kimi-k3.2-flash": {
+                    "resetAt": 1_800_000_000_000i64,
+                    "optedIn": true,
+                    "questCreditMode": true
+                },
+                "deepseek-v4.1-flash": { "resetAt": 1_700_000_000_000i64 }
+            }
+        });
+        let entries = iter_cap_entries(&payload);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "deepseek-v4.1-flash");
+    }
+
+    #[test]
     fn log_timestamp_and_reset_parsing() {
         let iso = quota_log_ts_ms("2026-12-22T10:00:00.123Z something").unwrap();
         let expected = Utc
@@ -1950,5 +2019,41 @@ mod tests {
         assert_eq!(credit[0].subcategory.as_deref(), Some("quota_balance_exhausted"));
         assert_eq!(credit[1].conversation_id, "credit-2");
         assert!(credit.iter().all(|e| e.kind == QUOTA_KIND_CREDIT));
+    }
+
+    #[test]
+    fn paid_line_maps_free_and_paid_ids_both_ways() {
+        let tmp = TempDir::new("paid_line");
+        let custom = tmp.path().to_string_lossy().into_owned();
+        tmp.write(
+            "storage/user-uid1-scope/scoped/default/wb-product-config.json",
+            &serde_json::json!({
+                "product-config-snapshot": {
+                    "data": {
+                        "productFeaturesConfig": {
+                            "ModelRateLimitCap": {
+                                "lines": [
+                                    {"allowPaidSwitch": true, "freeId": "kimi-k3.2-flash",
+                                     "paidId": "kimi-k3.2-flash-paid", "displayName": "Kimi-K3.2-Flash"}
+                                ]
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let line = paid_line_for_model("kimi-k3.2-flash", Edition::Intl, Some(&custom)).unwrap();
+        assert_eq!(line, ("kimi-k3.2-flash".to_string(), "kimi-k3.2-flash-paid".to_string()));
+        assert_eq!(
+            paid_line_for_model("kimi-k3.2-flash-paid", Edition::Intl, Some(&custom)),
+            Some(("kimi-k3.2-flash".to_string(), "kimi-k3.2-flash-paid".to_string()))
+        );
+        assert!(is_paid_model_id("kimi-k3.2-flash-paid", Edition::Intl, Some(&custom)));
+        assert!(!is_paid_model_id("kimi-k3.2-flash", Edition::Intl, Some(&custom)));
+        // Fallback mapping still resolves DeepSeek.
+        let ds = paid_line_for_model("deepseek-v4.1-flash-sg", Edition::Intl, Some(&custom)).unwrap();
+        assert_eq!(ds, ("deepseek-v4.1-flash".to_string(), "deepseek-v4.1-flash-sg".to_string()));
+        assert!(paid_line_for_model("no-such-model", Edition::Intl, Some(&custom)).is_none());
     }
 }

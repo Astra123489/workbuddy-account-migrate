@@ -371,7 +371,7 @@ pub fn send_prompt(
     log: &mut dyn FnMut(&str),
     edition: &str,
 ) -> (bool, String) {
-    send_prompt_impl(prompt, session_id, port, timeout_secs, log, edition, "queued prompt")
+    send_prompt_impl(prompt, session_id, port, timeout_secs, log, edition, "queued prompt", None)
 }
 
 /// Fill the composer of the active conversation and submit the continue prompt.
@@ -383,7 +383,271 @@ pub fn send_continue_prompt(
     log: &mut dyn FnMut(&str),
     edition: &str,
 ) -> (bool, String) {
-    send_prompt_impl(prompt, session_id, port, timeout_secs, log, edition, "continue prompt")
+    send_prompt_impl(prompt, session_id, port, timeout_secs, log, edition, "continue prompt", None)
+}
+
+/// Submit the continue prompt after making sure the composer uses `model_id`.
+///
+/// The router sets the conversation's model in the database before the client
+/// restarts, but the client's own model selector only knows the free model ids:
+/// when it opens a conversation whose model is a paid id (for example
+/// `kimi-k3.2-flash-paid`) it resolves the selection to a free/default model
+/// and the next send persists that free model — so a credit-mode account
+/// switch would silently continue on free quota. Re-applying the target model
+/// through the composer's own input API keeps the prompt (and the session) on
+/// the paid model.
+pub fn send_continue_prompt_on_model(
+    prompt: &str,
+    session_id: &str,
+    model_id: &str,
+    model_name: &str,
+    port: u16,
+    timeout_secs: f64,
+    log: &mut dyn FnMut(&str),
+    edition: &str,
+) -> (bool, String) {
+    let model = if model_id.trim().is_empty() {
+        None
+    } else {
+        Some((model_id.trim(), model_name.trim()))
+    };
+    send_prompt_impl(prompt, session_id, port, timeout_secs, log, edition, "continue prompt", model)
+}
+
+/// Outcome of the composer model check / switch (`COMPOSER_MODEL_JS`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSwitchResult {
+    pub ok: bool,
+    pub code: String,
+    pub from: String,
+    pub model: String,
+    pub runtime: String,
+    pub message: String,
+}
+
+/// Switches the composer's selected model of the open conversation to the
+/// target model (the same `set-model` action the client's own model selector
+/// dispatches) and verifies it stuck.
+const COMPOSER_MODEL_JS: &str = r#"
+(async () => {
+  const sid = __SID__;
+  const want = __MODEL__;
+  const wantName = __NAME__;
+  const base = location.href.slice(0, location.href.lastIndexOf('/') + 1);
+  let m;
+  try { m = await import(base + 'assets/src-DVx5CbQa.js'); } catch (e) { return { ok: false, code: 'api-unavailable', message: String(e) }; }
+  const reg = m && m.V;
+  if (!reg || typeof reg.list !== 'function' || typeof reg.getInput !== 'function') {
+    return { ok: false, code: 'api-unavailable', message: 'composer registry missing' };
+  }
+  const names = reg.list();
+  const key = (sid && names.indexOf('conversation:' + sid) >= 0)
+    ? ('conversation:' + sid)
+    : names.find((n) => String(n).startsWith('conversation:'));
+  if (!key) return { ok: false, code: 'input-not-registered', message: 'no conversation composer' };
+  const api = reg.getInput(key);
+  if (!api || typeof api.getDraft !== 'function') {
+    return { ok: false, code: 'input-not-registered', message: 'composer API missing' };
+  }
+  const readDraft = () => {
+    try {
+      const d = api.getDraft() || {};
+      const sel = d.selections && d.selections.model ? d.selections.model : null;
+      return {
+        id: sel && sel.id ? String(sel.id) : '',
+        isThinking: sel && typeof sel.isThinking === 'boolean' ? sel.isThinking : undefined,
+        reasoningEffort: sel && sel.reasoningEffort ? sel.reasoningEffort : undefined,
+        sessionId: d.sessionId ? String(d.sessionId) : '',
+      };
+    } catch (e) { return { id: '', sessionId: '' }; }
+  };
+  const runtimeModel = () => {
+    try {
+      const p = api.getProviders ? api.getProviders() : null;
+      const pm = p && p.model ? p.model : null;
+      const rt = pm && pm.runtimeSelection ? pm.runtimeSelection.id : '';
+      return rt ? String(rt) : '';
+    } catch (e) { return ''; }
+  };
+  const before = readDraft();
+  if (sid && before.sessionId && before.sessionId !== sid) {
+    return { ok: false, code: 'session-mismatch', model: before.id, runtime: runtimeModel(), message: 'the open conversation is not the target conversation' };
+  }
+  if (before.id === want) return { ok: true, code: 'already', model: before.id, runtime: runtimeModel() };
+  if (typeof api.setModel !== 'function') {
+    return { ok: false, code: 'api-unavailable', model: before.id, runtime: runtimeModel(), message: 'api.setModel is missing' };
+  }
+  const sel = { id: want, name: wantName || want };
+  sel.isThinking = typeof before.isThinking === 'boolean' ? before.isThinking : true;
+  if (before.reasoningEffort) sel.reasoningEffort = before.reasoningEffort;
+  else if (sel.isThinking) sel.reasoningEffort = 'high';
+  try { api.setModel(sel); } catch (e) {
+    return { ok: false, code: 'not-applied', model: before.id, runtime: runtimeModel(), message: String(e) };
+  }
+  for (let i = 0; i < 15; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    const now = readDraft();
+    if (now.id === want) return { ok: true, code: 'switched', from: before.id, model: now.id, runtime: runtimeModel() };
+  }
+  const last = readDraft();
+  return { ok: false, code: 'not-applied', from: before.id, model: last.id, runtime: runtimeModel(), message: 'the composer kept ' + last.id };
+})()
+"#;
+
+fn composer_model_js(session_id: &str, model_id: &str, model_name: &str) -> String {
+    let sid = serde_json::to_string(session_id).unwrap_or_else(|_| "\"\"".to_string());
+    let model = serde_json::to_string(model_id).unwrap_or_else(|_| "\"\"".to_string());
+    let name = serde_json::to_string(model_name).unwrap_or_else(|_| "\"\"".to_string());
+    COMPOSER_MODEL_JS
+        .replace("__SID__", &sid)
+        .replace("__MODEL__", &model)
+        .replace("__NAME__", &name)
+}
+
+fn parse_model_switch(value: &Value) -> ModelSwitchResult {
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    ModelSwitchResult {
+        ok: value.get("ok").and_then(Value::as_bool).unwrap_or(false),
+        code: text("code"),
+        from: text("from"),
+        model: text("model"),
+        runtime: text("runtime"),
+        message: text("message"),
+    }
+}
+
+fn apply_composer_model(
+    session: &mut CDPSession,
+    session_id: &str,
+    model_id: &str,
+    model_name: &str,
+) -> ModelSwitchResult {
+    let js = composer_model_js(session_id, model_id, model_name);
+    match session.evaluate(&js, true, 15.0) {
+        Ok(value) => parse_model_switch(&value),
+        Err(err) => ModelSwitchResult {
+            ok: false,
+            code: "probe-failed".to_string(),
+            from: String::new(),
+            model: String::new(),
+            runtime: String::new(),
+            message: err.to_string(),
+        },
+    }
+}
+
+fn log_model_switch(result: &ModelSwitchResult, model_name: &str, log: &mut dyn FnMut(&str)) -> bool {
+    if result.ok {
+        if result.code == "switched" {
+            let from = if result.from.is_empty() {
+                "another model".to_string()
+            } else {
+                result.from.clone()
+            };
+            log(&format!(
+                "Conversation model set to {model_name} (was {from})."
+            ));
+        }
+        return true;
+    }
+    log(&format!(
+        "Warning: could not confirm the conversation model is {model_name} ({}: {}{}).",
+        result.code,
+        result.message,
+        if result.model.is_empty() {
+            String::new()
+        } else {
+            format!(", composer has {}", result.model)
+        }
+    ));
+    false
+}
+
+/// After the client was relaunched on a target model, wait for the moved
+/// conversation to open and make sure its composer uses `model_id`, so the
+/// next message (typed by the user or sent by the router) runs on that model.
+///
+/// Used when no continue prompt is sent automatically: in credit mode the
+/// client's model selector resolves a paid model id to a free/default model
+/// when the conversation opens, and the next send would persist the free model.
+pub fn ensure_conversation_model(
+    session_id: &str,
+    model_id: &str,
+    model_name: &str,
+    port: u16,
+    timeout_secs: f64,
+    log: &mut dyn FnMut(&str),
+) -> (bool, String) {
+    if session_id.trim().is_empty() || model_id.trim().is_empty() {
+        return (false, "No conversation model to enforce.".to_string());
+    }
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(5.0));
+    let mut session: Option<CDPSession> = None;
+    let mut last_probe = json!({});
+    let mut mismatch_logged = false;
+    while Instant::now() < deadline {
+        if session.is_none() {
+            if let Some(page) = cdp::wait_for_page(port, 1.0, 0.3) {
+                if let Some(ws_url) = page.get("webSocketDebuggerUrl").and_then(Value::as_str) {
+                    if let Ok(mut opened) = CDPSession::new(ws_url, 10.0) {
+                        let _ = opened.call("Runtime.enable", None, 8.0);
+                        session = Some(opened);
+                    }
+                }
+            }
+            if session.is_none() {
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            }
+        }
+        let current = session.as_mut().expect("session");
+        match current.evaluate(&probe_js(), true, 15.0) {
+            Ok(value) if !value.is_null() => last_probe = value,
+            _ => {
+                session = None;
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            }
+        }
+        if !probe_bool(&last_probe, "hasComposer") || !matches_target(&last_probe, session_id) {
+            std::thread::sleep(Duration::from_millis(400));
+            continue;
+        }
+        let result = apply_composer_model(current, session_id, model_id, model_name);
+        if result.ok {
+            let ok = log_model_switch(&result, model_name, log);
+            if !result.runtime.is_empty() && result.runtime != model_id {
+                log(&format!(
+                    "Note: the client still reports {} as the runtime model; the next message will re-apply {model_name}.",
+                    result.runtime
+                ));
+            }
+            return (ok, format!("Conversation model is {model_name}."));
+        }
+        if result.code == "session-mismatch" {
+            if !mismatch_logged {
+                log("Waiting for the moved conversation to be the open chat before setting its model...");
+                mismatch_logged = true;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        if result.code == "not-applied" || result.code == "probe-failed" {
+            std::thread::sleep(Duration::from_millis(700));
+            continue;
+        }
+        let ok = log_model_switch(&result, model_name, log);
+        return (ok, format!("Could not set the conversation model to {model_name}."));
+    }
+    let msg = format!("Could not confirm the conversation model is {model_name} before the wait ended.");
+    log(&msg);
+    (false, msg)
 }
 
 /// Wait until the client has the target conversation open, idle and ready for
@@ -559,6 +823,7 @@ fn send_prompt_impl(
     log: &mut dyn FnMut(&str),
     edition: &str,
     label: &str,
+    model: Option<(&str, &str)>,
 ) -> (bool, String) {
     let cont = label == "continue prompt";
     let label_cap = {
@@ -577,6 +842,15 @@ fn send_prompt_impl(
             Ok(found) => found,
             Err(msg) => return (false, msg),
         };
+
+    // Keep the conversation on the router's target model (the paid model after
+    // a credit-mode switch). The client resolves paid model ids to a free
+    // model when it opens the conversation, so re-apply it through the
+    // composer before the prompt is placed and again right before Enter.
+    if let Some((model_id, model_name)) = model {
+        let result = apply_composer_model(&mut session, session_id, model_id, model_name);
+        log_model_switch(&result, model_name, log);
+    }
 
     let needle = first_line(&prompt, 20);
     let existing = probe_str(&probe, "composerText").trim().to_string();
@@ -662,6 +936,17 @@ fn send_prompt_impl(
         }
     }
 
+    if let Some((model_id, model_name)) = model {
+        let result = apply_composer_model(&mut session, session_id, model_id, model_name);
+        if result.code == "switched" {
+            log(&format!("Conversation model re-applied: {model_name}."));
+        } else if !result.ok {
+            log(&format!(
+                "Warning: the conversation model is not {model_name} before sending ({}).",
+                result.code
+            ));
+        }
+    }
     let _ = session.evaluate(&focus_js(), true, 20.0);
     if press_enter(&mut session).is_err() {
         return (false, "Debug protocol error while sending Enter.".to_string());
@@ -1266,7 +1551,16 @@ pub fn send_parts(
             })
             .collect::<Vec<_>>()
             .join("\n");
-        return send_prompt_impl(&text, session_id, port, timeout_secs, log, edition, "queued prompt");
+        return send_prompt_impl(
+            &text,
+            session_id,
+            port,
+            timeout_secs,
+            log,
+            edition,
+            "queued prompt",
+            None,
+        );
     }
     let (mut session, _probe) =
         match connect_ready_session(session_id, port, timeout_secs, log, edition, false) {
@@ -1708,5 +2002,45 @@ mod tests {
         assert!(
             parse_selection(&json!({"selection": {"messageId": "m-1", "exact": "   "}})).is_none()
         );
+    }
+
+    #[test]
+    fn composer_model_js_switches_the_composer_selection_without_sending() {
+        let js = composer_model_js("30ab005d-2661", "kimi-k3.2-flash-paid", "Kimi-K3.2-Flash (Credits)");
+        assert!(js.contains("\"kimi-k3.2-flash-paid\""), "{js}");
+        assert!(js.contains("\"Kimi-K3.2-Flash (Credits)\""), "{js}");
+        assert!(js.contains("\"30ab005d-2661\""), "{js}");
+        assert!(js.contains("conversation:' + sid"), "{js}");
+        assert!(js.contains("api.getDraft()"), "{js}");
+        assert!(js.contains("selections.model"), "{js}");
+        assert!(js.contains("api.setModel(sel)"), "{js}");
+        assert!(js.contains("runtimeSelection"), "{js}");
+        assert!(js.contains("code: 'already'"), "{js}");
+        assert!(js.contains("code: 'switched'"), "{js}");
+        assert!(!js.contains("api.send()"), "the model guard must never send");
+        assert!(!js.contains("__MODEL__") && !js.contains("__SID__") && !js.contains("__NAME__"));
+    }
+
+    #[test]
+    fn parse_model_switch_reads_the_composer_result() {
+        let switched = parse_model_switch(&json!({
+            "ok": true, "code": "switched", "from": "deepseek-v4.1-flash",
+            "model": "kimi-k3.2-flash-paid", "runtime": "deepseek-v4.1-flash"
+        }));
+        assert!(switched.ok);
+        assert_eq!(switched.code, "switched");
+        assert_eq!(switched.from, "deepseek-v4.1-flash");
+        assert_eq!(switched.model, "kimi-k3.2-flash-paid");
+        assert_eq!(switched.runtime, "deepseek-v4.1-flash");
+
+        let already = parse_model_switch(&json!({"ok": true, "code": "already", "model": "m"}));
+        assert!(already.ok);
+        assert_eq!(already.code, "already");
+        assert_eq!(already.from, "");
+
+        let failed = parse_model_switch(&json!({"ok": false, "code": "not-applied", "model": "deepseek-v4.1-flash"}));
+        assert!(!failed.ok);
+        assert_eq!(failed.code, "not-applied");
+        assert_eq!(failed.model, "deepseek-v4.1-flash");
     }
 }
