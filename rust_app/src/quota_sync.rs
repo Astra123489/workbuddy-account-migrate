@@ -23,7 +23,7 @@ const DOC_VERSION: u32 = 1;
 /// uid -> model key -> reset instant (epoch ms).
 pub type CapMap = BTreeMap<String, BTreeMap<String, f64>>;
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SyncSettings {
     #[serde(default)]
     pub enabled: bool,
@@ -33,6 +33,29 @@ pub struct SyncSettings {
     pub last_sync_ms: f64,
     #[serde(default)]
     pub last_error: String,
+    /// Share per-machine usage totals through the same gist.
+    #[serde(default = "default_true")]
+    pub usage_sync: bool,
+    /// Last successful usage sync instant (epoch ms).
+    #[serde(default)]
+    pub last_usage_sync_ms: f64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for SyncSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            gist_id: String::new(),
+            last_sync_ms: 0.0,
+            last_error: String::new(),
+            usage_sync: true,
+            last_usage_sync_ms: 0.0,
+        }
+    }
 }
 
 impl SyncSettings {
@@ -257,7 +280,7 @@ pub fn local_cap_entries(edition: Edition, custom: Option<&str>, now_ms: f64) ->
 // GitHub Gist transport (gh CLI)
 // ---------------------------------------------------------------------------
 
-fn gh(args: &[&str]) -> Result<String, String> {
+pub(crate) fn gh(args: &[&str]) -> Result<String, String> {
     let mut cmd = crate::process::hidden_command("gh");
     cmd.args(args)
         .env("GH_PROMPT_DISABLED", "1")
@@ -345,7 +368,10 @@ fn create_gist(seed_content: &str) -> Result<String, String> {
     Ok(id)
 }
 
-fn find_or_create_gist(settings: &mut SyncSettings, seed_content: &str) -> Result<String, String> {
+pub(crate) fn find_or_create_gist(
+    settings: &mut SyncSettings,
+    seed_content: &str,
+) -> Result<String, String> {
     if !settings.gist_id.trim().is_empty() {
         return Ok(settings.gist_id.trim().to_string());
     }
@@ -361,24 +387,27 @@ fn find_or_create_gist(settings: &mut SyncSettings, seed_content: &str) -> Resul
     Ok(id)
 }
 
-fn fetch_remote_caps(gist_id: &str) -> Result<CapMap, String> {
+/// Fetch one file's content from a gist (`None` when the file is absent).
+pub(crate) fn fetch_gist_file(gist_id: &str, filename: &str) -> Result<Option<String>, String> {
     let out = gh(&["api", &format!("/gists/{gist_id}")])?;
     let value: Value =
         serde_json::from_str(&out).map_err(|e| format!("invalid gist response: {e}"))?;
-    let content = value
+    Ok(value
         .get("files")
-        .and_then(|files| files.get(GIST_FILENAME))
+        .and_then(|files| files.get(filename))
         .and_then(|file| file.get("content"))
-        .and_then(Value::as_str);
-    let Some(content) = content else {
-        return Ok(CapMap::new());
-    };
-    Ok(parse_caps_doc(content))
+        .and_then(Value::as_str)
+        .map(str::to_string))
 }
 
-fn push_remote_caps(gist_id: &str, caps: &CapMap, updated_at: f64) -> Result<(), String> {
+/// Create or update one file in a gist, leaving the other files untouched.
+pub(crate) fn push_gist_file(
+    gist_id: &str,
+    filename: &str,
+    content: &str,
+) -> Result<(), String> {
     let payload = json!({
-        "files": { GIST_FILENAME: { "content": encode_doc(caps, updated_at) } }
+        "files": { filename: { "content": content } }
     })
     .to_string();
     let tmp = temp_payload_path("update");
@@ -393,6 +422,15 @@ fn push_remote_caps(gist_id: &str, caps: &CapMap, updated_at: f64) -> Result<(),
     ]);
     let _ = fs::remove_file(&tmp);
     result.map(|_| ())
+}
+
+fn fetch_remote_caps(gist_id: &str) -> Result<CapMap, String> {
+    let content = fetch_gist_file(gist_id, GIST_FILENAME)?;
+    Ok(content.as_deref().map(parse_caps_doc).unwrap_or_default())
+}
+
+fn push_remote_caps(gist_id: &str, caps: &CapMap, updated_at: f64) -> Result<(), String> {
+    push_gist_file(gist_id, GIST_FILENAME, &encode_doc(caps, updated_at))
 }
 
 // ---------------------------------------------------------------------------

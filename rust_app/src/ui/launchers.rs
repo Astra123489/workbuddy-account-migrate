@@ -37,6 +37,37 @@ impl QuestApp {
         });
     }
 
+    /// Publish this machine's usage summary to the shared gist and pull the
+    /// other devices' summaries back (network + gh CLI).
+    pub(super) fn refresh_usage_sync(&mut self, manual: bool) {
+        if self.is_busy("usage_sync") {
+            return;
+        }
+        if !manual && !self.quota_sync.usage_sync {
+            return;
+        }
+        let Some(report) = self.usage.clone() else {
+            return;
+        };
+        self.last_usage_sync = Instant::now();
+        self.set_busy("usage_sync", true);
+        let mut settings = self.quota_sync.clone();
+        self.spawn(move |tx| {
+            let result = usage_sync::sync_once(&report, &mut settings);
+            // Reload before saving so a concurrent quota sync never loses its
+            // own fields; only the usage-sync fields are updated here.
+            if let Ok(outcome) = &result {
+                let mut persisted = quota_sync::SyncSettings::load();
+                if persisted.gist_id.trim().is_empty() && !outcome.gist_id.trim().is_empty() {
+                    persisted.gist_id = outcome.gist_id.clone();
+                }
+                persisted.last_usage_sync_ms = outcome.synced_at_ms;
+                let _ = persisted.save();
+            }
+            let _ = tx.send(Msg::UsageSync(result));
+        });
+    }
+
     // -------------------------------------------------------------- router
     fn router_config_for_run(&self) -> RouterConfig {
         let mut cfg = self.router_cfg.clone();

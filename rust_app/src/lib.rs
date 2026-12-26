@@ -23,6 +23,7 @@ pub mod ui;
 pub mod ui_settings;
 pub mod update;
 pub mod usage;
+pub mod usage_sync;
 
 #[cfg(test)]
 pub(crate) mod testutil {

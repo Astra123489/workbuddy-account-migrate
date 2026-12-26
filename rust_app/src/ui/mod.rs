@@ -44,6 +44,7 @@ use crate::session;
 use crate::update::{self, UpdateEvent, UpdateInfo, UpdateSettings};
 use crate::ui_settings::UiSettings;
 use crate::usage::{self, UsageReport};
+use crate::usage_sync;
 
 use theme::*;
 use widgets::*;
@@ -190,6 +191,7 @@ pub(super) enum Msg {
     RouterError(String),
     MonitorState,
     QuotaSync(Result<quota_sync::SyncOutcome, String>),
+    UsageSync(Result<usage_sync::UsageSyncOutcome, String>),
     TaskCommands(Vec<Value>),
     TaskDone {
         key: String,
@@ -412,6 +414,12 @@ pub struct QuestApp {
     checkin_summary: Option<Vec<AccountCredit>>,
     checkin_open: bool,
     quota_sync: quota_sync::SyncSettings,
+    // Cross-device usage totals (Usage Dashboard)
+    usage_sync_doc: usage_sync::UsageDoc,
+    usage_sync_error: String,
+    /// 0 = This PC, 1 = Laptop, 2 = Combined.
+    usage_scope: usize,
+    last_usage_sync: Instant,
     // Prompt queue
     queue: Arc<prompt_queue::QueueRuntime>,
     queue_tx: Sender<prompt_queue::QueueEvent>,
@@ -569,6 +577,12 @@ impl QuestApp {
             checkin_summary: None,
             checkin_open: false,
             quota_sync: quota_sync::SyncSettings::load(),
+            usage_sync_doc: usage_sync::load_cached_doc(),
+            usage_sync_error: String::new(),
+            usage_scope: 0,
+            last_usage_sync: Instant::now()
+                .checked_sub(Duration::from_secs(120))
+                .unwrap_or_else(Instant::now),
             queue,
             queue_tx,
             queue_rx,

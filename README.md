@@ -1125,6 +1125,31 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.7.0 (2026-12-26)
+
+- **Usage Dashboard: PC + Laptop usage with This PC / Laptop / Combined tabs**:
+  the dashboard now has a **PC + Laptop Usage** card right under the period
+  cards. It shares each machine's daily credit/token totals through the same
+  private GitHub Gist used by the quota-cap sync (`workbuddy-usage.json` in
+  the same gist, written with the `gh` CLI login), keyed by hostname, so the
+  separate usage of your PC and laptop no longer has to be added up by hand.
+  - **This PC** shows the live local report, **Laptop** shows the other
+    device's synced totals (hostname and sync time shown as pills; newest
+    other device first when more than one is connected), and **Combined** sums
+    this PC plus every other synced device per calendar day for Today, Last 7
+    days, Last 30 days and Lifetime (credits, paid/free split, calls, tokens,
+    savings).
+  - Only aggregate daily totals are published (no transcripts, prompts,
+    project names or account data). The card has a **Sync now** button, a
+    **Share usage totals through GitHub Gist** toggle, the last usage-sync
+    time, and an error pill when `gh` is missing or not signed in.
+  - The merged document is cached in `usage_sync_cache.json`, so the other
+    device's numbers show immediately on launch before the background sync
+    finishes. Syncing runs automatically after a usage scan (and every 5
+    minutes while the dashboard is open) when the gist is connected.
+  - The quota-sync card's description now mentions that the gist also carries
+    the per-device usage totals.
+
 #### WorkBuddy Quest 1.6.1 (2026-12-26)
 
 - **Header account status now reflects the selected model's free quota** (not

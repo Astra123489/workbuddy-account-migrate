@@ -376,6 +376,11 @@ pub fn quota_sync_cache_file() -> PathBuf {
     app_root().join("quota_sync_cache.json")
 }
 
+/// Last merged per-device usage summary pulled from the sync gist.
+pub fn usage_sync_cache_file() -> PathBuf {
+    app_root().join("usage_sync_cache.json")
+}
+
 pub fn exe_cache_file() -> PathBuf {
     app_root().join(".workbuddy_exe_path")
 }

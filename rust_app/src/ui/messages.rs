@@ -132,6 +132,14 @@ impl QuestApp {
                     self.push_toast(ToastKind::Success, "Usage scan complete", "");
                 }
                 self.usage = Some(*report);
+                // Publish the fresh local summary and pull the other devices'
+                // summaries when usage sharing is on and the gist is in use.
+                let auto_sync = self.quota_sync.usage_sync
+                    && (self.quota_sync.enabled || !self.quota_sync.gist_id.trim().is_empty())
+                    && self.last_usage_sync.elapsed() >= Duration::from_secs(30);
+                if auto_sync {
+                    self.refresh_usage_sync(false);
+                }
             }
             Msg::Credits(results) => {
                 let was_checkin = self.is_busy("checkin");
@@ -372,6 +380,30 @@ impl QuestApp {
                         if self.router_error.as_deref() != Some(err.as_str()) {
                             self.push_log(format!("Quota sync failed: {err}"));
                         }
+                    }
+                }
+            }
+            Msg::UsageSync(result) => {
+                self.set_busy("usage_sync", false);
+                match result {
+                    Ok(outcome) => {
+                        self.usage_sync_error.clear();
+                        if !outcome.gist_id.is_empty() {
+                            self.quota_sync.gist_id = outcome.gist_id.clone();
+                        }
+                        if outcome.synced_at_ms > 0.0 {
+                            self.quota_sync.last_usage_sync_ms = outcome.synced_at_ms;
+                        }
+                        self.usage_sync_doc = outcome.doc;
+                        if !outcome.message.is_empty() {
+                            self.push_log(&outcome.message);
+                        }
+                    }
+                    Err(err) => {
+                        if self.usage_sync_error != err {
+                            self.push_log(format!("Usage sync failed: {err}"));
+                        }
+                        self.usage_sync_error = err;
                     }
                 }
             }

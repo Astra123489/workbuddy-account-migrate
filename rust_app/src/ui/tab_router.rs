@@ -1448,7 +1448,7 @@ impl QuestApp {
                 Icon::Link,
                 BLUE,
                 "Cross-device quota sync",
-                "Share exhausted-account reset times between your PC and laptop through a private GitHub Gist (uses the gh CLI login).",
+                "Share exhausted-account reset times and per-device usage totals between your PC and laptop through a private GitHub Gist (uses the gh CLI login).",
                 |ui| {
                     if btn_small_icon(
                         ui,

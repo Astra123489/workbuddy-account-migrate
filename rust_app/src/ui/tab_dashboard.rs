@@ -2,11 +2,23 @@
 //! and recent-day breakdowns.
 
 use super::*;
-use chrono::Duration as CDuration;
+use chrono::{Duration as CDuration, TimeZone};
 use eframe::egui::{Align, CornerRadius, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use std::collections::BTreeMap;
 
 fn total_credits(totals: &usage::UsageTotals) -> f64 {
     totals.total_credits()
+}
+
+fn clock_time(ms: f64) -> String {
+    if !ms.is_finite() || ms <= 0.0 {
+        return "-".to_string();
+    }
+    Local
+        .timestamp_millis_opt(ms as i64)
+        .single()
+        .map(|dt| dt.format("%H:%M:%S").to_string())
+        .unwrap_or_else(|| "-".to_string())
 }
 
 fn period_card(ui: &mut Ui, width: f32, label: &str, totals: &usage::UsageTotals, accent: Color32) {
@@ -98,6 +110,95 @@ fn period_card(ui: &mut Ui, width: f32, label: &str, totals: &usage::UsageTotals
         usage::format_credits(totals.credits_used),
         usage::format_credits(totals.free_value),
         totals.calls,
+        usage::format_usd(totals.saved_usd())
+    ));
+}
+
+/// Compact stat tile used inside the cross-device usage card (no outer card
+/// surface of its own, so it nests cleanly inside `card`).
+fn scope_stat(ui: &mut Ui, width: f32, label: &str, totals: &usage::UsageTotals, accent: Color32) {
+    const HEIGHT: f32 = 132.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, HEIGHT), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    let radius = CornerRadius::same(RADIUS_LG);
+    painter.rect_filled(rect, radius, CARD_HI);
+    let hovered = resp.hovered();
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(
+            1.0,
+            if hovered { mix(CARD_HI, accent, 0.6) } else { NORI_BORDER_SUBTLE },
+        ),
+        StrokeKind::Inside,
+    );
+    let left = rect.left() + 14.0;
+    painter.text(
+        Pos2::new(left, rect.top() + 12.0),
+        egui::Align2::LEFT_TOP,
+        label,
+        font_bold(11.0),
+        MUTED,
+    );
+    painter.text(
+        Pos2::new(left, rect.top() + 30.0),
+        egui::Align2::LEFT_TOP,
+        format!("~{} cr", usage::format_credits(total_credits(totals))),
+        font_bold(21.0),
+        NORI_TEXT_STRONG,
+    );
+    painter.text(
+        Pos2::new(left, rect.top() + 58.0),
+        egui::Align2::LEFT_TOP,
+        format!("approx. {}", usage::format_usd(totals.total_usd())),
+        font_regular(11.0),
+        GOLD,
+    );
+    painter.hline(
+        rect.left() + 14.0..=rect.right() - 14.0,
+        rect.top() + 80.0,
+        Stroke::new(1.0, NORI_BORDER_SUBTLE),
+    );
+    painter.text(
+        Pos2::new(left, rect.top() + 86.0),
+        egui::Align2::LEFT_TOP,
+        format!(
+            "Paid {} · Free est. {}",
+            usage::format_credits(totals.credits_used),
+            usage::format_credits(totals.free_value)
+        ),
+        font_regular(10.5),
+        MUTED,
+    );
+    painter.text(
+        Pos2::new(left, rect.top() + 101.0),
+        egui::Align2::LEFT_TOP,
+        format!(
+            "{} calls · {} tokens",
+            totals.calls,
+            usage::format_tokens(totals.total_tokens())
+        ),
+        font_regular(10.5),
+        TEXT_SOFT,
+    );
+    painter.text(
+        Pos2::new(left, rect.top() + 115.0),
+        egui::Align2::LEFT_TOP,
+        format!("Saved ~{}", usage::format_usd(totals.saved_usd())),
+        font_bold(10.5),
+        GREEN_LIGHT,
+    );
+    resp.on_hover_text(format!(
+        "{label}\nApproximate value: {} credits ({})\nPaid credits: {}\nFree estimate: {} credits\nCalls: {}\nTokens: {}\nSaved: ~{}",
+        usage::format_credits(total_credits(totals)),
+        usage::format_usd(totals.total_usd()),
+        usage::format_credits(totals.credits_used),
+        usage::format_credits(totals.free_value),
+        totals.calls,
+        usage::format_tokens(totals.total_tokens()),
         usage::format_usd(totals.saved_usd())
     ));
 }
@@ -267,6 +368,13 @@ impl QuestApp {
             self.live_speed = usage::live_speed(None, usage::unix_now_ms());
         }
         ui.ctx().request_repaint_after(Duration::from_millis(1000));
+        // Keep the shared usage totals fresh while the dashboard stays open.
+        if self.last_usage_sync.elapsed() >= Duration::from_secs(300)
+            && self.quota_sync.usage_sync
+            && self.usage.is_some()
+        {
+            self.refresh_usage_sync(false);
+        }
         let busy = self.is_busy("usage");
         let mut refresh_usage_clicked = false;
         let mut reload_cache_clicked = false;
@@ -375,6 +483,199 @@ impl QuestApp {
             }
         });
         ui.add_space(8.0);
+
+        // ------------------------------------------- cross-device usage card
+        {
+            let local_machine = usage_sync::machine_name();
+            let others = usage_sync::other_machines(&self.usage_sync_doc, &local_machine);
+            let laptop = others.first().cloned();
+            let sync_busy = self.is_busy("usage_sync");
+            let usage_sync_enabled = self.quota_sync.usage_sync;
+            let gist_id = self.quota_sync.gist_id.clone();
+            let last_usage_sync_ms = self.quota_sync.last_usage_sync_ms;
+            let usage_sync_error = self.usage_sync_error.clone();
+            let mut scope = self.usage_scope.min(2);
+            let mut scope_changed = false;
+            let mut sync_clicked = false;
+            let mut toggle_clicked = false;
+
+            card(ui, |ui| {
+                card_header_row(
+                    ui,
+                    Icon::Link,
+                    BLUE,
+                    "PC + Laptop Usage",
+                    "Credit usage from every device sharing your private GitHub Gist. Each device publishes only its daily totals; transcripts and prompts stay local.",
+                    |ui| {
+                        if btn_small_icon(
+                            ui,
+                            Icon::Refresh,
+                            if sync_busy { "Syncing..." } else { "Sync now" },
+                            ButtonKind::Secondary,
+                            !sync_busy,
+                        )
+                        .clicked()
+                        {
+                            sync_clicked = true;
+                        }
+                        if let Some(index) = segmented(
+                            ui,
+                            "usage_scope",
+                            &[
+                                ("This PC", scope == 0),
+                                ("Laptop", scope == 1),
+                                ("Combined", scope == 2),
+                            ],
+                            false,
+                        ) {
+                            if index != scope {
+                                scope = index;
+                                scope_changed = true;
+                            }
+                        }
+                    },
+                );
+                ui.add_space(8.0);
+
+                if scope == 1 {
+                    if let Some(device) = &laptop {
+                        ui.horizontal_wrapped(|ui| {
+                            let _ = pill_icon(
+                                ui,
+                                Icon::Check,
+                                &format!("Laptop · {}", device.machine),
+                                BLUE,
+                            );
+                            if device.updated_at > 0.0 {
+                                let _ = pill(
+                                    ui,
+                                    &format!("Synced {}", clock_time(device.updated_at)),
+                                    MUTED,
+                                );
+                            }
+                            if others.len() > 1 {
+                                let _ = pill(
+                                    ui,
+                                    &format!("+{} more device(s) in Combined", others.len() - 1),
+                                    MUTED,
+                                );
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+                } else if scope == 2 {
+                    ui.horizontal_wrapped(|ui| {
+                        let _ = pill_icon(
+                            ui,
+                            Icon::Dashboard,
+                            &format!("This PC · {local_machine}"),
+                            GREEN_LIGHT,
+                        );
+                        if let Some(device) = &laptop {
+                            let _ = pill_icon(
+                                ui,
+                                Icon::Link,
+                                &format!("Laptop · {}", device.machine),
+                                BLUE,
+                            );
+                            if others.len() > 1 {
+                                let _ = pill(ui, &format!("+{} more device(s)", others.len() - 1), MUTED);
+                            }
+                        } else {
+                            let _ = pill(ui, "No other device synced yet", ORANGE);
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+
+                let scope_periods: Option<BTreeMap<String, usage::UsageTotals>> = match scope {
+                    1 => laptop.as_ref().map(|device| device.period_totals(today)),
+                    2 => {
+                        let combined = usage_sync::combine_days(
+                            std::iter::once(&report.days)
+                                .chain(others.iter().map(|device| &device.days)),
+                        );
+                        Some(usage::period_totals_for_days(&combined, today))
+                    }
+                    _ => Some(periods.clone()),
+                };
+                if let Some(scope_periods) = &scope_periods {
+                    let labels = [
+                        ("today", "Today", GREEN),
+                        ("week", "Last 7 days", GREEN_LIGHT),
+                        ("month", "Last 30 days", BLUE),
+                        ("lifetime", "Lifetime", GOLD),
+                    ];
+                    let spacing = ui.spacing().item_spacing.x;
+                    let avail = ui.available_width();
+                    let tile_w = ((avail - spacing * 3.0) / 4.0).max(150.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (key, label, accent) in labels {
+                            if let Some(totals) = scope_periods.get(key) {
+                                scope_stat(ui, tile_w, label, totals, accent);
+                            }
+                        }
+                    });
+                } else {
+                    empty_state(
+                        ui,
+                        Icon::Link,
+                        BLUE,
+                        "No other device has synced usage yet",
+                        "Open WorkBuddy Quest on your laptop with the same GitHub Gist connected, then click Sync now. Its usage shows up in this tab and in Combined.",
+                    );
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if gist_id.trim().is_empty() {
+                        let _ = pill(ui, "Gist not connected yet", MUTED);
+                    } else {
+                        let _ = pill_icon(ui, Icon::Check, "Gist connected", GREEN_LIGHT)
+                            .on_hover_text(format!("gist {gist_id}"));
+                    }
+                    if last_usage_sync_ms > 0.0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Last usage sync: {}",
+                                clock_time(last_usage_sync_ms)
+                            ))
+                            .font(font_regular(11.3))
+                            .color(TEXT_SOFT),
+                        );
+                    }
+                    if !usage_sync_error.trim().is_empty() {
+                        let _ = pill_icon(ui, Icon::Warning, "Sync error", DANGER);
+                        ui.label(
+                            RichText::new(truncate(&usage_sync_error, 90))
+                                .font(font_regular(11.3))
+                                .color(NORI_DANGER_TEXT),
+                        )
+                        .on_hover_text(&usage_sync_error);
+                    }
+                });
+                ui.add_space(4.0);
+                let mut enabled = usage_sync_enabled;
+                if check_row(ui, &mut enabled, "Share usage totals through GitHub Gist") {
+                    toggle_clicked = true;
+                }
+            });
+
+            if scope_changed {
+                self.usage_scope = scope;
+            }
+            if toggle_clicked {
+                self.quota_sync.usage_sync = !self.quota_sync.usage_sync;
+                self.save_quota_sync_settings();
+                if self.quota_sync.usage_sync {
+                    self.refresh_usage_sync(true);
+                }
+            }
+            if sync_clicked {
+                self.refresh_usage_sync(true);
+            }
+        }
+        ui.add_space(14.0);
 
         let lifetime = periods.get("lifetime").cloned().unwrap_or_default();
 

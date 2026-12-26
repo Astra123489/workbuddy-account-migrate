@@ -234,36 +234,12 @@ pub struct ProjectRow {
 
 impl UsageReport {
     pub fn sum_range(&self, start: Option<NaiveDate>, end: Option<NaiveDate>) -> UsageTotals {
-        let mut total = UsageTotals::default();
-        for (key, totals) in &self.days {
-            let Ok(day) = NaiveDate::parse_from_str(key, "%Y-%m-%d") else {
-                continue;
-            };
-            if let Some(s) = start {
-                if day < s {
-                    continue;
-                }
-            }
-            if let Some(e) = end {
-                if day > e {
-                    continue;
-                }
-            }
-            total.add(totals);
-        }
-        total
+        sum_day_totals(&self.days, start, end)
     }
 
     /// Totals for today, the last 7/30 days and lifetime using local dates.
     pub fn period_totals(&self, today: NaiveDate) -> BTreeMap<String, UsageTotals> {
-        let week_start = today - chrono::Duration::days(6);
-        let month_start = today - chrono::Duration::days(29);
-        let mut out = BTreeMap::new();
-        out.insert("today".to_string(), self.sum_range(Some(today), Some(today)));
-        out.insert("week".to_string(), self.sum_range(Some(week_start), Some(today)));
-        out.insert("month".to_string(), self.sum_range(Some(month_start), Some(today)));
-        out.insert("lifetime".to_string(), self.sum_range(None, None));
-        out
+        period_totals_for_days(&self.days, today)
     }
 
     pub fn model_rows(&self) -> Vec<ModelRow> {
@@ -326,6 +302,40 @@ impl UsageReport {
             })
             .collect()
     }
+}
+
+/// Sum per-day totals between `start` and `end` (inclusive; `None` is open).
+pub fn sum_day_totals(
+    days: &BTreeMap<String, UsageTotals>,
+    start: Option<NaiveDate>,
+    end: Option<NaiveDate>,
+) -> UsageTotals {
+    let mut total = UsageTotals::default();
+    for (key, totals) in days {
+        let Ok(day) = NaiveDate::parse_from_str(key, "%Y-%m-%d") else {
+            continue;
+        };
+        if start.is_some_and(|s| day < s) || end.is_some_and(|e| day > e) {
+            continue;
+        }
+        total.add(totals);
+    }
+    total
+}
+
+/// Today, the last 7/30 days and lifetime totals for a per-day map.
+pub fn period_totals_for_days(
+    days: &BTreeMap<String, UsageTotals>,
+    today: NaiveDate,
+) -> BTreeMap<String, UsageTotals> {
+    let week_start = today - chrono::Duration::days(6);
+    let month_start = today - chrono::Duration::days(29);
+    let mut out = BTreeMap::new();
+    out.insert("today".to_string(), sum_day_totals(days, Some(today), Some(today)));
+    out.insert("week".to_string(), sum_day_totals(days, Some(week_start), Some(today)));
+    out.insert("month".to_string(), sum_day_totals(days, Some(month_start), Some(today)));
+    out.insert("lifetime".to_string(), sum_day_totals(days, None, None));
+    out
 }
 
 // ---------------------------------------------------------------------------
