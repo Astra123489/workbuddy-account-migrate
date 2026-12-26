@@ -70,6 +70,9 @@ pub struct CreditInfo {
 /// Free daily quota state of the account for the model's free line.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FreeState {
+    /// True when the state is known (the client's cap state or the router's
+    /// account snapshot has data for this model on the current account).
+    pub known: bool,
     /// The free quota is used up (genuine cap, not Quest's credit-mode mark).
     pub exhausted: bool,
     /// When the free quota resets (epoch ms), when known.
@@ -131,6 +134,35 @@ impl HeaderModel {
     /// True when the switch button is available and can be pressed.
     pub fn can_switch(&self) -> bool {
         self.paid_line.is_some() && self.blocked.is_none() && !self.target_id.is_empty()
+    }
+
+    /// Free-quota availability of the selected model on the current account,
+    /// the same state the Auto Router accounts table shows for that model:
+    /// `Some(true)` available, `Some(false)` exhausted, `None` while unknown.
+    pub fn free_available(&self) -> Option<bool> {
+        if !self.free.known {
+            return None;
+        }
+        Some(!self.free.exhausted)
+    }
+
+    /// Hover text for the header's account availability pill.
+    pub fn account_quota_tip(&self) -> String {
+        let model = if self.model_name.trim().is_empty() {
+            self.model_id.trim()
+        } else {
+            self.model_name.trim()
+        };
+        match self.free_available() {
+            Some(true) => format!("Free quota for {model} is available on this account."),
+            Some(false) => match &self.free.reset_text {
+                Some(reset) => format!(
+                    "Free quota for {model} is exhausted on this account \u{b7} resets {reset}."
+                ),
+                None => format!("Free quota for {model} is exhausted on this account."),
+            },
+            None => format!("Free quota state for {model} is not known yet."),
+        }
     }
 }
 
@@ -245,19 +277,38 @@ pub fn resolve(input: &HeaderInputs) -> HeaderModel {
         None => quota::display_name_for(&model_id, input.edition, custom),
     };
 
-    // 3. Free-quota state of the account for the free line.
+    // 3. Free-quota state of the account for the selected model's free line.
+    //    Uses the same evidence as the Auto Router accounts & credits table
+    //    (the router's account snapshot: cap state, 429 log events and synced
+    //    caps) plus the client's own cap file, which is fresher and still
+    //    knows a genuine cap that Quest's credit-mode mark overwrote.
     let mut free = FreeState::default();
-    if let Some(line) = &paid_line {
-        let snapshot_model = quota::free_model_key(&line.free_id, input.edition, custom)
-            .and_then(|key| input.snapshot.and_then(|snap| snap.quota.models.get(&key).cloned()));
-        let snap_capped = snapshot_model.as_ref().map(|m| m.is_capped).unwrap_or(false);
+    let free_id = paid_line
+        .as_ref()
+        .map(|line| line.free_id.clone())
+        .or_else(|| quota::free_model_key(&model_id, input.edition, custom));
+    if let Some(free_id) = free_id.filter(|id| !id.trim().is_empty()) {
+        let snapshot_key = quota::free_model_key(&free_id, input.edition, custom)
+            .unwrap_or_else(|| free_id.trim().to_ascii_lowercase());
+        let snapshot_model = input
+            .snapshot
+            .and_then(|snap| snap.quota.models.get(&snapshot_key));
+        // Same rule as the table's quota state label.
+        let snap_capped = snapshot_model
+            .map(|m| m.is_capped || m.status == "exhausted")
+            .unwrap_or(false);
         let snap_reset = if snap_capped {
-            snapshot_model.as_ref().and_then(|m| m.reset_at)
+            snapshot_model.and_then(|m| m.reset_at)
         } else {
             None
         };
-        let reading =
-            client_state::read_free_line(input.root, input.account_uid, &line.free_id);
+        let snap_reset_text = if snap_capped {
+            snapshot_model.and_then(|m| m.reset_friendly.clone())
+        } else {
+            None
+        };
+        let reading = client_state::read_free_line(input.root, input.account_uid, &free_id);
+        free.known = snapshot_model.is_some() || reading.is_some();
         match reading {
             Some(state) => {
                 free.exhausted = state.genuinely_exhausted || snap_capped;
@@ -275,9 +326,11 @@ pub fn resolve(input: &HeaderInputs) -> HeaderModel {
             }
         }
         if free.exhausted {
-            if let Some(reset) = free.reset_at_ms.filter(|ms| *ms > input.now_ms) {
-                free.reset_text = quota::friendly_reset(Some(reset));
-            }
+            free.reset_text = free
+                .reset_at_ms
+                .filter(|ms| *ms > input.now_ms)
+                .and_then(|ms| quota::friendly_reset(Some(ms)))
+                .or(snap_reset_text);
         }
     }
 
@@ -409,8 +462,10 @@ pub fn credit_info(credit: Option<&credits::AccountCredit>) -> CreditInfo {
 mod tests {
     use super::*;
     use crate::client_state::{mark_paid_line_cap, CREDIT_CAP_HORIZON_MS};
+    use crate::quota::{AccountQuota, ModelQuota};
     use crate::testutil::TempDir;
     use serde_json::json;
+    use std::collections::BTreeMap;
     use std::fs;
 
     const UID: &str = "5fc2c209-39b3-4f0d-ba2c-239f4b3b0421";
@@ -473,6 +528,54 @@ mod tests {
             known: true,
             balance,
             error: String::new(),
+        }
+    }
+
+    fn snapshot(
+        model_key: &str,
+        is_capped: bool,
+        status: &str,
+        reset_at: Option<f64>,
+        reset_friendly: Option<&str>,
+    ) -> AccountSnapshot {
+        let mut models = BTreeMap::new();
+        models.insert(
+            model_key.to_string(),
+            ModelQuota {
+                name: "DeepSeek-V4.1-Flash".to_string(),
+                is_capped,
+                status: status.to_string(),
+                status_str: if is_capped {
+                    "Exhausted".to_string()
+                } else {
+                    "Available".to_string()
+                },
+                remaining: None,
+                reset_at,
+                reset_friendly: reset_friendly.map(str::to_string),
+                reset_dt_str: None,
+                cap_present: is_capped,
+                cap_mtime_ms: None,
+                evidence: "none".to_string(),
+                evidence_ts_ms: None,
+            },
+        );
+        AccountSnapshot {
+            uid: UID.to_string(),
+            email: "a@b.c".to_string(),
+            mtime: 0.0,
+            is_current: true,
+            quota: AccountQuota {
+                uid: UID.to_string(),
+                is_capped,
+                status: status.to_string(),
+                status_str: String::new(),
+                reset_friendly: None,
+                reset_dt_str: None,
+                models,
+                credit_exhausted: false,
+                credit_evidence_ts_ms: None,
+            },
         }
     }
 
@@ -602,6 +705,84 @@ mod tests {
         assert!(model.blocked.is_none());
         assert!(!model.can_switch());
         assert!(!model.on_free() && !model.on_paid);
+    }
+
+    #[test]
+    fn account_free_quota_follows_the_router_snapshot_for_the_selected_model() {
+        let (dir, custom) = fixture("hm_snap_capped", "{}");
+        let reset: f64 = 1_800_000_000_000.0 + 5.0 * 3600.0 * 1000.0;
+        let snap = snapshot(FREE, true, "exhausted", Some(reset), Some("Tomorrow, 07:44"));
+        let probe = live(FREE, FREE);
+        let mut inp = inputs(&dir, &custom, &probe, known(510.0));
+        inp.snapshot = Some(&snap);
+        let model = resolve(&inp);
+        // The conversation still runs on the free line, but the account's
+        // free quota for it is exhausted (the router table says the same).
+        assert!(!model.on_paid);
+        assert!(model.free.known);
+        assert!(model.free.exhausted);
+        assert_eq!(model.free.reset_at_ms, Some(reset));
+        assert!(model.free.reset_text.is_some());
+        assert_eq!(model.free_available(), Some(false));
+        let tip = model.account_quota_tip();
+        assert!(tip.contains("DeepSeek-V4.1-Flash"), "{tip}");
+        assert!(tip.contains("exhausted"), "{tip}");
+        // Switching to paid credits is still offered when credits are known.
+        assert!(model.can_switch(), "{:?}", model.blocked);
+    }
+
+    #[test]
+    fn snapshot_available_keeps_the_selected_model_available_without_a_cap_file() {
+        // No storage folder at all: only the router snapshot knows the state.
+        let dir = TempDir::new("hm_snap_only");
+        let custom = dir.path().to_string_lossy().into_owned();
+        let snap = snapshot(FREE, false, "available", None, None);
+        let probe = live(FREE, FREE);
+        let mut inp = inputs(&dir, &custom, &probe, known(510.0));
+        inp.snapshot = Some(&snap);
+        let model = resolve(&inp);
+        assert!(model.free.known);
+        assert!(!model.free.exhausted);
+        assert_eq!(model.free_available(), Some(true));
+        assert!(model.account_quota_tip().contains("available"));
+
+        // The snapshot's friendly reset label is used when no epoch is given.
+        let capped = snapshot(FREE, false, "exhausted", None, Some("Tomorrow, 07:44"));
+        inp.snapshot = Some(&capped);
+        let model = resolve(&inp);
+        assert!(model.free.exhausted);
+        assert_eq!(model.free.reset_text.as_deref(), Some("Tomorrow, 07:44"));
+        assert_eq!(model.free_available(), Some(false));
+    }
+
+    #[test]
+    fn a_free_only_model_reports_its_free_quota_state_without_a_paid_line() {
+        let reset: f64 = 1_800_000_000_000.0 + 3.0 * 3600.0 * 1000.0;
+        let cap = format!(
+            r#"{{"{UID}:":{{"glm-5.3-flash":{{"resetAt":{},"optedIn":true}}}}}}"#,
+            reset.round() as i64
+        );
+        let (dir, custom) = fixture("hm_free_only", &cap);
+        let probe = live("glm-5.3-flash", "glm-5.3-flash");
+        let model = resolve(&inputs(&dir, &custom, &probe, known(510.0)));
+        assert!(model.paid_line.is_none());
+        assert!(model.free.known);
+        assert!(model.free.exhausted);
+        assert_eq!(model.free.reset_at_ms, Some(reset));
+        assert_eq!(model.free_available(), Some(false));
+        assert!(model.account_quota_tip().contains("exhausted"));
+        assert!(!model.can_switch());
+    }
+
+    #[test]
+    fn a_model_without_a_free_line_reports_unknown_free_quota() {
+        let (dir, custom) = fixture("hm_auto_free", "{}");
+        let probe = live("auto", "auto");
+        let model = resolve(&inputs(&dir, &custom, &probe, known(510.0)));
+        assert!(!model.free.known);
+        assert!(!model.free.exhausted);
+        assert_eq!(model.free_available(), None);
+        assert!(model.account_quota_tip().contains("not known"));
     }
 
     #[test]

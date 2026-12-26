@@ -119,6 +119,9 @@ fn header_model_block(ui: &mut Ui, h: &crate::header_model::HeaderModel) -> Opti
             "This conversation runs on paid credits.".to_string()
         };
         let _ = pill_icon(ui, Icon::Coin, "Paid credits", GOLD).on_hover_text(tip);
+    } else if !h.free.known {
+        let _ = pill_icon(ui, Icon::Info, "Free quota", MUTED)
+            .on_hover_text("Free quota state is not known yet for this model.");
     } else if h.free.exhausted {
         let tip = match &h.free.reset_text {
             Some(reset) => {
@@ -154,6 +157,20 @@ fn header_model_block(ui: &mut Ui, h: &crate::header_model::HeaderModel) -> Opti
     None
 }
 
+/// Header account block: signed-in account, paid-credit balance and the
+/// free-quota availability of the selected model.
+struct AccountHeader {
+    email: String,
+    balance_text: String,
+    balance_known: bool,
+    balance_unavailable: bool,
+    /// Selected model's free quota on this account: `Some(true)` available,
+    /// `Some(false)` exhausted, `None` while unknown.
+    available: Option<bool>,
+    /// Hover text for the availability pill.
+    state_tip: String,
+}
+
 impl QuestApp {
     /// Signed-in account uid: read fresh from the client's account snapshot,
     /// with the diagnostics snapshot and the router decision as fallbacks.
@@ -179,8 +196,10 @@ impl QuestApp {
         String::new()
     }
 
-    /// Current account email, formatted credit balance and availability.
-    fn current_account_summary(&self) -> (String, String, Option<bool>) {
+    /// Current account email, paid-credit balance and the free-quota state of
+    /// the model selected in WorkBuddy (the same state the Auto Router
+    /// accounts & credits table shows for this account).
+    fn current_account_summary(&self) -> AccountHeader {
         let uid = self.current_account_uid();
         let mut email = String::new();
         if let Some(diag) = &self.diag {
@@ -204,18 +223,16 @@ impl QuestApp {
         if email.is_empty() {
             email = uid.clone();
         }
+        let header = self
+            .header_model
+            .as_ref()
+            .filter(|_h| !uid.is_empty() && self.header_uid == uid);
+        let available = header.and_then(|h| h.free_available());
+        let state_tip = match header {
+            Some(h) => h.account_quota_tip(),
+            None => "Free quota state of the selected model is not known yet.".to_string(),
+        };
         let credit = self.credits.iter().find(|c| c.uid == uid);
-        let available = credit.and_then(|c| {
-            if !c.balance_ok {
-                return None;
-            }
-            let cleaned: String = c
-                .balance
-                .chars()
-                .filter(|ch| ch.is_ascii_digit() || *ch == '.')
-                .collect();
-            cleaned.parse::<f64>().ok().map(|value| value > 0.0)
-        });
         let balance_text = match credit {
             Some(c) if c.balance_ok && !c.balance.trim().is_empty() => {
                 format!("{} credits left", c.balance.trim())
@@ -225,12 +242,25 @@ impl QuestApp {
             }
             _ => "Credits loading…".to_string(),
         };
-        (email, balance_text, available)
+        let balance_known = credit
+            .map(|c| c.balance_ok && !c.balance.trim().is_empty())
+            .unwrap_or(false);
+        let balance_unavailable = credit
+            .map(|c| !c.balance_ok && !c.balance_error.trim().is_empty())
+            .unwrap_or(false);
+        AccountHeader {
+            email,
+            balance_text,
+            balance_known,
+            balance_unavailable,
+            available,
+            state_tip,
+        }
     }
 
     // ------------------------------------------------------------- top HUD
     fn top_hud(&mut self, root: &mut Ui) {
-        let (account_email, balance_text, available) = self.current_account_summary();
+        let account = self.current_account_summary();
         let header = self.header_model.clone();
         let mut switch_click: Option<bool> = None;
         egui::Panel::top("wb_top_hud")
@@ -261,7 +291,7 @@ impl QuestApp {
                     ui.add_space(10.0);
                     ui.separator();
                     ui.add_space(4.0);
-                    if account_email.is_empty() {
+                    if account.email.is_empty() {
                         ui.label(
                             RichText::new("No active account detected")
                                 .font(font_regular(12.0))
@@ -272,25 +302,29 @@ impl QuestApp {
                             ui.spacing_mut().item_spacing.y = 1.0;
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(truncate(&account_email, 34))
+                                    RichText::new(truncate(&account.email, 34))
                                         .font(font_bold(12.5))
                                         .color(NORI_TEXT_STRONG),
                                 )
-                                .on_hover_text(&account_email);
-                                let (state_label, state_color, state_icon) = match available {
-                                    Some(true) => ("Available", GREEN, Icon::Check),
-                                    Some(false) => ("Exhausted", DANGER, Icon::Warning),
-                                    None => ("Unknown", MUTED, Icon::Info),
-                                };
-                                let _ = pill_icon(ui, state_icon, state_label, state_color);
+                                .on_hover_text(&account.email);
+                                let (state_label, state_color, state_icon) =
+                                    match account.available {
+                                        Some(true) => ("Available", GREEN, Icon::Check),
+                                        Some(false) => ("Exhausted", DANGER, Icon::Warning),
+                                        None => ("Unknown", MUTED, Icon::Info),
+                                    };
+                                let _ = pill_icon(ui, state_icon, state_label, state_color)
+                                    .on_hover_text(&account.state_tip);
                             });
                             ui.label(
-                                RichText::new(&balance_text)
+                                RichText::new(&account.balance_text)
                                     .font(font_regular(11.0))
-                                    .color(match available {
-                                        Some(true) => NORI_ACCENT_SOFT,
-                                        Some(false) => NORI_DANGER_TEXT,
-                                        None => MUTED,
+                                    .color(if account.balance_known {
+                                        GOLD
+                                    } else if account.balance_unavailable {
+                                        NORI_DANGER_TEXT
+                                    } else {
+                                        MUTED
                                     }),
                             );
                         });

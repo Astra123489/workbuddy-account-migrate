@@ -1125,6 +1125,28 @@ Notes:
 
 ### Changelog
 
+#### WorkBuddy Quest 1.6.1 (2026-12-26)
+
+- **Header account status now reflects the selected model's free quota** (not
+  the paid-credit balance): the **Available / Exhausted / Unknown** pill next
+  to the signed-in account used to be driven by the credit balance, so the
+  header could say "Available" while the Auto Router **Accounts & Credits**
+  table showed the account's free quota for the model as exhausted. The pill
+  now uses the same evidence as that table for the model selected in the
+  WorkBuddy client:
+  - the router's account snapshot (cap state, client-log 429 events, synced
+    caps from the GitHub Gist quota sync, remaining counts), plus
+  - the client's own cap file for freshness, including a genuine cap that
+    Quest's credit-mode mark preserved in `model-rate-limit-cap.quest.json`.
+  - The hover text names the model the state belongs to ("Free quota for
+    DeepSeek-V4.1-Flash is exhausted on this account · resets …"). Models
+    without a free line (for example `auto`) show **Unknown** instead of a
+    credit-based guess, and the model block shows a muted "Free quota" pill
+    while the state is unknown.
+  - The second header line stays the paid-credit balance ("N credits left",
+    now in gold; "Credits unavailable" in red), so free-quota state and paid
+    credits are no longer conflated.
+
 #### WorkBuddy Quest 1.6.0 (2026-12-26)
 
 - **Header shows the selected model and whether it runs on free quota or paid
